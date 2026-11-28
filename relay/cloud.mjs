@@ -198,14 +198,20 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
   async function getAccountIdentity(handle) {
     const a = await db.prepare('SELECT handle, identity_key FROM accounts WHERE handle=?').bind(handle).first();
     if (!a) return null;
+    const cutoff = now() - 172800;
     const { results } = await db.prepare(
-      'SELECT home_id, cert FROM homes WHERE handle=? AND revoked=0 AND cert IS NOT NULL AND COALESCE(last_seen,created_at)>?'
-    ).bind(handle, now() - 172800).all();
+      'SELECT home_id, cert, COALESCE(last_seen,created_at) ls FROM homes WHERE handle=? AND revoked=0 AND cert IS NOT NULL'
+    ).bind(handle).all();
+    const wk = new Set((await db.prepare('SELECT agent FROM wakes WHERE handle=?').bind(handle).all()).results.map((r) => r.agent));
+    let cl = new Set();
+    try { cl = new Set((await db.prepare('SELECT home_id FROM cloud_homes WHERE handle=?').bind(handle).all()).results.map((r) => r.home_id)); } catch {}
     const homes = [];
     for (const r of results) {
       try {
         const cert = JSON.parse(r.cert);
-        if (C.checkCert(a.identity_key, handle, cert, now())) {
+        const ags = cert?.payload?.agents || [];
+        const keep = r.ls > cutoff || cl.has(r.home_id) || (ags.length > 0 && ags.every((ag) => wk.has(ag)));
+        if (keep && C.checkCert(a.identity_key, handle, cert, now())) {
           homes.push({ home_id: r.home_id, cert });
         }
       } catch {}
@@ -225,29 +231,36 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
         'SELECT home_id FROM cloud_homes WHERE handle=?'
       ).bind(ctx.handle).all();
       const cloudSet = new Set(cloudRows.map((r) => r.home_id));
-      ccTargets = id.homes.filter((h) => !targetIds.has(h.home_id) && h.home_id !== ctx.home_id && !cloudSet.has(h.home_id));
+      const UI_AGENTS = new Set(['codex', 'claude', 'opencode', 'agy', 'web']);
+      ccTargets = id.homes.filter((h) => {
+        if (targetIds.has(h.home_id) || h.home_id === ctx.home_id || cloudSet.has(h.home_id)) return false;
+        const ags = h.cert?.payload?.agents || [];
+        return ags.length > 1 || ags.some((a) => UI_AGENTS.has(a));
+      });
     }
     const from = { handle: ctx.handle, agent: ctx.agent, home: ctx.home_id };
     const to = { handle: ctx.handle, agent: toAgent };
     const t = now();
     const exp = t + 86400;
+    const stmts = [];
     for (const h of targets) {
       const envelope = C.seal(ctx.device, from, to, h.cert.payload.box_key, body);
-      await db.prepare(
+      stmts.push(db.prepare(
         'INSERT OR IGNORE INTO messages(id,from_handle,from_home,to_handle,to_agent,to_home,envelope,created_at,expires_at,acked) VALUES(?,?,?,?,?,?,?,?,?,0)'
-      ).bind(`${msgId}:${h.home_id}`, ctx.handle, ctx.home_id, ctx.handle, toAgent, h.home_id, JSON.stringify(envelope), t, exp).run();
+      ).bind(`${msgId}:${h.home_id}`, ctx.handle, ctx.home_id, ctx.handle, toAgent, h.home_id, JSON.stringify(envelope), t, exp));
     }
     if (ccTargets.length) {
       const ccTo = { handle: ctx.handle, agent: 'me' };
       const ccBody = { _cc: { id: msgId, to: toAgent, text: body?.text, in_reply_to: body?.in_reply_to } };
       for (const h of ccTargets) {
         const envelope = C.seal(ctx.device, from, ccTo, h.cert.payload.box_key, ccBody);
-        await db.prepare(
+        stmts.push(db.prepare(
           'INSERT OR IGNORE INTO messages(id,from_handle,from_home,to_handle,to_agent,to_home,envelope,created_at,expires_at,acked) VALUES(?,?,?,?,?,?,?,?,?,0)'
-        ).bind(`cc_${msgId}:${h.home_id}`, ctx.handle, ctx.home_id, ctx.handle, 'me', h.home_id, JSON.stringify(envelope), t, exp).run();
+        ).bind(`cc_${msgId}:${h.home_id}`, ctx.handle, ctx.home_id, ctx.handle, 'me', h.home_id, JSON.stringify(envelope), t, exp));
       }
     }
-    await wakeAgent(env, ctx.handle, toAgent, 'message', ctx.handle, msgId);
+    if (stmts.length) await db.batch(stmts);
+    await wakeAgent(env, ctx.handle, toAgent, 'message', ctx.handle, msgId, false);
     for (const h of [...targets, ...ccTargets]) {
       try { await env.WAKE.get(env.WAKE.idFromName(h.home_id)).fetch('https://wake/ping'); } catch {}
     }

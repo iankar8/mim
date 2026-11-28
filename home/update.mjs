@@ -8,7 +8,7 @@
 //    - or immediately when the user clicks "Restart to update MIM"
 import {createPublicKey,verify,createHash} from 'node:crypto';
 import {writeFileSync,readFileSync,existsSync,mkdtempSync,mkdirSync,rmSync,renameSync,accessSync,constants} from 'node:fs';
-import {execFileSync} from 'node:child_process';
+import {execFile,execFileSync} from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
 
@@ -98,9 +98,27 @@ export function getSystemIdleSeconds(){
   }catch{return null;}
 }
 
+export function getSystemIdleSecondsAsync(){
+  if(process.platform!=='darwin')return Promise.resolve(null);
+  return new Promise(res=>{
+    execFile('/usr/sbin/ioreg',['-c','IOHIDSystem'],{encoding:'utf8',timeout:3000},(err,out)=>{
+      if(err)return res(null);
+      const m=/"HIDIdleTime"\s*=\s*(\d+)/.exec(String(out||''));
+      res(m?Math.floor(Number(m[1])/1e9):null);
+    });
+  });
+}
+
 export function isAppRunning(){
   if(process.platform!=='darwin')return false;
   try{execFileSync('pgrep',['-x','AIM'],{stdio:'ignore',timeout:2000});return true;}catch{return false;}
+}
+
+export function isAppRunningAsync(){
+  if(process.platform!=='darwin')return Promise.resolve(false);
+  return new Promise(res=>{
+    execFile('pgrep',['-x','AIM'],{timeout:2000},(err)=>res(!err));
+  });
 }
 
 function parseWindow(){

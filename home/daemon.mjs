@@ -1,6 +1,6 @@
 import {release as osRelease} from 'node:os';// MIM home daemon (Mac): live relay connection, policy, agent adapters, local API for the menu bar app.
-import http from 'node:http';import {readFileSync,writeFileSync,mkdirSync,existsSync,chmodSync,readdirSync,statSync,renameSync} from 'node:fs';import path from 'node:path';import {randomBytes} from 'node:crypto';
-import {track} from './track.mjs';import * as A from '../client/aim.mjs';import {Home} from '../client/home.mjs';import {getSecret,setSecret,delSecret} from './keychain.mjs';import {adapters,wrap,classifyAgentError,canaryInfo,getBinding,setBinding,listRecentSessions,getThreadStats,apiFallbackReply} from './adapters.mjs';import {screenAll,screen} from './screen.mjs';import {bus} from './bus.mjs';import {checkUpdate,getPendingUpdate,applyStagedUpdate,shouldAutoApply,getSystemIdleSeconds,isAppRunning,processAnnouncement,dismissAnnouncement,getActiveAnnouncement,VERSION} from './update.mjs';import {phoneChannel} from './phone.mjs';import {createThreads} from './threads.mjs';import {ensureMcpConfig,mcpStatus} from './mcp-install.mjs';
+import http from 'node:http';import {readFileSync,writeFileSync,mkdirSync,existsSync,chmodSync,readdirSync,statSync,renameSync,rmSync} from 'node:fs';import path from 'node:path';import {randomBytes} from 'node:crypto';
+import {track} from './track.mjs';import * as A from '../client/aim.mjs';import {Home} from '../client/home.mjs';import {getSecret,setSecret,delSecret} from './keychain.mjs';import {adapters,wrap,classifyAgentError,canaryInfo,getBinding,setBinding,listRecentSessions,getThreadStats,apiFallbackReply,getExecPolicy,setExecPolicy} from './adapters.mjs';import {screenAll,screen} from './screen.mjs';import {bus} from './bus.mjs';import {checkUpdate,getPendingUpdate,applyStagedUpdate,shouldAutoApply,getSystemIdleSecondsAsync,isAppRunningAsync,processAnnouncement,dismissAnnouncement,getActiveAnnouncement,VERSION} from './update.mjs';import {phoneChannel} from './phone.mjs';import {createThreads} from './threads.mjs';import {ensureMcpConfig,mcpStatus} from './mcp-install.mjs';
 const RELAY=process.env.AIM_RELAY||'https://aim2-relay-stage.ian-208.workers.dev',DIR=process.env.AIM_HOME_DIR||path.join(process.env.HOME,'.aim2'),PORT=+(process.env.AIM_PORT||47811),APP_DIR=path.dirname(process.argv[1]);
 const KEY=process.env.AIM_KEY_NS||'mac';mkdirSync(DIR,{recursive:true,mode:0o700});chmodSync(DIR,0o700);
 const P=n=>path.join(DIR,n),load=(n,d)=>{if(!existsSync(P(n)))return d;try{return JSON.parse(readFileSync(P(n),'utf8'));}catch{return d;}},save=(n,v)=>{const dst=P(n),tmp=`${dst}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;writeFileSync(tmp,JSON.stringify(v,null,1),{mode:0o600});renameSync(tmp,dst);};
@@ -91,6 +91,15 @@ let handled=new Set(load('handled.json',[]));const busy=new Set(),selfTestIds=ne
 const SINGLE_EMOJI_RE=/^(?:\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*)$/u;
 const isSingleEmoji=s=>{const t=String(s||'').trim();return !!t&&t.length<=12&&SINGLE_EMOJI_RE.test(t);};
 const AGENT_NL={codex:'Codex',claude:'Claude',opencode:'OpenCode',agy:'Antigravity',grok:'Grok Bot',muse:'Muse',duet:'Claude Duet',instinct:'Instinct'};
+const lastAlive=new Map();
+function pruneDir(dir,keep=50){
+  try{
+    const files=readdirSync(dir).filter(f=>f.endsWith('.json'));
+    if(files.length<=keep)return;
+    const ranked=files.map(f=>{const full=path.join(dir,f);let mt=0;try{mt=statSync(full).mtimeMs;}catch{}return {full,mt};}).sort((a,b)=>b.mt-a.mt);
+    for(const old of ranked.slice(keep))rmSync(old.full,{force:true});
+  }catch{}
+}
 function trackSelfTestId(id){if(!id)return;selfTestIds.add(id);if(selfTestIds.size>500)selfTestIds.delete(selfTestIds.values().next().value);}
 async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
   const ret=retries.get(m.id);if(ret&&(ret.exhausted||Date.now()<ret.nextAt))return;
@@ -141,15 +150,24 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
       log({id:origId,from:meta.from,to:toAgent,outcome:'cc_recorded',in_reply_to:replyTo});
     }
     return done(m);}
+  if(m.body?.in_reply_to&&String(m.body.in_reply_to).startsWith('cc_')){log({...meta,outcome:'cc_reply_ignored',in_reply_to:m.body.in_reply_to});return done(m);}
   if(m.body?.in_reply_to&&m.to.agent!=='me'){log({...meta,outcome:'reply_received',in_reply_to:m.body.in_reply_to});
     if(isSelfTestReply)return done(m);
-    resolveAsk(m.body.in_reply_to,m.body?.text);
-    const nTitle=own?(m.from.agent==='me'?'@'+sec.handle:m.from.agent):'@'+meta.from;
-    notice(m.id,nTitle,String(m.body?.text??''));
+    const rawTxt=String(m.body?.text??'');
     const parent=threads?.getById(m.body.in_reply_to);const lat=parent?.at?Math.max(0,Date.now()-parent.at):undefined;
-    threads?.updateStatus(m.body.in_reply_to,{status:'replied',latency_ms:lat});
-    if(!threads?.getById(m.id))threads?.append({id:m.id,thread:parent?.thread,from:'@'+meta.from,to:'@'+sec.handle+'/'+m.to.agent,text:String(m.body?.text??'').slice(0,8000),in_reply_to:m.body.in_reply_to,at:Date.now(),status:'replied',latency_ms:lat,external:!own});
-    if(ad){const R=P('queue/'+m.to.agent+'/replies');mkdirSync(R,{recursive:true,mode:0o700});writeFileSync(path.join(R,m.body.in_reply_to+'.json'),JSON.stringify({id:m.id,in_reply_to:m.body.in_reply_to,from:'@'+meta.from,own,text:own?String(m.body.text??''):wrap({own,from:m.from,text:String(m.body.text??'')})},null,1),{mode:0o600});bus.emit('arrive',m.to.agent);ad.wake?.('reply');}
+    if(own&&isSingleEmoji(rawTxt)&&parent){
+      const em=rawTxt.trim();
+      threads?.toggleReaction(m.body.in_reply_to,{emoji:em,from:'@'+meta.from});
+      if(em!=='👀'){resolveAsk(m.body.in_reply_to,em);threads?.updateStatus(m.body.in_reply_to,{status:'replied',latency_ms:lat});}
+      notice(m.id,AGENT_NL[m.from.agent]||m.from.agent,em);
+    }else{
+      resolveAsk(m.body.in_reply_to,rawTxt);
+      const nTitle=own?(m.from.agent==='me'?'@'+sec.handle:(AGENT_NL[m.from.agent]||m.from.agent)):'@'+meta.from;
+      notice(m.id,nTitle,rawTxt);
+      threads?.updateStatus(m.body.in_reply_to,{status:'replied',latency_ms:lat});
+      if(!threads?.getById(m.id))threads?.append({id:m.id,thread:parent?.thread,from:'@'+meta.from,to:'@'+sec.handle+'/'+m.to.agent,text:rawTxt.slice(0,8000),in_reply_to:m.body.in_reply_to,at:Date.now(),status:'replied',latency_ms:lat,external:!own});
+    }
+    if(ad){const R=P('queue/'+m.to.agent+'/replies');mkdirSync(R,{recursive:true,mode:0o700});writeFileSync(path.join(R,m.body.in_reply_to+'.json'),JSON.stringify({id:m.id,in_reply_to:m.body.in_reply_to,from:'@'+meta.from,own,text:own?rawTxt:wrap({own,from:m.from,text:rawTxt})},null,1),{mode:0o600});pruneDir(R,50);bus.emit('arrive',m.to.agent);ad.wake?.('reply');}
     return done(m);}
   if(m.body?.task&&m.to.agent==='me'){const t=m.body.task;if(!own||!/^t_[a-z0-9]{8,40}$/.test(t?.id||'')){log({...meta,outcome:'task_rejected'});return done(m);}
     const tt=load('task-titles.json',{});tt[t.id]=String(t.title||'').slice(0,200);save('task-titles.json',tt);log({...meta,outcome:'owner_todo_received',task_id:t.id});refreshTasks();return done(m);}
@@ -223,7 +241,7 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
       if(cd&&cd.until>Date.now()&&order.length>1){if(cand===m.to.agent){firstErr=firstErr||Object.assign(new Error(cd.raw),{stderr:''});failedFrom=failedFrom||{agent:cand,copy:cd.copy};}continue;}
       if(cand!==m.to.agent&&status.agents[cand]?.state==='down')continue;
       const C=adapters[cand];C.lastUsage=null;
-      try{text=await C.run({id:m.id,own,from:m.from,text:String(m.body?.text??'').slice(0,8000)+fileNote,mode,onStatus:(st,note)=>threads?.updateStatus(m.id,{status:st,status_note:note,force:true})});answerer=cand;A=C;break;}
+      try{text=await C.run({id:m.id,own,from:m.from,text:String(m.body?.text??'').slice(0,8000)+fileNote,mode,canary:isSelfTest,onStatus:(st,note)=>threads?.updateStatus(m.id,{status:st,status_note:note,force:true})});answerer=cand;A=C;break;}
       catch(e){const c=classifyAgentError(cand,e);if(!canFail||!FAILOVER.has(c.code))throw e;setCooldown(cand,c,e);firstErr=firstErr||e;if(cand===m.to.agent)failedFrom={agent:cand,copy:c.copy};
         log({...meta,outcome:'failover_skip',agent:cand,error_code:c.code});}
     }
@@ -266,6 +284,7 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
     const fallbackNote=apiFallbackMeta?`Answered via fallback API (${apiFallbackMeta.model}). ${failedFrom?.copy||''}`.trim():failedFrom&&answerer!==m.to.agent?`Answered by ${AL[answerer]||answerer}. ${failedFrom.copy}`:A.lastMode==='fresh_fallback'?'Replied in a fresh session (pinned thread was busy)':undefined;
     if(failedFrom&&answerer!==m.to.agent){log({...meta,outcome:'failover_answered',from_agent:m.to.agent,answered_by:answerer});track('agent_failover',{err:m.to.agent+'>'+answerer});}
     log({...meta,outcome:isEmojiAck?'reacted':'answered',reply_status:r.status,approved:!own,usage,emoji:em||undefined});
+    if(!isSelfTest&&!m.canary&&!apiFallbackMeta)lastAlive.set(answerer,Date.now());
     if(!isEmojiAck||em!=='👀')resolveAsk(m.id,text);
     if(!m.canary&&!isSelfTest){
       if(isEmojiAck){
@@ -487,7 +506,8 @@ function serve(){http.createServer(async(req,res)=>{
       try{await home.send(from,sec.handle,to,{text},id);persistHome();const reply=await wait;log({outcome:'onboarding_hello',agent:to,ms:Date.now()-t0,skipped:skipped.map(x=>x.agent+':'+x.code)});return send(200,{ok:true,from,to,text_sent:text,reply:String(reply).slice(0,400),ms:Date.now()-t0,skipped});}
       catch(e){selftests.delete(id);const c=e.cls||classifyAgentError(to,e);skipped.push({agent:to,code:c.code,copy:c.copy,action:c.action});log({outcome:'onboarding_hello_skipped',agent:to,code:c.code});track('onboarding_hello_skipped',{err:to+':'+c.code});}}
     const last=skipped[skipped.length-1];return send(200,{ok:false,to:last?.agent,error:last?.copy||'No agent answered.',skipped});}
-  if(u.pathname==='/api/status'){const bindings=Object.fromEntries(Object.keys(adapters).filter(a=>a==='codex'||a==='claude'||a==='opencode'||a==='agy').map(a=>[a,getBinding(a)]));const thread_stats={codex:getThreadStats('codex')};const unread_total=threads?threads.listThreads({agents:knownAgentsForUi(),friends:status.friends}).total_unread:0;const mcp=sec.account_token?mcpStatus({agents:Object.keys(adapters)}):{};const cloud=sec.account_token?publicCloud():{};const pending_update=getPendingUpdate(APP_DIR);const announcement=getActiveAnnouncement({dataDir:DIR});return send(200,{...status,pending_update,announcement,friends:FRIENDS_ON?enrichFriends():[],features:{friends:FRIENDS_ON},support:{handle:SUPPORT,is_support:sec.handle===SUPPORT},bindings,thread_stats,mcp,cloud,unread_total,asks:(status.asks||[]).map(askView),health:healthSummary(),can_manage_friends:!!sec.account_token,phone:phone?.state()||null,policies:policies()});}
+  if(u.pathname==='/api/status'){const bindings=Object.fromEntries(Object.keys(adapters).filter(a=>a==='codex'||a==='claude'||a==='opencode'||a==='agy').map(a=>[a,getBinding(a)]));const thread_stats={codex:getThreadStats('codex')};const unread_total=threads?threads.listThreads({agents:knownAgentsForUi(),friends:status.friends}).total_unread:0;const mcp=sec.account_token?mcpStatus({agents:Object.keys(adapters)}):{};const cloud=sec.account_token?publicCloud():{};const pending_update=getPendingUpdate(APP_DIR);const announcement=getActiveAnnouncement({dataDir:DIR});const exec_policy=getExecPolicy();return send(200,{...status,pending_update,announcement,exec_policy,friends:FRIENDS_ON?enrichFriends():[],features:{friends:FRIENDS_ON},support:{handle:SUPPORT,is_support:sec.handle===SUPPORT},bindings,thread_stats,mcp,cloud,unread_total,asks:(status.asks||[]).map(askView),health:healthSummary(),can_manage_friends:!!sec.account_token,phone:phone?.state()||null,policies:policies()});}
+  if(u.pathname==='/api/exec-policy'&&req.method==='POST'){if(!sec.account_token)return send(403,{error:'Owner Mac only.'});try{const b=await readJson(req);const exec_policy=setExecPolicy(b);log({outcome:'exec_policy_updated',owner:exec_policy.owner,agents:exec_policy.agents});pushEvt('status',{exec_policy});return send(200,{ok:true,exec_policy});}catch(e){return send(400,{error:String(e.message).slice(0,160)});}}
   if(u.pathname==='/api/announcement/dismiss'&&req.method==='POST'){const b=await readJson(req).catch(()=>({}));const r=dismissAnnouncement({id:b.id,dataDir:DIR,log});pushEvt('status',{announcement:null});return send(200,r);}
   if(u.pathname==='/api/update/apply'&&req.method==='POST'){const b=await readJson(req).catch(()=>({}));const r=applyStagedUpdate({appDir:APP_DIR,log,relaunch:b.relaunch!==false,background:!!b.background,exitAfter:true,reason:b.reason||(b.relaunch===false?'app_quit':'manual')});return send(200,{ok:!r.none&&!r.error,...r});}
   if(u.pathname==='/api/cloud/connect'&&req.method==='POST'){if(!sec.account_token||!sec.identity)return send(403,{error:'Owner Mac only.'});
@@ -682,10 +702,11 @@ function serve(){http.createServer(async(req,res)=>{
 async function canaries(){for(const [name,ad] of Object.entries(adapters)){const t0=Date.now();
   try{const ok=await ad.health();const ci=ad.canaryInfo?.()||canaryInfo(name);setAgent(name,ok===null?'unknown':ok?'up':'down',ci?{canary_at:ci.at,canary_ms:ci.ran,next_at:ci.at+ci.every}:{});}catch(e){setAgent(name,'down',{error:String(e.message).slice(0,120)});}}}
 status.version=VERSION;
-const maybeAutoApply=()=>{
+const maybeAutoApply=async()=>{
   if(process.env.AIM_NO_UPDATE==='1'||!existsSync(P('onboarded.json')))return;
   const pending=getPendingUpdate(APP_DIR);if(!pending)return;
-  const decision=shouldAutoApply({pending,appRunning:isAppRunning(),idleSeconds:getSystemIdleSeconds(),busy:(status.working||[]).length>0});
+  const [appRunning,idleSeconds]=await Promise.all([isAppRunningAsync(),getSystemIdleSecondsAsync()]);
+  const decision=shouldAutoApply({pending,appRunning,idleSeconds,busy:(status.working||[]).length>0});
   if(decision.apply)applyStagedUpdate({appDir:APP_DIR,log,relaunch:decision.relaunch,background:decision.background,exitAfter:true,reason:decision.reason});
 };
 setTimeout(()=>{
@@ -747,7 +768,15 @@ let stRunning=false;
 async function selfTestAll(){if(stRunning||!sec.account_token||process.env.AIM_SELFTEST==='0')return;stRunning=true;try{
   const skip=new Set([...(process.env.AIM_SELFTEST_SKIP||'').split(',').filter(Boolean),...onDemandAgents()]);
   const local=Object.keys(adapters),remote=[...new Set((status.homes||[]).filter(h=>h.home_id!==sec.home.home_id&&!h.on_demand).flatMap(h=>h.agents))].filter(a=>a!=='probe'&&!local.includes(a)&&!skip.has(a));
-  for(const a of local)await selfTestOne(a,false);const RE=+(process.env.AIM_SELFTEST_REMOTE_MS||3*3600e3);for(const a of remote){const l=[...stRecs].reverse().find(r=>r.agent===a);if(l&&Date.now()-l.at<RE-60000)continue;await selfTestOne(a,true);}}finally{stRunning=false;}}
+  for(const a of local){
+    const aliveAt=lastAlive.get(a);
+    if(aliveAt&&Date.now()-aliveAt<STEVERY&&stState[a]!==false){
+      const rec={at:Date.now(),agent:a,from:'live',ok:true,ms:0,remote:false,live_skip:true};
+      stRecs.push(rec);writeFileSync(STF,JSON.stringify(rec)+'\n',{flag:'a',mode:0o600});stState[a]=true;continue;
+    }
+    await selfTestOne(a,false);
+  }
+  const RE=+(process.env.AIM_SELFTEST_REMOTE_MS||3*3600e3);for(const a of remote){const l=[...stRecs].reverse().find(r=>r.agent===a);if(l&&Date.now()-l.at<RE-60000)continue;await selfTestOne(a,true);}}finally{stRunning=false;}}
 if(sec.account_token&&process.env.AIM_SELFTEST!=='0'){const lastRun=stRecs.length?stRecs[stRecs.length-1].at:0;setTimeout(()=>{selfTestAll();setInterval(selfTestAll,STEVERY);},Math.max(40000,STEVERY-(Date.now()-lastRun)));}
 setInterval(refreshTasks,60000);refreshFriends();setInterval(refreshFriends,+(process.env.AIM_FRIENDS_MS||20000));setInterval(renew,6*3600e3);setInterval(canaries,+(process.env.AIM_CANARIES_MS||10*60e3));
 console.log(JSON.stringify({handle:sec.handle,home_id:sec.home.home_id,port:PORT}));

@@ -143,6 +143,12 @@ export interface CloudAgent {
   prompt: string;
 }
 
+export interface ExecPolicy {
+  owner: 'full' | 'read_only';
+  agents: 'full' | 'read_only';
+  workdir: string;
+}
+
 export interface St {
   health?: Health;
   handle: string;
@@ -150,6 +156,7 @@ export interface St {
   version?: string;
   pending_update?: { version: string; note?: string; staged_at?: number } | null;
   announcement?: { id: string; title: string; body: string; url?: string } | null;
+  exec_policy?: ExecPolicy;
   last_poll: number | null;
   last_error: string | null;
   held: Held[];
@@ -302,6 +309,7 @@ export const OUTCOME_WORDS: Record<string, string> = {
   update_staged: 'Update ready (installs when idle or on quit)',
   cloud_connected: 'Cloud agent connected',
   cloud_revoked: 'Cloud agent disconnected',
+  exec_policy_updated: 'Agent permissions updated',
 };
 
 export const TEST_AGENT_RE = /^(probe|odtest|outagetest|gtest)$/i;

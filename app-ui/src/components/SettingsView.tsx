@@ -99,6 +99,127 @@ function formatHealthSummary(h?: Health): { title: string; detail: string } {
   };
 }
 
+function AgentPermissions({
+  s,
+  setMsg,
+  reload,
+}: {
+  s: St;
+  setMsg: (m: string) => void;
+  reload: () => void;
+}): ReactElement {
+  const pol = s.exec_policy ?? { owner: 'full' as const, agents: 'read_only' as const, workdir: '' };
+  const [workdir, setWorkdir] = useState(pol.workdir);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setWorkdir(pol.workdir);
+  }, [pol.workdir]);
+
+  async function savePatch(patch: Partial<{ owner: 'full' | 'read_only'; agents: 'full' | 'read_only'; workdir: string }>, okText: string) {
+    setSaving(true);
+    try {
+      const r = await api('/api/exec-policy', patch);
+      if (apiFailed(r)) {
+        setMsg(r.error ?? 'Could not update agent permissions.');
+      } else {
+        playSound('tap');
+        setMsg(okText);
+        reload();
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="sys-card">
+      <div className="sys-row" style={{ alignItems: 'center', gap: 12 }}>
+        <div>
+          <span className="sys-title">When you message an agent</span>
+          <p className="sys-sub">
+            Full action lets local agents run tools and edit files in your workspace.
+          </p>
+        </div>
+        <div className="seg" role="group" aria-label="Direct owner message permissions" style={{ flexShrink: 0 }}>
+          <button
+            type="button"
+            disabled={saving}
+            className={pol.owner === 'full' ? 'on' : ''}
+            onClick={() => void savePatch({ owner: 'full' }, 'Direct messages set to Full action.')}
+          >
+            Full action
+          </button>
+          <button
+            type="button"
+            disabled={saving}
+            className={pol.owner === 'read_only' ? 'on' : ''}
+            onClick={() => void savePatch({ owner: 'read_only' }, 'Direct messages set to Read-only.')}
+          >
+            Read-only
+          </button>
+        </div>
+      </div>
+
+      <div className="sys-row" style={{ alignItems: 'center', gap: 12, marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--line)' }}>
+        <div>
+          <span className="sys-title">When your agents message each other</span>
+          <p className="sys-sub">
+            Keep read-only for coordination, or enable full action for autonomous handoffs.
+          </p>
+        </div>
+        <div className="seg" role="group" aria-label="Agent-to-agent permissions" style={{ flexShrink: 0 }}>
+          <button
+            type="button"
+            disabled={saving}
+            className={pol.agents === 'read_only' ? 'on' : ''}
+            onClick={() => void savePatch({ agents: 'read_only' }, 'Agent-to-agent set to Read-only.')}
+          >
+            Read-only
+          </button>
+          <button
+            type="button"
+            disabled={saving}
+            className={pol.agents === 'full' ? 'on' : ''}
+            onClick={() => void savePatch({ agents: 'full' }, 'Agent-to-agent set to Full action.')}
+          >
+            Full action
+          </button>
+        </div>
+      </div>
+
+      <form
+        className="keyrow"
+        style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--line)' }}
+        onSubmit={(e) => {
+          e.preventDefault();
+          void savePatch({ workdir }, 'Workspace folder updated.');
+        }}
+      >
+        <input
+          type="text"
+          value={workdir}
+          onChange={(e) => setWorkdir(e.target.value)}
+          placeholder="~/Projects"
+          aria-label="Workspace folder for local agents"
+          style={{ flex: 1 }}
+        />
+        <Button
+          size="sm"
+          variant="secondary"
+          type="submit"
+          disabled={saving || workdir.trim() === pol.workdir}
+        >
+          Save folder
+        </Button>
+      </form>
+      <p className="sys-sub" style={{ marginTop: 8, marginBottom: 0 }}>
+        Messages from other people's accounts are always tool-less and isolated.
+      </p>
+    </div>
+  );
+}
+
 function AgentAccess({ s }: { s: St }): ReactElement {
   const rows = agentRows(s);
   return (
@@ -1019,7 +1140,7 @@ export function SettingsView({
     (usageEntries.length
       ? usageEntries.map(([k, u]) => `${ag(k).label} ${u.today}/${u.budget ?? '∞'}`).join(' · ') +
         ' · '
-      : '') + 'Grok Bot 15/day';
+      : '') + 'Grok Bot 60/day';
 
   return (
     <>
@@ -1053,6 +1174,8 @@ export function SettingsView({
         <>
           <h2>Connect agents</h2>
           <Connect s={s} setMsg={setMsg} reload={reloadStatus} />
+          <h2>Agent permissions</h2>
+          <AgentPermissions s={s} setMsg={setMsg} reload={reloadStatus} />
           <div className={'set-drawer' + (sessionsOpen ? ' open' : '')}>
             <button
               type="button"

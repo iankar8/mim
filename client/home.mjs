@@ -22,9 +22,15 @@ export class Home{
     const from={handle:this.st.handle,agent:fromAgent,home:this.st.home_id},to={handle:toHandle,agent:toAgent};
     const targetIds=new Set(rec.homes.map(h=>h.home_id));
     const copies=rec.homes.map(h=>({to_home:h.home_id,envelope:A.seal(this.st.device,from,to,h.cert.payload.box_key,body)}));
-    const r=await this.api('/v2/send',{id,to_handle:toHandle,to_agent:toAgent,copies});
-    if(toHandle===this.st.handle&&toAgent!=='me'&&!body?.receipt&&!body?.task&&!body?.reaction&&!body?._cc&&Array.isArray(rec.allHomes)){
-      const ccHomes=rec.allHomes.filter(h=>!targetIds.has(h.home_id)&&h.home_id!==this.st.home_id);
+    const r=await this.api('/v2/send',{id,to_handle:toHandle,to_agent:toAgent,owner_direct:fromAgent==='me',copies});
+    const isSt=String(id||'').startsWith('st_')||String(body?.text||'').startsWith('AIM self-test');
+    if(!isSt&&toHandle===this.st.handle&&toAgent!=='me'&&!body?.receipt&&!body?.task&&!body?.reaction&&!body?._cc&&Array.isArray(rec.allHomes)){
+      const UI_AGENTS=new Set(['codex','claude','opencode','agy','web']);
+      const ccHomes=rec.allHomes.filter(h=>{
+        if(targetIds.has(h.home_id)||h.home_id===this.st.home_id)return false;
+        const ags=h.cert?.payload?.agents||[];
+        return ags.length>1||ags.some(a=>UI_AGENTS.has(a));
+      });
       if(ccHomes.length){
         const ccTo={handle:toHandle,agent:'me'},ccBody={_cc:{id,to:toAgent,text:body?.text,in_reply_to:body?.in_reply_to}};
         const ccCopies=ccHomes.map(h=>({to_home:h.home_id,envelope:A.seal(this.st.device,from,ccTo,h.cert.payload.box_key,ccBody)}));

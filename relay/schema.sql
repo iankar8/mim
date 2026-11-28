@@ -21,3 +21,7 @@ CREATE TABLE IF NOT EXISTS connects(code TEXT PRIMARY KEY, handle TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS cloud_homes(token_hash TEXT PRIMARY KEY, handle TEXT NOT NULL, agent TEXT NOT NULL, home_id TEXT NOT NULL, device_enc TEXT NOT NULL, home_token_enc TEXT NOT NULL, state_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, last_used INTEGER);
 CREATE TABLE IF NOT EXISTS cloud_setups(setup_id TEXT PRIMARY KEY, handle TEXT NOT NULL, agent TEXT NOT NULL, home_id TEXT NOT NULL, code TEXT NOT NULL, device_enc TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS waitlist(id TEXT PRIMARY KEY, x_handle TEXT NOT NULL, desired_handle TEXT, agents TEXT, use_case TEXT, email TEXT, source TEXT, country TEXT, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS downloads(file TEXT, at INTEGER, country TEXT, visitor TEXT, bot INTEGER, partial INTEGER);
+CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages(to_home, acked, expires_at);
+CREATE INDEX IF NOT EXISTS idx_rate_lookup ON rate(handle, kind, at);
+CREATE INDEX IF NOT EXISTS idx_wake_log_lookup ON wake_log(handle, agent, at);
