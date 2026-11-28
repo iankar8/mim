@@ -1,0 +1,43 @@
+// Home: holds device keys, pairs, renews its certificate, sends and receives for local agents.
+import * as A from './aim.mjs';
+export class Home{
+  constructor({relay,state={},save=()=>{},fetchImpl=fetch}){this.relay=relay;this.st=state;this.save=save;this.f=fetchImpl;this.pins=new A.Pins(state.pins||(state.pins={}));}
+  async api(path,body,token=this.st.home_token){const r=await this.f(this.relay+path,{method:body?'POST':'GET',headers:{'content-type':'application/json',...(token?{authorization:'Bearer '+token}:{})},body:body?JSON.stringify(body):undefined});
+    const j=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(j.error||('HTTP '+r.status));e.status=r.status;throw e;}return j;}
+  async requestPairing(handle,agents){await A.ready;this.st.device=A.newDevice();this.st.handle=handle;this.st.agents=agents;
+    const r=await this.api('/v2/pair/request',{handle,sign_key:this.st.device.sign_pub,box_key:this.st.device.box_pub,agents});Object.assign(this.st,{code:r.code,home_id:r.home_id});this.save(this.st);return r.code;}
+  async claim(){const r=await this.api('/v2/pair/claim',{code:this.st.code,home_id:this.st.home_id},null);this.st.home_token=r.home_token;delete this.st.code;this.save(this.st);return r;}
+  // Approver side (identity holder): verify the pending request matches what the user sees, then certify.
+  static async approve({relay,accountToken,identity,handle,code,fetchImpl=fetch}){const h=new Home({relay,fetchImpl});
+    const p=await h.api('/v2/pair/pending?code='+encodeURIComponent(code),null,accountToken);
+    const cert=A.certify(identity,{handle,home_id:p.home_id,sign_key:p.sign_key,box_key:p.box_key,agents:p.agents});await h.api('/v2/pair/approve',{code,cert},accountToken);return p;}
+  async renew(identity){const id=await this.api('/v2/identity/'+this.st.handle);const mine=id.homes.find(x=>x.home_id===this.st.home_id);
+    const cert=A.certify(identity,{handle:this.st.handle,home_id:this.st.home_id,sign_key:this.st.device.sign_pub,box_key:this.st.device.box_pub,agents:this.st.agents});return this.api('/v2/home/cert',{cert});}
+  // Identity holder renews every home on the account, keeping each home's keys and agents (signature must already be ours).
+  static async renewAll({relay,accountToken,identity,handle,fetchImpl=fetch,agentsFor={}}){const h=new Home({relay,fetchImpl});const id=await h.api('/v2/identity/'+handle);const out=[];
+    for(const x of id.homes){const p=x.cert.payload;if(!A.verify(identity.pub,x.cert)||p.handle!==handle)continue;
+      const cert=A.certify(identity,{handle,home_id:p.home_id,sign_key:p.sign_key,box_key:p.box_key,agents:agentsFor[p.home_id]||p.agents});await h.api('/v2/home/cert',{cert},accountToken);out.push(p.home_id);}return out;}
+  async send(fromAgent,toHandle,toAgent,body,id='m_'+crypto.randomUUID().replaceAll('-','')){await A.ready;
+    const rec=await A.resolve(p=>this.api(p),this.pins,toHandle,toAgent==='me'?'*':toAgent);this.save(this.st);
+    const from={handle:this.st.handle,agent:fromAgent,home:this.st.home_id},to={handle:toHandle,agent:toAgent};
+    const targetIds=new Set(rec.homes.map(h=>h.home_id));
+    const copies=rec.homes.map(h=>({to_home:h.home_id,envelope:A.seal(this.st.device,from,to,h.cert.payload.box_key,body)}));
+    const r=await this.api('/v2/send',{id,to_handle:toHandle,to_agent:toAgent,copies});
+    if(toHandle===this.st.handle&&toAgent!=='me'&&!body?.receipt&&!body?.task&&!body?.reaction&&!body?._cc&&Array.isArray(rec.allHomes)){
+      const ccHomes=rec.allHomes.filter(h=>!targetIds.has(h.home_id)&&h.home_id!==this.st.home_id);
+      if(ccHomes.length){
+        const ccTo={handle:toHandle,agent:'me'},ccBody={_cc:{id,to:toAgent,text:body?.text,in_reply_to:body?.in_reply_to}};
+        const ccCopies=ccHomes.map(h=>({to_home:h.home_id,envelope:A.seal(this.st.device,from,ccTo,h.cert.payload.box_key,ccBody)}));
+        await this.api('/v2/send',{id:'cc_'+id,to_handle:toHandle,to_agent:'me',copies:ccCopies}).catch(()=>{});}}
+    return {id,...r};}
+  async inbox(){await A.ready;const {messages}=await this.api('/v2/inbox');const out=[],bad=[];
+    for(const m of messages){try{const id=await this.api('/v2/identity/'+m.from_handle);if(this.pins.check(m.from_handle,id.identity_key)==='changed')throw new Error('sender identity changed');
+      const h=id.homes.find(x=>x.home_id===m.from_home);if(!h||!A.checkCert(id.identity_key,m.from_handle,h.cert))throw new Error('sender home not verified');
+      const p=A.open(this.st.device,m.envelope,h.cert.payload.sign_key);if(p.from.handle!==m.from_handle||p.from.home!==m.from_home||p.to.agent!==m.to_agent||p.to.handle!==this.st.handle)throw new Error('routing mismatch');
+      out.push({id:m.id,from:p.from,to:p.to,body:p.body,sent_at:p.sent_at});}catch(e){bad.push({id:m.id,error:e.message});}}
+    this.save(this.st);return {messages:out,rejected:bad};}
+  async attach(toHandle,name,bytes){await A.ready;const L=A.lockFile(bytes);const r=await this.f(this.relay+'/v2/blob?to='+toHandle,{method:'POST',headers:{authorization:'Bearer '+this.st.home_token,'content-type':'application/octet-stream'},body:L.cipher});
+    const j=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(j.error||'HTTP '+r.status);e.status=r.status;throw e;}return {blob:j.blob,name:String(name).slice(0,120),size:L.size,sha256:L.sha256,key:L.key,nonce:L.nonce};}
+  async fetchFile(att){await A.ready;const r=await this.f(this.relay+'/v2/blob/'+att.blob,{headers:{authorization:'Bearer '+this.st.home_token}});if(!r.ok){const e=new Error('download HTTP '+r.status);e.status=r.status;throw e;}return A.unlockFile(await r.arrayBuffer(),att);}
+  ack(ids){return this.api('/v2/ack',{ids});}
+}

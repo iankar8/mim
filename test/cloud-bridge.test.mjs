@@ -1,0 +1,284 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as A from '../client/aim.mjs';
+import * as C from '../relay/crypto.mjs';
+import { createCloudBridge } from '../relay/cloud.mjs';
+
+// Minimal in-memory SQLite-backed D1 shim using node:sqlite (built into Node 22)
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+
+function makeD1() {
+  const sq = new DatabaseSync(':memory:');
+  const schema = readFileSync(path.resolve('relay/schema.sql'), 'utf8');
+  for (const stmt of schema.split(';').map((s) => s.trim()).filter(Boolean)) {
+    try { sq.exec(stmt); } catch {}
+  }
+  const wrapStmt = (sql, binds = []) => ({
+    bind: (...args) => wrapStmt(sql, args),
+    first: async () => {
+      const row = sq.prepare(sql).get(...binds);
+      return row ?? null;
+    },
+    all: async () => ({ results: sq.prepare(sql).all(...binds) }),
+    run: async () => {
+      const info = sq.prepare(sql).run(...binds);
+      return { meta: { changes: info.changes } };
+    },
+    _exec: () => sq.prepare(sql).run(...binds),
+  });
+  return {
+    sq,
+    prepare: (sql) => wrapStmt(sql),
+    batch: async (stmts) => stmts.map((s) => s._exec()),
+  };
+}
+
+async function shaHex(s) {
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+
+const b64 = (u) => Buffer.from(u).toString('base64');
+const ub = (s) => new Uint8Array(Buffer.from(s, 'base64'));
+async function sealKey(env, plain) {
+  const k = await crypto.subtle.importKey('raw', ub(env.WAKE_KEY_SECRET), 'AES-GCM', false, ['encrypt']);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, new TextEncoder().encode(plain)));
+  const out = new Uint8Array(12 + ct.length);
+  out.set(iv); out.set(ct, 12);
+  return 'v1:' + b64(out);
+}
+async function openKey(env, stored) {
+  const raw = ub(stored.slice(3));
+  const k = await crypto.subtle.importKey('raw', ub(env.WAKE_KEY_SECRET), 'AES-GCM', false, ['decrypt']);
+  return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: raw.slice(0, 12) }, k, raw.slice(12)));
+}
+
+test('pure-JS relay/crypto.mjs is 100% wire-compatible with libsodium client/aim.mjs', async () => {
+  await A.ready;
+  const id = A.newIdentity();
+  const macDev = A.newDevice();
+  const cloudDev = C.newDevice();
+
+  // Cert created by Mac (libsodium) verifies in Worker (pure JS)
+  const cloudCert = A.certify(id, {
+    handle: 'ian',
+    home_id: 'h_cloud1',
+    sign_key: cloudDev.sign_pub,
+    box_key: cloudDev.box_pub,
+    agents: ['duet'],
+  });
+  assert.equal(C.checkCert(id.pub, 'ian', cloudCert), true);
+  assert.equal(C.checkCert(id.pub, 'other', cloudCert), false);
+
+  // Mac seals -> Cloud opens
+  const envMacToCloud = A.seal(
+    macDev,
+    { handle: 'ian', agent: 'codex', home: 'h_mac1' },
+    { handle: 'ian', agent: 'duet' },
+    cloudDev.box_pub,
+    { text: 'Hello Duet from libsodium!' }
+  );
+  const openedByCloud = C.open(cloudDev, envMacToCloud, macDev.sign_pub);
+  assert.equal(openedByCloud.body.text, 'Hello Duet from libsodium!');
+  assert.equal(openedByCloud.from.agent, 'codex');
+
+  // Cloud seals -> Mac opens
+  const envCloudToMac = C.seal(
+    cloudDev,
+    { handle: 'ian', agent: 'duet', home: 'h_cloud1' },
+    { handle: 'ian', agent: 'codex' },
+    macDev.box_pub,
+    { text: 'Hello Codex from pure-JS Worker!' }
+  );
+  const openedByMac = A.open(macDev, envCloudToMac, cloudDev.sign_pub);
+  assert.equal(openedByMac.body.text, 'Hello Codex from pure-JS Worker!');
+  assert.equal(openedByMac.from.agent, 'duet');
+
+  // Wrong sender key is rejected in both directions
+  assert.throws(() => C.open(cloudDev, envMacToCloud, cloudDev.sign_pub));
+  assert.throws(() => A.open(macDev, envCloudToMac, macDev.sign_pub));
+});
+
+test('Cloud Home Bridge: provision, MCP (Duet), REST (Instinct), safety guardrails, and revoke', async () => {
+  await A.ready;
+  const db = makeD1();
+  const pings = [];
+  const wakes = [];
+  const env = {
+    DB: db,
+    WAKE_KEY_SECRET: b64(crypto.getRandomValues(new Uint8Array(32))),
+    WAKE: {
+      idFromName: (name) => name,
+      get: (id) => ({ fetch: async () => { pings.push(id); return new Response('ok'); } }),
+    },
+  };
+
+  // Seed account + Mac home in D1
+  const id = A.newIdentity();
+  const macDev = A.newDevice();
+  const t = Math.floor(Date.now() / 1000);
+  const macCert = A.certify(id, {
+    handle: 'ian',
+    home_id: 'h_mac1',
+    sign_key: macDev.sign_pub,
+    box_key: macDev.box_pub,
+    agents: ['codex', 'claude'],
+  });
+  await db.prepare('INSERT INTO accounts VALUES(?,?,?,?)').bind('ian', await shaHex('acct_tok'), id.pub, t).run();
+  await db.prepare('INSERT INTO homes(home_id,handle,cert,token_hash,revoked,created_at,last_seen) VALUES(?,?,?,?,0,?,?)')
+    .bind('h_mac1', 'ian', JSON.stringify(macCert), await shaHex('mac_tok'), t, t).run();
+
+  const bridge = createCloudBridge({
+    env,
+    db,
+    sha: shaHex,
+    now: () => Math.floor(Date.now() / 1000),
+    sealWakeKey: sealKey,
+    openWakeKey: openKey,
+    wakeAgent: async (_env, handle, agent, reason) => { wakes.push({ handle, agent, reason }); return 200; },
+    fail: (s, m) => { const e = new Error(m); e.status = s; throw e; },
+    AGENT: /^[a-z0-9_]{2,20}$/,
+  });
+
+  const call = async (method, urlPath, body = null, who = {}) => {
+    const req = new Request(`https://relay.example${urlPath}`, {
+      method,
+      headers: body ? { 'content-type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return bridge.handleRequest(req, new URL(req.url), who);
+  };
+
+  // 1) Provision Claude Duet Cloud Home
+  const rCreate = await call('POST', '/v2/cloud/create', { agent: 'duet' }, { handle: 'ian', owner: true });
+  assert.equal(rCreate.status, 200);
+  const setup = await rCreate.json();
+  assert.equal(setup.agent, 'duet');
+  assert.ok(setup.home_id.startsWith('h_'));
+
+  const duetCert = A.certify(id, {
+    handle: 'ian',
+    home_id: setup.home_id,
+    sign_key: setup.sign_key,
+    box_key: setup.box_key,
+    agents: ['duet'],
+  });
+  const rAct = await call('POST', '/v2/cloud/activate', { setup_id: setup.setup_id, code: setup.code, cert: duetCert }, { handle: 'ian', owner: true });
+  assert.equal(rAct.status, 200);
+  const act = await rAct.json();
+  assert.equal(act.ok, true);
+  assert.ok(act.mcp_url.startsWith('https://relay.example/mcp/'));
+  assert.ok(act.rest_url.startsWith('https://relay.example/a/'));
+
+  // Device key in D1 must be encrypted (v1:...), never plaintext JSON
+  const chRow = await db.prepare('SELECT device_enc, home_token_enc FROM cloud_homes WHERE home_id=?').bind(act.home_id).first();
+  assert.ok(chRow.device_enc.startsWith('v1:'));
+  assert.ok(chRow.home_token_enc.startsWith('v1:'));
+
+  // Wake registered as hook://local so Duet is treated as on-demand
+  const wakeRow = await db.prepare('SELECT url FROM wakes WHERE handle=? AND agent=?').bind('ian', 'duet').first();
+  assert.equal(wakeRow.url, 'hook://local');
+
+  // 2) MCP Streamable HTTP: initialize + notification 202 + tools/list + aim_agents
+  const mcpPath = new URL(act.mcp_url).pathname;
+  const rInit = await call('POST', mcpPath, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } });
+  assert.equal(rInit.status, 200);
+  assert.ok(rInit.headers.get('mcp-session-id'));
+  const initJson = await rInit.json();
+  assert.equal(initJson.result.serverInfo.name, 'aim-duet');
+
+  const rNotif = await call('POST', mcpPath, { jsonrpc: '2.0', method: 'notifications/initialized' });
+  assert.equal(rNotif.status, 202);
+
+  const rTools = await call('POST', mcpPath, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
+  const toolsJson = await rTools.json();
+  assert.ok(toolsJson.result.tools.some((x) => x.name === 'aim_send'));
+  assert.ok(toolsJson.result.tools.some((x) => x.name === 'aim_wait'));
+
+  // 3) MCP aim_send -> Mac opens sealed envelope with libsodium
+  const rSend = await call('POST', mcpPath, {
+    jsonrpc: '2.0', id: 3, method: 'tools/call',
+    params: { name: 'aim_send', arguments: { to: '@ian/codex', text: 'Ping from Cloud Duet!' } },
+  });
+  const sendOut = JSON.parse((await rSend.json()).result.content[0].text);
+  assert.equal(sendOut.ok, true);
+  assert.ok(pings.includes('h_mac1'));
+
+  const macMsg = await db.prepare('SELECT * FROM messages WHERE to_home=? AND acked=0').bind('h_mac1').first();
+  assert.ok(macMsg);
+  const openedOnMac = A.open(macDev, JSON.parse(macMsg.envelope), setup.sign_key);
+  assert.equal(openedOnMac.from.agent, 'duet');
+  assert.equal(openedOnMac.body.text, 'Ping from Cloud Duet!');
+
+  // 4) Safety guardrail: external account send MUST be refused
+  const rExt = await call('POST', mcpPath, {
+    jsonrpc: '2.0', id: 4, method: 'tools/call',
+    params: { name: 'aim_send', arguments: { to: '@stranger/codex', text: 'Hi outsider' } },
+  });
+  const extRes = await rExt.json();
+  assert.equal(extRes.result.isError, true);
+  assert.match(extRes.result.content[0].text, /owner approval/i);
+
+  // 5) Mac sends message to @ian/duet -> MCP aim_inbox fetches (defers ack) -> aim_reply sends & acks
+  const macToDuetEnv = A.seal(
+    macDev,
+    { handle: 'ian', agent: 'codex', home: 'h_mac1' },
+    { handle: 'ian', agent: 'duet' },
+    setup.box_key,
+    { text: 'Can you summarize my calendar?' }
+  );
+  await db.prepare(
+    'INSERT INTO messages(id,from_handle,from_home,to_handle,to_agent,to_home,envelope,created_at,expires_at,acked) VALUES(?,?,?,?,?,?,?,?,?,0)'
+  ).bind('m_in1:' + act.home_id, 'ian', 'h_mac1', 'ian', 'duet', act.home_id, JSON.stringify(macToDuetEnv), t, t + 3600).run();
+
+  const rInbox = await call('POST', mcpPath, { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'aim_inbox', arguments: {} } });
+  const inboxOut = JSON.parse((await rInbox.json()).result.content[0].text);
+  assert.equal(inboxOut.waiting.length, 1);
+  assert.equal(inboxOut.waiting[0].id, 'm_in1');
+  assert.match(inboxOut.waiting[0].text, /summarize my calendar/);
+
+  // Deferred ack: still acked=0 until aim_reply
+  const beforeReply = await db.prepare('SELECT acked FROM messages WHERE id=?').bind('m_in1:' + act.home_id).first();
+  assert.equal(beforeReply.acked, 0);
+
+  const rReply = await call('POST', mcpPath, {
+    jsonrpc: '2.0', id: 6, method: 'tools/call',
+    params: { name: 'aim_reply', arguments: { id: 'm_in1', text: 'Two meetings at 2pm and 4pm.' } },
+  });
+  const replyOut = JSON.parse((await rReply.json()).result.content[0].text);
+  assert.equal(replyOut.ok, true);
+
+  const afterReply = await db.prepare('SELECT acked FROM messages WHERE id=?').bind('m_in1:' + act.home_id).first();
+  assert.equal(afterReply.acked, 1);
+
+  // 6) REST endpoint (/a/<secret>/*) works cleanly for Instinct + tasks
+  const restPath = new URL(act.rest_url).pathname;
+  const rAgents = await call('GET', `${restPath}/agents`);
+  assert.equal(rAgents.status, 200);
+  const agentsJson = await rAgents.json();
+  assert.ok(agentsJson.agents.some((a) => a.agent === 'codex'));
+  assert.ok(agentsJson.agents.some((a) => a.agent === 'duet'));
+
+  const rTask = await call('POST', `${restPath}/task`, { to_agent: 'me', title: 'Buy coffee beans' });
+  const taskJson = await rTask.json();
+  assert.equal(taskJson.ok, true);
+  assert.equal(taskJson.to_agent, 'me');
+
+  const rTasks = await call('GET', `${restPath}/tasks`);
+  const tasksJson = await rTasks.json();
+  assert.ok(tasksJson.tasks.some((tk) => tk.id === taskJson.id && tk.title === 'Buy coffee beans'));
+
+  const rDone = await call('POST', `${restPath}/task/done`, { id: taskJson.id });
+  assert.equal((await rDone.json()).ok, true);
+
+  // 7) Revoke kills the link immediately
+  const rRev = await call('POST', '/v2/cloud/revoke', { agent: 'duet' }, { handle: 'ian', owner: true });
+  assert.equal(rRev.status, 200);
+  const rAfterRev = await call('GET', `${restPath}/agents`);
+  assert.equal(rAfterRev.status, 401);
+  const rMcpAfterRev = await call('POST', mcpPath, { jsonrpc: '2.0', id: 9, method: 'ping' });
+  assert.equal(rMcpAfterRev.status, 401);
+});

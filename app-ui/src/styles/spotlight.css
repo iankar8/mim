@@ -1,0 +1,221 @@
+/* Apple Liquid Glass Spotlight × Raycast command bar (⌘⇧M) & dismissible announcement banner */
+.spot{
+  display:flex;flex-direction:column;height:100vh;width:100vw;box-sizing:border-box;
+  background:transparent;color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','SF Pro Text','Geist Variable',system-ui,sans-serif;
+  -webkit-font-smoothing:antialiased;
+  user-select:none;overflow:hidden;
+  border-radius:26px;
+  box-shadow:inset 0 0.5px 0 rgba(255,255,255,.26);
+}
+.spot.expanded{border-radius:22px}
+:root:not([data-theme=dark]) .spot{
+  box-shadow:inset 0 0.5px 0 rgba(255,255,255,.72);
+}
+
+/* Top Spotlight Command Bar (68px) */
+.spot-bar{
+  height:68px;flex:none;display:flex;align-items:center;gap:12px;
+  padding:0 18px 0 20px;box-sizing:border-box;
+}
+.spot-brand{
+  display:inline-flex;align-items:center;justify-content:center;flex:none;
+  color:var(--text);opacity:.78;
+}
+.spot-brand .aimlogo{width:20px;height:20px}
+
+.spot-pills{
+  display:flex;align-items:center;gap:7px;flex:1;min-width:0;overflow:hidden;
+}
+
+.spot-pill{
+  flex:none;display:inline-flex;align-items:center;gap:5px;
+  height:28px;padding:0 8px 0 6px;border-radius:999px;
+  background:rgba(255,255,255,.13);border:0.5px solid rgba(255,255,255,.20);
+  color:var(--text);
+  font-family:ui-monospace,'SF Mono','Geist Mono Variable',monospace;
+  font-size:12px;font-weight:580;
+}
+:root:not([data-theme=dark]) .spot-pill{
+  background:rgba(0,0,0,.07);border-color:rgba(0,0,0,.12);
+}
+.spot-pill.here{
+  background:rgba(10,132,255,.22);border-color:rgba(10,132,255,.42);color:#fff;
+}
+:root:not([data-theme=dark]) .spot-pill.here{
+  background:rgba(0,122,255,.14);border-color:rgba(0,122,255,.32);color:#005cc5;
+}
+.spot-pill button{
+  appearance:none;border:0;background:transparent;color:inherit;opacity:.62;
+  display:inline-flex;align-items:center;justify-content:center;
+  width:15px;height:15px;border-radius:50%;padding:0;cursor:pointer;
+}
+.spot-pill button:hover{opacity:1;background:rgba(255,255,255,.16)}
+
+/* Spotlight-scale airy borderless input */
+.spot-input{
+  flex:1;min-width:120px;border:0;background:transparent;color:var(--text);
+  font-size:19px;font-weight:420;line-height:1.25;letter-spacing:-.018em;
+  outline:none;padding:2px 0;caret-color:#0a84ff;
+}
+.spot-input::placeholder{
+  color:var(--mute);opacity:.78;font-weight:380;
+}
+
+.spot-trail{flex:none;display:inline-flex;align-items:center;gap:6px}
+
+.spot-send{
+  appearance:none;display:inline-flex;align-items:center;gap:6px;
+  height:32px;padding:0 13px;border-radius:999px;border:0;cursor:pointer;
+  background:linear-gradient(180deg,#0a84ff 0%,#006ee6 100%);
+  color:#fff;font-size:12.5px;font-weight:600;letter-spacing:-.01em;
+  box-shadow:inset 0 0.5px 0 rgba(255,255,255,.38),0 4px 14px -4px rgba(0,113,227,.58);
+  transition:transform .12s ease,opacity .14s ease;
+}
+.spot-send:hover{opacity:.94}
+.spot-send:active{transform:scale(.96)}
+.spot-send:disabled{opacity:.42;cursor:default}
+
+.spot-kbd-btn{
+  appearance:none;display:inline-flex;align-items:center;gap:6px;
+  height:28px;padding:0 9px 0 6px;border-radius:9px;cursor:pointer;
+  border:0.5px solid rgba(255,255,255,.12);
+  background:rgba(255,255,255,.06);color:var(--sub);
+  font-size:11.5px;font-weight:500;
+  transition:background-color .14s ease,color .14s ease,border-color .14s ease;
+}
+:root:not([data-theme=dark]) .spot-kbd-btn{
+  border-color:rgba(0,0,0,.09);background:rgba(0,0,0,.04);
+}
+.spot-kbd-btn:hover,.spot-kbd-btn.on{
+  background:rgba(255,255,255,.13);color:var(--text);border-color:rgba(255,255,255,.22);
+}
+:root:not([data-theme=dark]) .spot-kbd-btn:hover,
+:root:not([data-theme=dark]) .spot-kbd-btn.on{
+  background:rgba(0,0,0,.085);color:var(--text);border-color:rgba(0,0,0,.16);
+}
+
+.spot kbd{
+  display:inline-flex;align-items:center;justify-content:center;
+  min-width:19px;height:18px;padding:0 5px;border-radius:5px;
+  background:rgba(255,255,255,.11);border:0.5px solid rgba(255,255,255,.16);
+  color:var(--text);font-family:ui-monospace,'SF Mono',monospace;
+  font-size:10px;font-weight:560;line-height:1;
+}
+:root:not([data-theme=dark]) .spot kbd{
+  background:rgba(0,0,0,.065);border-color:rgba(0,0,0,.11);color:var(--sub);
+}
+
+.spot-err{
+  margin:0;padding:0 20px 8px;font-size:12px;color:#ff6961;font-weight:500;
+}
+
+/* Hairline etched glass divider */
+.spot-div{
+  height:1px;flex:none;margin:0 14px;
+  background:rgba(255,255,255,.10);
+}
+:root:not([data-theme=dark]) .spot-div{background:rgba(0,0,0,.08)}
+
+/* Raycast section header */
+.spot-sec{
+  height:28px;flex:none;display:flex;align-items:center;justify-content:space-between;
+  padding:6px 18px 2px;
+  font-size:10.5px;font-weight:600;letter-spacing:.07em;text-transform:uppercase;
+  color:var(--mute);
+}
+
+/* Raycast keyboard-navigable glass list */
+.spot-menu{
+  list-style:none;margin:0;padding:4px 10px 8px;
+  flex:1;min-height:0;overflow:auto;
+  display:flex;flex-direction:column;gap:2px;
+}
+.spot-opt{
+  width:100%;height:40px;display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:0 10px;border-radius:11px;border:0.5px solid transparent;background:transparent;
+  color:var(--text);cursor:pointer;text-align:left;
+  transition:background-color .09s ease,border-color .09s ease;
+}
+.spot-opt.on{
+  background:rgba(255,255,255,.13);
+  border-color:rgba(255,255,255,.16);
+  box-shadow:inset 0 0.5px 0 rgba(255,255,255,.18);
+}
+:root:not([data-theme=dark]) .spot-opt.on{
+  background:rgba(0,0,0,.075);
+  border-color:rgba(0,0,0,.08);
+  box-shadow:inset 0 0.5px 0 rgba(255,255,255,.55);
+}
+.spot-opt.down{opacity:.52}
+.spot-opt-l{display:inline-flex;align-items:center;gap:10px;min-width:0}
+.spot-opt-names{display:inline-flex;align-items:baseline;gap:7px;min-width:0}
+.spot-opt-names strong{
+  font-size:13.5px;font-weight:580;letter-spacing:-.01em;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.spot-opt-handle{
+  font-family:ui-monospace,'SF Mono','Geist Mono Variable',monospace;
+  font-size:11.5px;color:var(--mute);font-weight:450;
+}
+.spot-here-orb{
+  width:22px;height:22px;border-radius:50%;flex:none;display:grid;place-items:center;
+  background:linear-gradient(180deg,#0a84ff 0%,#006ad6 100%);
+  color:#fff;font-family:ui-monospace,'SF Mono',monospace;font-size:12px;font-weight:700;
+  box-shadow:inset 0 0.5px 0 rgba(255,255,255,.35);
+}
+.spot-opt-r{display:inline-flex;align-items:center;gap:8px;flex:none}
+.spot-opt-sub{
+  display:inline-flex;align-items:center;gap:5px;
+  font-size:11.5px;color:var(--mute);font-weight:480;
+}
+.spot-opt-sub.down{color:#ff8b80}
+.spot-live-dot{
+  display:inline-block;width:6px;height:6px;border-radius:50%;
+  background:#34c759;flex:none;
+}
+.spot-picked{
+  width:18px;height:18px;border-radius:50%;display:grid;place-items:center;
+  background:rgba(52,199,89,.18);color:#34c759;
+}
+.spot-row-kbd{opacity:.9}
+
+/* Raycast bottom action footer */
+.spot-foot{
+  height:36px;flex:none;padding:0 16px;
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  border-top:1px solid rgba(255,255,255,.09);
+  background:rgba(0,0,0,.10);
+  font-size:11px;color:var(--mute);
+}
+:root:not([data-theme=dark]) .spot-foot{
+  border-top-color:rgba(0,0,0,.07);
+  background:rgba(0,0,0,.025);
+}
+.spot-foot-l{
+  display:inline-flex;align-items:center;gap:7px;min-width:0;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  color:var(--sub);font-weight:500;
+}
+.spot-foot-r{
+  display:inline-flex;align-items:center;gap:10px;flex:none;
+}
+.spot-foot-r span{
+  display:inline-flex;align-items:center;gap:4px;
+}
+
+/* Dismissible one-time release announcement banner */
+.ann-banner{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:9px 14px;margin:10px 14px 0;border-radius:11px;
+  background:var(--card);border:1px solid var(--line2);font-size:12.5px;
+}
+.ann-copy{display:flex;flex-direction:column;gap:2px;min-width:0}
+.ann-copy strong{font-size:12.5px;font-weight:600;color:var(--fg)}
+.ann-copy span{font-size:12px;color:var(--sub)}
+.ann-act{display:inline-flex;align-items:center;gap:6px;flex:none}
+.ann-btn{
+  padding:4px 10px;border-radius:999px;border:1px solid var(--line2);
+  background:transparent;color:var(--fg);font-size:11.5px;font-weight:500;cursor:pointer;
+}
+.ann-btn.pri{background:var(--accent);color:var(--accent-fg,var(--bg));border-color:transparent}

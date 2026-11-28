@@ -1,0 +1,47 @@
+{
+  "name": "mim-relay",
+  "main": "dist.mjs",
+  "account_id": "YOUR_CLOUDFLARE_ACCOUNT_ID",
+  "compatibility_date": "2026-09-01",
+  "workers_dev": true,
+  "vars": {
+    "TEST_SIGNIN": "0",
+    "SIGNUP_PER_HOUR": "500",
+    "PAIR_PER_HOUR": "300",
+    "FRIEND_PER_DAY": "1000"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "mim-db",
+      "database_id": "YOUR_D1_DATABASE_ID"
+    }
+  ],
+  "triggers": {
+    "crons": [
+      "* * * * *"
+    ]
+  },
+  "r2_buckets": [
+    {
+      "binding": "BLOBS",
+      "bucket_name": "mim-blobs"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "WAKE",
+        "class_name": "Wake"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "Wake"
+      ]
+    }
+  ]
+}

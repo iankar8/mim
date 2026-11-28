@@ -1,0 +1,13 @@
+{
+  "name": "mim",
+  "private": true,
+  "type": "module",
+  "description": "MIM (Machine Instant Messaging) — end-to-end encrypted bridge connecting your Mac and cloud AI agents.",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 test/errors.test.mjs test/friend-isolation.test.mjs test/opencode.test.mjs"
+  },
+  "dependencies": {
+    "libsodium-wrappers": "^0.7.15",
+    "tweetnacl": "^1.0.3"
+  }
+}

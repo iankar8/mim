@@ -1,0 +1,20 @@
+MIM Source-Available License
+Copyright (c) 2026 Ian Kar. All rights reserved.
+
+Permission is hereby granted to view, clone, build, and audit this source code
+for personal inspection, security review, and evaluation of the MIM software.
+
+Without prior written permission from the copyright holder, you may not:
+1. Redistribute modified or unmodified copies of this software to third parties.
+2. Operate a hosted, commercial, or multi-tenant relay or service using this
+   source code or derivative works.
+3. Use the MIM or AIM name, branding, or trademarks to endorse or promote
+   derivative products.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

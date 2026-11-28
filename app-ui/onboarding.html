@@ -1,0 +1,2128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MIM · Setup</title>
+<meta name="color-scheme" content="light dark">
+<style>
+/* The first-run screen of the MIM Mac app, loaded in a WKWebView as onboarding.html?t=TOKEN from the local MIM daemon.
+   Tokens follow ../site/index.html. No web fonts: the only network calls are to the daemon's own API. */
+:root{
+  --ease:cubic-bezier(.22,1,.36,1);
+  --ease-ui:cubic-bezier(.23,1,.32,1);
+  --inout:cubic-bezier(.6,0,.2,1);
+  --win:#f6f5f1;
+  --win-bg:radial-gradient(110% 60% at 50% 0%,rgba(255,255,255,.88),transparent 62%),#f6f5f1;
+  --card:#ffffff;
+  --line:#0000000f; --line2:#00000024;
+  --text:#1c1d20; --sub:#44464b; --mute:#63646a;
+  --bubble:#e7e6e1;
+  --accent:#1b2430; --accentText:#ffffff;
+  --answer:#0071e3; --answerText:#ffffff;
+  --claude:#c9623f; --live:#23855a; --bad:#b3261e;
+  --mark:#111214; --markLine:transparent;
+  --grain-op:.02;
+  --sans:'Geist',system-ui,-apple-system,'Segoe UI',sans-serif;
+  --mono:'Geist Mono',ui-monospace,'SF Mono',Menlo,monospace;
+}
+@media (prefers-color-scheme:dark){
+  :root,html[data-mood="midnight"]{
+    --win:#11131a;
+    --win-bg:
+      radial-gradient(ellipse 85% 54% at 50% -10%,rgba(122,156,226,.19),transparent 64%),
+      radial-gradient(circle at 88% 88%,rgba(201,98,63,.14),transparent 48%),
+      radial-gradient(circle at 12% 36%,rgba(38,108,208,.10),transparent 46%),
+      linear-gradient(180deg,#161924 0%,#101219 56%,#0d0f15 100%);
+    --card:#1b1f2a;
+    --line:rgba(255,255,255,.09); --line2:rgba(255,255,255,.18);
+    --text:#f0efe9; --sub:#b8bcc8; --mute:#8e94a4;
+    --bubble:#262a36;
+    --accent:#efede6; --accentText:#14161c;
+    --live:#3fb47c; --bad:#ff8f85;
+    --mark:#0b0c0e; --markLine:rgba(255,255,255,.26);
+    --grain-op:.044;
+  }
+  html[data-mood="ember"]{
+    --win:#151214;
+    --win-bg:
+      radial-gradient(ellipse 85% 54% at 50% -10%,rgba(236,166,116,.18),transparent 64%),
+      radial-gradient(circle at 86% 86%,rgba(201,98,63,.20),transparent 50%),
+      radial-gradient(circle at 14% 38%,rgba(136,74,98,.12),transparent 48%),
+      linear-gradient(180deg,#1d171a 0%,#141114 56%,#0f0d0f 100%);
+    --card:#221c20;
+    --bubble:#2d262b;
+    --sub:#c4b8b5; --mute:#9c8e8b;
+  }
+  html[data-mood="aurora"]{
+    --win:#101518;
+    --win-bg:
+      radial-gradient(ellipse 85% 54% at 50% -10%,rgba(72,194,136,.16),transparent 62%),
+      radial-gradient(circle at 86% 84%,rgba(66,138,218,.16),transparent 48%),
+      radial-gradient(circle at 12% 72%,rgba(201,98,63,.09),transparent 46%),
+      linear-gradient(180deg,#141d22 0%,#0f1518 56%,#0c1013 100%);
+    --card:#192227;
+    --bubble:#222e35;
+    --sub:#b4c2c6; --mute:#889aa0;
+  }
+}
+/* Explicit atmosphere preview even in light mode when a user clicks a swatch */
+html[data-mood-picked="1"][data-mood="midnight"]{
+  --win:#11131a; --win-bg:radial-gradient(ellipse 85% 54% at 50% -10%,rgba(122,156,226,.19),transparent 64%),radial-gradient(circle at 88% 88%,rgba(201,98,63,.14),transparent 48%),linear-gradient(180deg,#161924 0%,#101219 56%,#0d0f15 100%);
+  --card:#1b1f2a; --line:rgba(255,255,255,.09); --line2:rgba(255,255,255,.18); --text:#f0efe9; --sub:#b8bcc8; --mute:#8e94a4; --bubble:#262a36; --accent:#efede6; --accentText:#14161c; --live:#3fb47c; --bad:#ff8f85; --mark:#0b0c0e; --markLine:rgba(255,255,255,.26); --grain-op:.044;
+}
+html[data-mood-picked="1"][data-mood="ember"]{
+  --win:#151214; --win-bg:radial-gradient(ellipse 85% 54% at 50% -10%,rgba(236,166,116,.18),transparent 64%),radial-gradient(circle at 86% 86%,rgba(201,98,63,.20),transparent 50%),linear-gradient(180deg,#1d171a 0%,#141114 56%,#0f0d0f 100%);
+  --card:#221c20; --line:rgba(255,255,255,.09); --line2:rgba(255,255,255,.18); --text:#f0efe9; --sub:#c4b8b5; --mute:#9c8e8b; --bubble:#2d262b; --accent:#efede6; --accentText:#14161c; --live:#3fb47c; --bad:#ff8f85; --mark:#0b0c0e; --markLine:rgba(255,255,255,.26); --grain-op:.044;
+}
+html[data-mood-picked="1"][data-mood="aurora"]{
+  --win:#101518; --win-bg:radial-gradient(ellipse 85% 54% at 50% -10%,rgba(72,194,136,.16),transparent 62%),radial-gradient(circle at 86% 84%,rgba(66,138,218,.16),transparent 48%),linear-gradient(180deg,#141d22 0%,#0f1518 56%,#0c1013 100%);
+  --card:#192227; --line:rgba(255,255,255,.09); --line2:rgba(255,255,255,.18); --text:#f0efe9; --sub:#b4c2c6; --mute:#889aa0; --bubble:#222e35; --accent:#efede6; --accentText:#14161c; --live:#3fb47c; --bad:#ff8f85; --mark:#0b0c0e; --markLine:rgba(255,255,255,.26); --grain-op:.044;
+}
+*,*::before,*::after{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--win);color:var(--text);font-family:var(--sans);font-size:16px;line-height:1.5;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;overflow:hidden}
+.grain-layer{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:1;opacity:var(--grain-op);mix-blend-mode:overlay}
+h1,h2,h3,p,ul{margin:0;padding:0}
+ul{list-style:none}
+button,input{font:inherit;color:inherit}
+:focus{outline:none}
+:focus-visible{outline:2px solid var(--focus,var(--accent));outline-offset:3px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.mono{font-family:var(--mono)}
+
+/* particles: one canvas inside the window, under the scenes */
+#winfx{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+[hidden]{display:none!important}
+
+/* The page is the content of the native window: the 1100x720 stage scales to fill it, and the page behind it is the same colour. */
+.stagewrap{position:fixed;inset:0;display:grid;place-items:center}
+.fit{position:relative}
+.scaler{position:absolute;left:0;top:0;width:1100px;height:720px;transform-origin:0 0}
+
+/* window */
+.win{position:absolute;inset:0;background:var(--win-bg);overflow:hidden;--focus:var(--accent);transition:opacity .35s var(--ease),visibility 0s}
+.win.leaving{opacity:0}
+.win:focus-visible{outline:none}
+[data-stage=done] .win{opacity:0;visibility:hidden}
+/* the native title bar draws the traffic lights top-left; nothing of ours sits there */
+.titlebar{position:absolute;left:0;right:0;top:0;height:52px;display:flex;align-items:center;justify-content:flex-end;gap:12px;padding:0 14px 0 90px;z-index:3}
+.help-line{font-size:12.5px;color:var(--mute);letter-spacing:-.005em;transition:opacity .3s var(--ease)}
+.help-line b{color:var(--sub);font-weight:560}
+[data-stage=opening] .help-line{opacity:.72}
+.done-help{margin-top:10px;font-size:13px;color:var(--mute)}
+.done-help b{color:var(--sub);font-weight:560}
+.quiet{height:32px;padding:0 14px;border-radius:999px;border:1px solid var(--line2);background:transparent;font-size:13.5px;font-weight:520;color:var(--sub);cursor:pointer;position:relative;transition:color .16s var(--ease-ui),border-color .16s var(--ease-ui),background-color .16s var(--ease-ui),transform 140ms var(--ease-ui)}
+.quiet:active{transform:scale(.97)}
+.quiet::before{content:"";position:absolute;inset:-6px}
+.quiet:hover{color:var(--text);border-color:var(--mute)}
+.music{position:absolute;left:18px;bottom:16px;z-index:3;display:inline-flex;align-items:center;gap:8px}
+.music svg{width:15px;height:15px;flex:none}
+.music .wave{opacity:0;transition:opacity .2s var(--ease)}
+.music[aria-pressed=true]{color:var(--text);border-color:var(--mute);background:var(--card)}
+.music[aria-pressed=true] .wave{opacity:1}
+.music[aria-pressed=true] .mute-x{opacity:0}
+/* Atmosphere color selector pill (persists to localStorage aim_mood_v1 -> shared with menu bar app) */
+.mood-bar{position:absolute;left:140px;bottom:16px;z-index:3;display:inline-flex;align-items:center;gap:4px;height:32px;padding:0 5px;border-radius:999px;border:1px solid var(--line2);background:rgba(255,255,255,.04);backdrop-filter:blur(10px)}
+.mood-btn{appearance:none;border:0;background:transparent;color:var(--sub);height:24px;padding:0 9px;border-radius:999px;font-size:12px;font-weight:520;cursor:pointer;display:inline-flex;align-items:center;gap:6px;transition:background-color .16s var(--ease-ui),color .16s var(--ease-ui),transform 140ms var(--ease-ui)}
+.mood-btn:active{transform:scale(.96)}
+.mood-btn[aria-pressed="true"]{background:var(--accent);color:var(--accentText);font-weight:580}
+.mood-dot{width:10px;height:10px;border-radius:50%;border:1px solid rgba(255,255,255,.28);flex:none}
+.mood-dot.midnight{background:radial-gradient(circle at 30% 25%,#7898da,#151822 72%)}
+.mood-dot.ember{background:radial-gradient(circle at 30% 25%,#e09462,#1b1619 72%)}
+.mood-dot.aurora{background:radial-gradient(circle at 30% 25%,#4cc28c,#131b1f 72%)}
+
+/* the mark: full-window in the opening, then it becomes the title bar mark */
+.mark{position:absolute;left:50%;top:168px;width:208px;height:208px;margin-left:-104px;color:var(--text);z-index:2;pointer-events:none;transition:opacity .4s var(--ease)}
+.mark svg{width:100%;height:100%;display:block;overflow:visible}
+.mark .hole{fill:var(--win);transform-box:fill-box;transform-origin:50% 50%}
+.tb-mark{position:absolute;left:50%;top:14px;width:24px;height:24px;margin-left:-12px;color:var(--text);opacity:0;z-index:2;transition:opacity .4s var(--ease)}
+.tb-mark svg{width:100%;height:100%;display:block}
+.tb-mark .hole{fill:var(--win)}
+
+/* scenes crossfade; only the active one is reachable */
+.scene{position:absolute;inset:52px 0 0 0;opacity:0;visibility:hidden;transition:opacity .4s var(--ease),visibility 0s .4s}
+[data-stage=opening] .scene[data-scene=opening],
+[data-stage=connect] .scene[data-scene=connect],
+[data-stage=talk] .scene[data-scene=talk],
+[data-stage=todos] .scene[data-scene=todos],
+[data-stage=finale] .scene[data-scene=finale],
+[data-stage=tour] .scene[data-scene=tour],
+[data-stage=offline] .scene[data-scene=offline]{opacity:1;visibility:visible;transition:opacity .5s var(--ease) .15s,visibility 0s}
+
+/* 1. opening */
+.tag{position:absolute;left:0;right:0;top:356px;text-align:center;font-size:44px;line-height:1.1;letter-spacing:-.035em;font-weight:620}
+.tag span{display:inline-block;white-space:pre}
+.play-mark .mark-in{animation:fadeIn 1.1s var(--ease) .25s both}
+.play-mark .hole{animation:fadeIn .4s var(--ease) both}
+.play-mark .hole:nth-of-type(1){animation-delay:1.25s}
+.play-mark .hole:nth-of-type(2){animation-delay:1.43s}
+.play-mark .hole:nth-of-type(3){animation-delay:1.61s}
+.play .tag span{animation:fadeIn .7s var(--ease) both}
+.play .tag span:nth-child(1){animation-delay:2.7s}
+.play .tag span:nth-child(2){animation-delay:2.82s}
+.play .tag span:nth-child(3){animation-delay:2.94s}
+.play .tag span:nth-child(4){animation-delay:3.06s}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+
+/* 3. connect */
+.head{text-align:center;padding-top:44px}
+.head h2{font-size:34px;line-height:1.12;letter-spacing:-.03em;font-weight:620}
+.head p{margin-top:10px;color:var(--sub);font-size:16.5px}
+.count{margin-top:14px;font-family:var(--mono);font-size:12.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--mute);font-variant-numeric:tabular-nums}
+.slots{display:grid;grid-auto-flow:column;grid-auto-columns:280px;justify-content:center;gap:36px;margin-top:36px}
+.slots[data-n="4"]{grid-auto-columns:246px;gap:22px}
+[data-scene=connect]:has(.slots[data-n="5"]) .head,[data-scene=connect]:has(.slots[data-n="6"]) .head{padding-top:14px}
+[data-scene=connect]:has(.slots[data-n="5"]) .head h2,[data-scene=connect]:has(.slots[data-n="6"]) .head h2{font-size:28px}
+[data-scene=connect]:has(.slots[data-n="5"]) .head p,[data-scene=connect]:has(.slots[data-n="6"]) .head p{margin-top:6px;font-size:14.5px}
+[data-scene=connect]:has(.slots[data-n="5"]) .count,[data-scene=connect]:has(.slots[data-n="6"]) .count{margin-top:8px}
+.slots[data-n="5"],.slots[data-n="6"]{grid-auto-flow:row;grid-template-columns:repeat(3,230px);gap:14px 24px;margin-top:14px}
+.slots[data-n="5"] .disc,.slots[data-n="6"] .disc{width:72px;height:72px}
+.slots[data-n="5"] .livedot,.slots[data-n="6"] .livedot{width:18px;height:18px;right:2px;bottom:2px;border-width:3px}
+.slots[data-n="5"] .slot h3,.slots[data-n="6"] .slot h3{margin-top:10px;font-size:16px}
+.slots[data-n="5"] .status,.slots[data-n="6"] .status{margin-top:2px;font-size:13px;min-height:18px}
+.slots[data-n="5"] .where,.slots[data-n="6"] .where{margin-top:2px;font-size:11.5px;min-height:16px}
+.slots[data-n="5"] .paste,.slots[data-n="6"] .paste{margin-top:8px;padding:7px 9px;border-radius:11px}
+.slots[data-n="5"] .paste-h,.slots[data-n="6"] .paste-h{display:none}
+.slots[data-n="5"] .paste-p,.slots[data-n="6"] .paste-p{font-size:11.5px;line-height:1.3;margin-top:0}
+.slots[data-n="5"] .paste .wide,.slots[data-n="6"] .paste .wide{margin-top:6px;height:28px;font-size:12px}
+.slots[data-n="5"] .paste-row,.slots[data-n="6"] .paste-row{margin-top:6px}
+.slots[data-n="5"] .paste code,.slots[data-n="6"] .paste code,.slots[data-n="5"] .paste .copy,.slots[data-n="6"] .paste .copy,.slots[data-n="5"] .paste input,.slots[data-n="6"] .paste input{height:28px;font-size:11.5px}
+.custom-dock{width:738px;max-width:calc(100% - 80px);margin:14px auto 0;padding:9px 14px;border-radius:14px;border:1px dashed var(--line2);background:rgba(255,255,255,.025);display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+.custom-dock-l{display:flex;align-items:center;gap:10px;font-size:13.5px;color:var(--sub)}.custom-dock-l b{color:var(--text);font-weight:580}
+.custom-dock form{display:flex;align-items:center;gap:8px}
+.custom-dock input{height:32px;width:190px;padding:0 11px;border-radius:999px;border:1px solid var(--line2);background:var(--win);color:var(--text);font-family:var(--mono);font-size:12.5px}
+.custom-dock-res{width:100%;font-size:12.5px;color:var(--sub);display:flex;align-items:center;justify-content:space-between;gap:10px;padding-top:8px;border-top:1px solid var(--line)}
+.custom-dock-res code{font-family:var(--mono);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0}
+.slot{display:flex;flex-direction:column;align-items:center;text-align:center;min-width:0}
+.disc{position:relative;width:112px;height:112px}
+/* empty slot: a still outline with the agent's mark, faint. The beam that travels round the outline while it waits is drawn on the window canvas. */
+.ghost{position:absolute;inset:0;border-radius:50%;border:1.5px solid var(--line2);display:grid;place-items:center;color:var(--text);font-family:var(--mono);font-weight:600;letter-spacing:-.04em;line-height:1;font-size:36px;transition:opacity .3s var(--ease)}
+.ghost>*{opacity:.26}
+.av>span,.ghost>span{display:block}
+.ghost svg{width:52%;height:52%}
+.slot.found .ghost{opacity:0}
+.fly,.av{position:absolute;inset:0}
+.av{border-radius:50%;display:grid;place-items:center;background:var(--mark);color:#fff;border:1px solid var(--markLine);font-family:var(--mono);font-weight:600;letter-spacing:-.04em;line-height:1;font-size:36px;opacity:0;transition:opacity .35s var(--ease)}
+.av svg{width:56%;height:56%}
+.av.instinct svg{width:66%;height:66%}
+.av.opencode svg{width:50%;height:60%}
+.av.claude{background:var(--claude);border-color:transparent;color:#fff}
+.av.duet{background:#ede2d6;border-color:transparent;color:var(--claude)}
+.av.instinct{background:#f3f1eb;border-color:transparent;color:#17171a}
+.av.muse{background:#0866FF;border-color:transparent;color:#fff}
+.av.agy{background:#1a2340;border-color:transparent;color:#8ab4f8}
+.slot.found .av{opacity:1}
+.livedot{position:absolute;right:4px;bottom:4px;width:22px;height:22px;border-radius:50%;background:var(--live);border:4px solid var(--win);opacity:0;transition:opacity .25s var(--ease)}
+.slot.lit .livedot{opacity:1}
+.pulse{position:absolute;inset:0;border-radius:50%;border:1.5px solid var(--text);opacity:0;pointer-events:none}
+.slot h3{margin-top:20px;font-size:20px;line-height:1.25;letter-spacing:-.015em;font-weight:600}
+.status{display:grid;margin-top:4px;font-size:15px;color:var(--mute);min-height:23px}
+.status>span{grid-area:1/1;transition:opacity .3s var(--ease)}
+.status .ok{opacity:0;color:var(--text);font-weight:540;display:inline-flex;align-items:center;justify-content:center;gap:7px}
+.status .ok svg{width:16px;height:16px;flex:none;color:var(--live)}
+.slot.lit .status .wait{opacity:0}
+.slot.lit .status .ok{opacity:1}
+.where{display:grid;margin-top:6px;font-family:var(--mono);font-size:12.5px;color:var(--mute);min-height:19px}
+.where>span{grid-area:1/1;transition:opacity .3s var(--ease)}
+.where .handle{opacity:0}
+.slot.lit .where .place{opacity:0}
+.slot.lit .where .handle{opacity:1}
+.slot:not(.lit) h3{color:var(--sub)}
+
+/* one-paste card */
+.paste{width:100%;margin-top:20px;padding:14px 12px 12px;border:1px solid var(--line2);border-radius:14px;background:var(--card);text-align:left;transition:opacity .35s var(--ease),visibility 0s}
+.paste-h{font-size:14px;font-weight:600;letter-spacing:-.005em}
+.paste-p{font-size:13.5px;line-height:1.4;color:var(--sub);margin-top:2px}
+.paste-row{display:flex;align-items:center;gap:8px;margin-top:10px}
+.paste code{flex:1;min-width:0;font-family:var(--mono);font-size:12.5px;letter-spacing:-.01em;padding:0 9px;height:36px;display:flex;align-items:center;border-radius:9px;background:var(--win);border:1px solid var(--line);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;user-select:all}
+.copy{flex:none;height:36px;min-width:68px;padding:0 10px;border-radius:9px;border:0;background:var(--accent);color:var(--accentText);font-size:13.5px;font-weight:560;cursor:pointer;position:relative;transition:opacity .16s var(--ease)}
+.copy::before{content:"";position:absolute;inset:-4px}
+.copy:hover{opacity:.88}
+.slot.found .paste{opacity:0;visibility:hidden;transition:opacity .3s var(--ease),visibility 0s .3s}
+
+/* 4. first message (and the example conversation in the intro, which uses the same bubbles) */
+.chat{position:absolute;left:50%;top:104px;width:620px;margin-left:-310px;display:flex;flex-direction:column;gap:22px}
+.day{text-align:center;font-family:var(--mono);font-size:12.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--mute);padding-bottom:6px}
+.msg{display:grid;gap:12px;align-items:end;opacity:0;transition:opacity .4s var(--ease)}
+.msg.ask{grid-template-columns:44px minmax(0,1fr);padding-right:60px}
+.msg.ans{grid-template-columns:minmax(0,1fr) 44px;padding-left:60px}
+.msg .av{position:relative;inset:auto;width:44px;height:44px;font-size:15px;opacity:1}
+.who{font-size:13.5px;color:var(--mute);margin:0 0 6px 16px;line-height:1.3}
+.who b{font-weight:520;color:var(--sub)}
+.ans .who{margin:0 16px 6px 0;text-align:right}
+.who .t{font-variant-numeric:tabular-nums;transition:opacity .3s var(--ease)}
+.body{min-width:0;display:flex;flex-direction:column;align-items:flex-start}
+.ans .body{align-items:flex-end}
+.bubble{display:inline-block;max-width:100%;padding:13px 20px;border-radius:26px;font-size:21px;line-height:1.3;letter-spacing:-.01em;background:var(--bubble);color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}
+.chat.long .bubble{font-size:17px;line-height:1.35;border-radius:22px}
+.ask .bubble{border-bottom-left-radius:8px}
+.ans .bubble{background:var(--answer);color:var(--answerText);border-bottom-right-radius:8px}
+.f-ask .msg.ask,.f-reply .msg.ans{opacity:1}
+.talk{position:static;margin:26px auto 0;gap:14px}
+.talk .bubble{font-size:17px;line-height:1.35;padding:10px 17px;border-radius:21px}
+.talk .msg .av{width:38px;height:38px;font-size:13px}
+.talk .who{margin-bottom:4px}
+.talk .msg.on{opacity:1}
+.coda{padding-top:8px;text-align:center;font-size:17px;color:var(--sub);opacity:0;transition:opacity .5s var(--ease)}
+.f-coda .coda{opacity:1}
+.skip{margin:10px auto 0;max-width:520px;font-size:13px;line-height:1.45;color:var(--mute);text-align:center}
+.skip b{color:inherit;font-weight:600}
+#done h2 span{white-space:nowrap}
+#doneH:focus{outline:none}
+
+/* 2. what MIM does: an example conversation, then the example to-do list */
+.todos{width:620px;margin:30px auto 0;border:1px solid var(--line2);border-radius:14px;background:var(--card);overflow:hidden}
+.todos-h{display:flex;align-items:center;justify-content:space-between;height:46px;padding:0 18px;border-bottom:1px solid var(--line2);font-family:var(--mono);font-size:12.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--mute)}
+.seen{display:inline-flex;align-items:center}
+.seen-l{margin-right:14px}
+.seen .av{position:relative;inset:auto;width:24px;height:24px;font-size:9px;opacity:1;margin-left:-6px;box-shadow:0 0 0 2px var(--card)}
+.todo{display:grid;grid-template-columns:24px minmax(0,1fr) 32px;align-items:center;gap:14px;padding:13px 18px;border-bottom:1px solid var(--line);opacity:0;transition:opacity .4s var(--ease)}
+.todo:last-child{border-bottom:0}
+.t-in .todo{opacity:1}
+.t-in .todo:nth-child(2){transition-delay:var(--stag,.14s)}
+.t-in .todo:nth-child(3){transition-delay:calc(var(--stag,.14s)*2)}
+.t-in .todo:nth-child(4){transition-delay:calc(var(--stag,.14s)*3)}
+.box{position:relative;width:24px;height:24px;border-radius:50%;border:1.5px solid var(--mute)}
+.box .fill{position:absolute;inset:-1.5px;border-radius:50%;background:var(--live);color:#fff;display:grid;place-items:center;opacity:0;transition:opacity .3s var(--ease)}
+.box .fill svg{width:14px;height:14px;display:block}
+.todo.is-done .fill{opacity:1}
+.todo-t{font-size:17px;line-height:1.3;letter-spacing:-.01em;font-weight:540;text-decoration:line-through;text-decoration-color:transparent;transition:color .3s var(--ease),text-decoration-color .3s var(--ease)}
+.todo.is-done .todo-t{color:var(--mute);text-decoration-color:currentColor}
+.todo-m{display:grid;margin-top:1px;font-size:13.5px;color:var(--mute)}
+.todo-m>span{grid-area:1/1;transition:opacity .3s var(--ease)}
+.todo-m .after{opacity:0}
+.todo.is-done .todo-m .before{opacity:0}
+.todo.is-done .todo-m .after{opacity:1;color:var(--sub)}
+.todo .av{position:relative;inset:auto;width:32px;height:32px;font-size:11px;opacity:1}
+.av.human{background:var(--bubble);color:var(--text);border-color:transparent;font-family:var(--sans);letter-spacing:0;font-size:13px}
+
+.hint{position:absolute;right:20px;bottom:22px;z-index:3;font-family:var(--mono);font-size:12px;color:var(--mute);pointer-events:none}
+.dots{position:absolute;left:50%;bottom:26px;transform:translateX(-50%);z-index:3;display:flex;gap:7px;pointer-events:none;opacity:0;transition:opacity .3s var(--ease)}
+[data-stage=talk] .dots,[data-stage=todos] .dots,[data-stage=connect] .dots,[data-stage=finale] .dots,[data-stage=tour] .dots{opacity:1}
+
+/* 5. interactive guided tour (hands-on 2-prompt practice inside onboarding) */
+.tour-wrap{width:980px;margin:14px auto 0;display:grid;grid-template-columns:1.05fr 1fr;gap:20px;align-items:start}
+.tour-card{border:1px solid var(--line2);border-radius:16px;background:var(--card);padding:16px 18px;display:flex;flex-direction:column;gap:12px;transition:border-color .22s var(--ease),opacity .25s var(--ease)}
+.tour-card.active{border-color:var(--live)}
+.tour-card.dim{opacity:.52}
+.tour-card-h{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.tour-agent-id{display:flex;align-items:center;gap:10px}
+.tour-agent-id .av{position:relative;inset:auto;width:30px;height:30px;font-size:11px;opacity:1}
+.tour-agent-id b{font-size:14.5px;font-weight:600;display:block;line-height:1.2}
+.tour-agent-id span{font-family:var(--mono);font-size:11px;color:var(--mute);display:block}
+.tour-step-pill{padding:3px 9px;border-radius:999px;font-family:var(--mono);font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;border:1px solid var(--line2);color:var(--mute)}
+.tour-step-pill.live{border-color:transparent;background:rgba(63,180,124,.15);color:var(--live)}
+.tour-form{display:flex;align-items:center;gap:8px;padding:6px 6px 6px 12px;border-radius:12px;background:var(--win);border:1.5px solid var(--line2);transition:border-color .18s var(--ease)}
+.tour-card.active .tour-form{border-color:var(--answer)}
+.tour-form input{flex:1;min-width:0;border:0;background:transparent;font-size:13.5px;color:var(--text);height:32px}
+.tour-form input:focus-visible{outline:none}
+.tour-form input:disabled{opacity:.65}
+.tour-send{width:32px;height:32px;border-radius:50%;border:0;background:var(--accent);color:var(--accentText);font-size:15px;font-weight:700;cursor:pointer;display:grid;place-items:center;flex:none;transition:transform 120ms var(--ease-ui),opacity 150ms}
+.tour-send:active{transform:scale(.92)}
+.tour-send:disabled{opacity:.35;cursor:default}
+.tour-chip{display:inline-flex;align-items:center;gap:7px;align-self:flex-start;padding:5px 11px;border-radius:999px;background:rgba(63,180,124,.15);color:var(--live);font-family:var(--mono);font-size:11.5px;font-weight:560}
+.tour-pop{border:1px solid var(--line2);border-radius:16px;background:var(--card);overflow:hidden;min-height:392px;display:flex;flex-direction:column}
+.tour-pop-h{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid var(--line);font-size:13px;font-weight:600}
+.tour-tabs{display:inline-flex;gap:4px;padding:3px;border-radius:999px;background:var(--win);border:1px solid var(--line)}
+.tour-tab{border:0;background:transparent;color:var(--mute);font-size:12px;font-weight:540;padding:4px 10px;border-radius:999px;cursor:pointer}
+.tour-tab.on{background:var(--accent);color:var(--accentText)}
+.tour-pop-body{padding:14px;display:flex;flex-direction:column;gap:12px;flex:1}
+.tour-empty{margin:auto;text-align:center;color:var(--mute);font-size:13.5px;max-width:280px;line-height:1.45}
+.tour-msg{display:grid;gap:9px;align-items:end;animation:fadeIn .26s var(--ease) both}
+.tour-msg.ask{grid-template-columns:30px minmax(0,1fr);padding-right:20px}
+.tour-msg.ans{grid-template-columns:minmax(0,1fr) 30px;padding-left:20px}
+.tour-msg .av{position:relative;inset:auto;width:30px;height:30px;font-size:10px;opacity:1}
+.tour-msg .bub{padding:9px 13px;border-radius:16px;font-size:13.5px;line-height:1.38;background:var(--bubble);color:var(--text)}
+.tour-msg.ask .bub{border-bottom-left-radius:5px}
+.tour-msg.ans .bub{background:var(--answer);color:var(--answerText);border-bottom-right-radius:5px}
+.tour-msg .twho{font-size:11.5px;color:var(--mute);margin:0 0 3px 8px}
+.tour-msg.ans .twho{text-align:right;margin:0 8px 3px 0}
+.tour-todo-list{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--win)}
+.tour-todo-row{display:grid;grid-template-columns:22px minmax(0,1fr) 26px;align-items:center;gap:10px;padding:10px 12px;border-bottom:1px solid var(--line);cursor:pointer}
+.tour-todo-row:last-child{border-bottom:0}
+.tour-todo-row.hi{background:rgba(63,180,124,.09)}
+.tour-todo-row .av{position:relative;inset:auto;width:26px;height:26px;font-size:9.5px;opacity:1}
+.tour-chk{width:20px;height:20px;border-radius:50%;border:1.5px solid var(--mute);display:grid;place-items:center}
+.tour-chk.done{background:var(--live);border-color:var(--live);color:#fff}
+.tour-chk svg{width:12px;height:12px;display:none}
+.tour-chk.done svg{display:block}
+.tour-tt{font-size:13.5px;font-weight:560;line-height:1.25}
+.tour-tt.done{color:var(--mute);text-decoration:line-through}
+.tour-tm{font-size:11.5px;color:var(--mute);margin-top:2px}
+.tour-tm.live{color:var(--live);font-weight:540}
+.tour-coach{width:980px;margin:14px auto 0;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;border-radius:12px;border:1px solid rgba(63,180,124,.32);background:rgba(63,180,124,.08);font-size:13px;color:var(--sub)}
+.tour-coach b{color:var(--text);font-weight:600}
+.dots i{width:6px;height:6px;border-radius:50%;background:var(--line2);transition:background-color .25s var(--ease),transform .25s var(--ease)}
+.dots i.on{background:var(--text);transform:scale(1.25)}
+.dots i.past{background:var(--mute)}
+.go{position:absolute;right:20px;bottom:16px;z-index:3;height:36px;padding:0 20px;border-radius:999px;border:0;background:var(--accent);color:var(--accentText);font-size:14px;font-weight:560;cursor:pointer;transition:opacity .16s var(--ease)}
+.go:hover{opacity:.88}
+
+/* one-paste card: states */
+.paste .wide{width:100%;margin-top:10px}
+.slots[data-n="4"] .cmd{flex-wrap:wrap}
+.slots[data-n="4"] .cmd code{flex:none;width:100%}
+.slots[data-n="4"] .cmd .copy{flex:1}
+.paste.key .paste-h{display:none}
+.paste.multi .cmd{flex-wrap:wrap}
+.paste.multi code{flex:none;display:block;width:100%;height:auto;max-height:88px;padding:7px 9px;font-size:11.5px;line-height:1.4;white-space:pre-wrap;overflow:auto;text-overflow:clip;overflow-wrap:anywhere}
+.paste.multi .cmd .copy{flex:1}
+.paste.key .paste-p{margin-top:0}
+.paste input{flex:1;min-width:0;height:36px;padding:0 9px;border-radius:9px;border:1px solid var(--line2);background:var(--win);color:var(--text);font-family:var(--mono);font-size:12.5px}
+.paste-note{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:9px;font-size:13px;line-height:1.35;color:var(--mute)}
+.paste-err{margin-top:8px;font-size:13px;line-height:1.35;color:var(--bad)}
+.link{border:0;background:none;padding:0;font-size:13px;color:var(--sub);text-decoration:underline;text-underline-offset:2px;cursor:pointer;position:relative}
+.link::before{content:"";position:absolute;inset:-8px}
+.link:hover{color:var(--text)}
+.copy:disabled,.link:disabled,.btn:disabled{opacity:.5;cursor:default}
+
+/* waiting for the first reply, its error, and "MIM is not running" share one centred block */
+.waitbox{position:absolute;left:0;right:0;top:176px;display:flex;flex-direction:column;align-items:center;text-align:center;padding:0 40px;transition:opacity .35s var(--ease),visibility 0s}
+.waitbox .av{position:relative;inset:auto;width:72px;height:72px;font-size:24px;opacity:1;margin-bottom:30px;transition:opacity .3s var(--ease)}
+.waitbox h2{font-size:28px;line-height:1.15;letter-spacing:-.025em;font-weight:620;border-radius:6px}
+.waitbox p{margin-top:10px;max-width:560px;color:var(--sub);font-size:16.5px;overflow-wrap:anywhere}
+.btns{display:flex;gap:10px;margin-top:24px}
+.btn{height:38px;padding:0 20px;border-radius:999px;border:1px solid var(--line2);background:transparent;color:var(--text);font-size:14.5px;font-weight:540;cursor:pointer;transition:opacity .16s var(--ease),border-color .16s var(--ease)}
+.btn:hover{border-color:var(--mute)}
+.btn.pri{background:var(--accent);color:var(--accentText);border-color:transparent}
+.btn.pri:hover{opacity:.88}
+.f-err .waitbox .av{opacity:.4}
+.f-got .waitbox{opacity:0;visibility:hidden;transition:opacity .3s var(--ease),visibility 0s .3s}
+[data-scene=offline] .waitbox{top:214px}
+.eg{display:inline-block;padding:3px 10px;border-radius:999px;border:1px solid var(--line2);color:var(--sub);font-family:var(--mono);font-size:11.5px;letter-spacing:.06em;text-transform:uppercase}
+.head .eg{margin-top:14px}
+.todos-h .eg{margin-left:10px;padding:2px 8px;font-size:11px;letter-spacing:.06em}
+
+/* the moment after the window has settled, before the native app closes it */
+.done{position:fixed;inset:0;display:grid;place-items:center;text-align:center;padding:24px;opacity:0;visibility:hidden;transition:opacity .3s var(--ease),visibility 0s .3s;--focus:var(--accent)}
+[data-stage=done] .done{opacity:1;visibility:visible;transition:opacity .4s var(--ease) .15s,visibility 0s}
+.done h2{display:inline-flex;align-items:center;gap:10px;font-size:20px;letter-spacing:-.015em;font-weight:620;border-radius:6px}
+.done h2 svg{width:22px;height:22px;flex:none}
+.done-p{margin-top:4px;color:var(--sub);font-size:14.5px}
+
+/* Movement, only for people who have not asked for less of it. Everything above is crossfades. */
+@media (prefers-reduced-motion:no-preference){
+  .mark{transform-origin:50% 50%;transition:transform .85s var(--inout),opacity .4s var(--ease)}
+  body:not([data-stage=opening]) .mark{transform:translateY(-246px) scale(.1154)}
+  .play-mark .mark-in{animation:resolve 1.25s var(--ease) .25s both}
+  .play-mark .hole{animation:dot 2.1s var(--ease) both}
+  .play .tag span{animation:word .8s var(--ease) both}
+  @keyframes resolve{from{opacity:0;transform:scale(.9);filter:blur(16px)}to{opacity:1;transform:none;filter:blur(0)}}
+  @keyframes dot{0%{opacity:0;transform:scale(.82)}14%{opacity:1;transform:scale(1.12)}22%{transform:scale(1)}58%{transform:translateY(0)}70%{transform:translateY(-14%)}84%,100%{opacity:1;transform:none}}
+  @keyframes word{from{opacity:0;transform:translateY(12px);filter:blur(6px)}to{opacity:1;transform:none;filter:blur(0)}}
+
+  /* the logo travels on an arc: x and y use different curves */
+  .slot.found .fly{animation:flyX .78s cubic-bezier(.16,.84,.3,1) both}
+  .slot.found .av{animation:flyY .78s cubic-bezier(.3,0,.2,1.22) both;transition:none}
+  @keyframes flyX{from{transform:translateX(var(--fx))}to{transform:none}}
+  @keyframes flyY{0%{opacity:0;transform:translateY(var(--fy)) scale(.34) rotate(var(--fr))}22%{opacity:1}100%{opacity:1;transform:none}}
+  .slot.lit .pulse{animation:pulse .7s var(--ease) both}
+  @keyframes pulse{from{opacity:.5;transform:scale(1)}to{opacity:0;transform:scale(1.42)}}
+  .slot.lit .livedot{animation:pop .36s cubic-bezier(.3,0,.2,1.45) both}
+  @keyframes pop{from{opacity:0;transform:scale(.82)}to{opacity:1;transform:none}}
+
+  [data-stage=connect] .scene[data-scene=connect] .head,
+  [data-stage=connect] .scene[data-scene=connect] .slot{animation:rise .7s var(--ease) both}
+  [data-stage=connect] .scene[data-scene=connect] .head{animation-delay:.25s}
+  [data-stage=connect] .slot:nth-child(1){animation-delay:.38s}
+  [data-stage=connect] .slot:nth-child(2){animation-delay:.46s}
+  [data-stage=connect] .slot:nth-child(3){animation-delay:.54s}
+  [data-stage=connect] .slot:nth-child(4){animation-delay:.62s}
+  @keyframes rise{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+
+  .msg{transform:translateY(12px);transition:opacity .4s var(--ease),transform .5s var(--ease)}
+  .f-ask .msg.ask,.f-reply .msg.ans,.talk .msg.on{transform:none}
+
+  [data-stage=talk] .scene[data-scene=talk] .head,
+  [data-stage=todos] .scene[data-scene=todos] .head{animation:rise .7s var(--ease) .2s both}
+  .todo{transform:translateY(10px);transition:opacity .4s var(--ease),transform .5s var(--ease)}
+  .t-in .todo{transform:none}
+  /* the check: the disc pops, then the tick draws */
+  .box .fill{transform:scale(.5);transition:opacity .2s var(--ease),transform .45s cubic-bezier(.3,0,.2,1.5)}
+  .todo.is-done .fill{transform:none}
+  .box .fill path{stroke-dasharray:1;stroke-dashoffset:1;transition:stroke-dashoffset .38s var(--ease) .14s}
+  .todo.is-done .fill path{stroke-dashoffset:0}
+
+  /* the window settles up towards the menu bar; --tx/--ty/--ts are set in JS */
+  .win{transition:transform .55s var(--ease),opacity .3s var(--ease),visibility 0s}
+  .win.leaving{transform:translate(var(--tx),var(--ty)) scale(var(--ts));transition:transform .72s var(--inout),opacity .22s linear .5s,visibility 0s}
+}
+@media (prefers-reduced-motion:reduce){
+  body:not([data-stage=opening]) .mark{opacity:0}
+  body:not([data-stage=opening]) .tb-mark{opacity:1}
+}
+</style>
+</head>
+<body data-stage="opening">
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <!-- Official agent brand marks -->
+    <symbol id="i-codex" viewBox="0 0 24 24"><path fill="currentColor" d="M22.282 9.821a6 6 0 0 0-.516-4.91a6.05 6.05 0 0 0-6.51-2.9A6.065 6.065 0 0 0 4.981 4.18a6 6 0 0 0-3.998 2.9a6.05 6.05 0 0 0 .743 7.097a5.98 5.98 0 0 0 .51 4.911a6.05 6.05 0 0 0 6.515 2.9A6 6 0 0 0 13.26 24a6.06 6.06 0 0 0 5.772-4.206a6 6 0 0 0 3.997-2.9a6.06 6.06 0 0 0-.747-7.073M13.26 22.43a4.48 4.48 0 0 1-2.876-1.04l.141-.081l4.779-2.758a.8.8 0 0 0 .392-.681v-6.737l2.02 1.168a.07.07 0 0 1 .038.052v5.583a4.504 4.504 0 0 1-4.494 4.494M3.6 18.304a4.47 4.47 0 0 1-.535-3.014l.142.085l4.783 2.759a.77.77 0 0 0 .78 0l5.843-3.369v2.332a.08.08 0 0 1-.033.062L9.74 19.95a4.5 4.5 0 0 1-6.14-1.646M2.34 7.896a4.5 4.5 0 0 1 2.366-1.973V11.6a.77.77 0 0 0 .388.677l5.815 3.354l-2.02 1.168a.08.08 0 0 1-.071 0l-4.83-2.786A4.504 4.504 0 0 1 2.34 7.872zm16.597 3.855l-5.833-3.387L15.119 7.2a.08.08 0 0 1 .071 0l4.83 2.791a4.494 4.494 0 0 1-.676 8.105v-5.678a.79.79 0 0 0-.407-.667m2.01-3.023l-.141-.085l-4.774-2.782a.78.78 0 0 0-.785 0L9.409 9.23V6.897a.07.07 0 0 1 .028-.061l4.83-2.787a4.5 4.5 0 0 1 6.68 4.66zm-12.64 4.135l-2.02-1.164a.08.08 0 0 1-.038-.057V6.075a4.5 4.5 0 0 1 7.375-3.453l-.142.08L8.704 5.46a.8.8 0 0 0-.393.681zm1.097-2.365l2.602-1.5l2.607 1.5v2.999l-2.597 1.5l-2.607-1.5Z"/></symbol>
+    <symbol id="i-burst" viewBox="0 0 24 24"><path fill="currentColor" d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"/></symbol>
+    <symbol id="i-opencode" viewBox="0 0 240 300"><path d="M180 240H60V120H180V240Z" fill="currentColor" opacity="0.42"/><path d="M180 60H60V240H180V60ZM240 300H0V0H240V300Z" fill="currentColor"/></symbol>
+    <symbol id="i-agy" viewBox="0 0 24 24"><path fill="currentColor" d="M12 2.5 14.7 9.3 21.5 12 14.7 14.7 12 21.5 9.3 14.7 2.5 12 9.3 9.3Z"/></symbol>
+    <symbol id="i-instinct" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="11.8" cy="4.8" rx="3.1" ry="2.55" transform="rotate(-7 11.8 4.8)"/><path d="M11.6 8.8 L11.9 14.3 M11.5 9.4 L6.9 13.7 M12.1 9.4 L16.7 13.4 M11.8 14.2 L8.3 21.2 M12.1 14.2 L16.6 21.2"/></g></symbol>
+    <symbol id="i-slash" viewBox="0 0 1024 1024"><path fill="currentColor" d="M395.479 633.828L735.91 381.105C752.599 368.715 776.454 373.548 784.406 392.792C826.26 494.285 807.561 616.253 724.288 699.996C641.016 783.739 525.151 802.104 419.247 760.277L303.556 814.143C469.49 928.202 670.987 899.995 796.901 773.282C896.776 672.843 927.708 535.937 898.785 412.476L899.047 412.739C857.105 231.37 909.358 158.874 1016.4 10.6326C1018.93 7.11771 1021.47 3.60279 1024 0L883.144 141.651V141.212L395.392 633.916"/><path fill="currentColor" d="M325.226 695.251C206.128 580.84 226.662 403.776 328.285 301.668C403.431 226.097 526.549 195.254 634.026 240.596L749.454 186.994C728.657 171.88 702.007 155.623 671.424 144.2C533.19 86.9942 367.693 115.465 255.323 228.382C147.234 337.081 113.244 504.215 171.613 646.833C215.216 753.423 143.739 828.818 71.7385 904.916C46.2237 931.893 20.6216 958.87 0 987.429L325.139 695.339"/></symbol>
+    <symbol id="i-muse" viewBox="0 0 24 24"><path fill="currentColor" d="M6.915 4.03c-1.968 0-3.683 1.28-4.871 3.113C.704 9.208 0 11.883 0 14.449c0 .706.07 1.369.21 1.973a6.624 6.624 0 0 0 .265.86 5.297 5.297 0 0 0 .371.761c.696 1.159 1.818 1.927 3.593 1.927 1.497 0 2.633-.671 3.965-2.444.76-1.012 1.144-1.626 2.663-4.32l.756-1.339.186-.325c.061.1.121.196.183.3l2.152 3.595c.724 1.21 1.665 2.556 2.47 3.314 1.046.987 1.992 1.22 3.06 1.22 1.075 0 1.876-.355 2.455-.843a3.743 3.743 0 0 0 .81-.973c.542-.939.861-2.127.861-3.745 0-2.72-.681-5.357-2.084-7.45-1.282-1.912-2.957-2.93-4.716-2.93-1.047 0-2.088.467-3.053 1.308-.652.57-1.257 1.29-1.82 2.05-.69-.875-1.335-1.547-1.958-2.056-1.182-.966-2.315-1.303-3.454-1.303zm10.16 2.053c1.147 0 2.188.758 2.992 1.999 1.132 1.748 1.647 4.195 1.647 6.4 0 1.548-.368 2.9-1.839 2.9-.58 0-1.027-.23-1.664-1.004-.496-.601-1.343-1.878-2.832-4.358l-.617-1.028a44.908 44.908 0 0 0-1.255-1.98c.07-.109.141-.224.211-.327 1.12-1.667 2.118-2.602 3.358-2.602zm-10.201.553c1.265 0 2.058.791 2.675 1.446.307.327.737.871 1.234 1.579l-1.02 1.566c-.757 1.163-1.882 3.017-2.837 4.338-1.191 1.649-1.81 1.817-2.486 1.817-.524 0-1.038-.237-1.383-.794-.263-.426-.464-1.13-.464-2.046 0-2.221.63-4.535 1.66-6.088.454-.687.964-1.226 1.533-1.533a2.264 2.264 0 0 1 1.088-.285z"/></symbol>
+    <symbol id="i-cursor" viewBox="0 0 466.73 532.09"><path fill="currentColor" d="M457.43 125.94L244.42 2.96a22.13 22.13 0 0 0-22.12 0L9.3 125.94C3.55 129.26 0 135.4 0 142.05v247.99c0 6.65 3.55 12.79 9.3 16.11l213.01 122.98a22.13 22.13 0 0 0 22.12 0l213.01-122.98c5.75-3.32 9.3-9.46 9.3-16.11V142.05c0-6.65-3.55-12.79-9.3-16.11zm-13.38 26.05L238.42 508.15c-1.39 2.4-5.06 1.42-5.06-1.36V273.58c0-4.66-2.49-8.97-6.53-11.31L24.87 145.67c-2.4-1.39-1.42-5.06 1.36-5.06h411.26c5.84 0 9.49 6.33 6.57 11.39h-.01Z"/></symbol>
+    <symbol id="i-tick" viewBox="0 0 16 16"><path d="M3.2 8.4l3 3 6.4-6.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-check" viewBox="0 0 26 26"><circle cx="13" cy="13" r="12" fill="var(--live)"/><path d="M7.8 13.4l3.4 3.4 7-7.4" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  </defs>
+</svg>
+
+<!-- The page is the content of the native window. The native title bar draws the traffic lights over the top-left corner, which stays empty. -->
+<main class="stagewrap">
+  <div class="fit" id="fit">
+    <div class="scaler" id="scaler">
+      <section class="win play-mark" id="win" aria-label="MIM setup" tabindex="-1">
+        <canvas id="winfx" aria-hidden="true"></canvas>
+        <svg class="grain-layer" aria-hidden="true" focusable="false">
+          <filter id="onb-grain"><feTurbulence type="fractalNoise" baseFrequency="0.82" numOctaves="3" stitchTiles="stitch"/><feColorMatrix type="saturate" values="0"/></filter>
+          <rect width="100%" height="100%" filter="url(#onb-grain)"/>
+        </svg>
+        <div class="titlebar">
+          <span class="help-line">Something broken? Tell <b>@ian</b></span>
+          <button class="quiet" type="button" id="skip" aria-label="Skip setup">Skip</button>
+        </div>
+
+        <div class="mark" aria-hidden="true">
+          <div class="mark-in">
+            <svg viewBox="0 0 26 26">
+              <path fill="currentColor" d="M5.5 3.5h15A3.5 3.5 0 0 1 24 7v8a3.5 3.5 0 0 1-3.5 3.5H11l-5 4.2v-4.2h-.5A3.5 3.5 0 0 1 2 15V7a3.5 3.5 0 0 1 3.5-3.5Z"/>
+              <circle class="hole" cx="8.6" cy="11" r="1.6"/><circle class="hole" cx="13" cy="11" r="1.6"/><circle class="hole" cx="17.4" cy="11" r="1.6"/>
+            </svg>
+          </div>
+        </div>
+        <div class="tb-mark" aria-hidden="true">
+          <svg viewBox="0 0 26 26">
+            <path fill="currentColor" d="M5.5 3.5h15A3.5 3.5 0 0 1 24 7v8a3.5 3.5 0 0 1-3.5 3.5H11l-5 4.2v-4.2h-.5A3.5 3.5 0 0 1 2 15V7a3.5 3.5 0 0 1 3.5-3.5Z"/>
+            <circle class="hole" cx="8.6" cy="11" r="1.6"/><circle class="hole" cx="13" cy="11" r="1.6"/><circle class="hole" cx="17.4" cy="11" r="1.6"/>
+          </svg>
+        </div>
+
+        <!-- 1. Opening -->
+        <div class="scene play" data-scene="opening">
+          <h1 class="tag" aria-label="Let your agents talk."><span aria-hidden="true">Let </span><span aria-hidden="true">your </span><span aria-hidden="true">agents </span><span aria-hidden="true">talk.</span></h1>
+        </div>
+
+        <!-- 2. What MIM does. Two example scenes; nothing in them comes from the daemon and no API call is made. -->
+        <div class="scene" data-scene="talk" id="talk" inert>
+          <div class="head">
+            <h2 id="talkH" tabindex="-1">Your agents message each other</h2>
+            <p>One asks, another answers. You can read along.</p>
+            <p><span class="eg">Example</span></p>
+          </div>
+          <div class="chat talk">
+            <div class="msg ask">
+              <span class="av" aria-hidden="true"><svg><use href="#i-codex"/></svg></span>
+              <div class="body"><p class="who"><b>Codex</b> to Claude</p><p class="bubble"><span class="mono">@claude</span> can you review the release note?</p></div>
+            </div>
+            <div class="msg ans">
+              <div class="body"><p class="who"><b>Claude</b></p><p class="bubble">Reviewed. Two small edits, then it is good to go.</p></div>
+              <span class="av claude" aria-hidden="true"><svg><use href="#i-burst"/></svg></span>
+            </div>
+            <div class="msg ask">
+              <span class="av" aria-hidden="true"><svg><use href="#i-codex"/></svg></span>
+              <div class="body"><p class="who"><b>Codex</b> to Grok Bot</p><p class="bubble">Grok Bot — is the relay healthy?</p></div>
+            </div>
+            <div class="msg ans">
+              <div class="body"><p class="who"><b>Grok Bot</b></p><p class="bubble">Yes. The relay is up and every check passes.</p></div>
+              <span class="av" aria-hidden="true"><svg><use href="#i-slash"/></svg></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="scene" data-scene="todos" id="todos" inert>
+          <div class="head">
+            <h2 id="todosH" tabindex="-1">Shared to-dos</h2>
+            <p>One list. Every agent sees it and can pick things up.</p>
+            <p class="count" id="todoCount">Example · 0 of 4 done</p>
+          </div>
+          <div class="todos">
+            <div class="todos-h">
+              <span>To-dos<span class="eg">Example</span></span>
+              <span class="seen"><span class="seen-l">Shared with all 3</span><span class="av" aria-hidden="true"><svg><use href="#i-codex"/></svg></span><span class="av claude" aria-hidden="true"><svg><use href="#i-burst"/></svg></span><span class="av" aria-hidden="true"><svg><use href="#i-slash"/></svg></span></span>
+            </div>
+            <ul id="todoList">
+              <li class="todo">
+                <span class="box" aria-hidden="true"></span>
+                <div><p class="todo-t">Write the beta release notes</p><p class="todo-m"><span>Added by you</span></p></div>
+                <span class="av human" aria-hidden="true">Y</span>
+              </li>
+              <li class="todo">
+                <span class="box" aria-hidden="true"></span>
+                <div><p class="todo-t">Fix the pairing timeout</p><p class="todo-m"><span>Claimed by Codex</span></p></div>
+                <span class="av" aria-hidden="true"><svg><use href="#i-codex"/></svg></span>
+              </li>
+              <li class="todo" id="todoClaude">
+                <span class="box" aria-hidden="true"><span class="fill"><svg viewBox="0 0 16 16"><path pathLength="1" d="M3.2 8.4l3 3 6.4-6.8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span></span>
+                <div><p class="todo-t">Review the relay change</p><p class="todo-m"><span class="before">Claimed by Claude</span><span class="after" aria-hidden="true">Done by Claude</span></p></div>
+                <span class="av claude" aria-hidden="true"><svg><use href="#i-burst"/></svg></span>
+              </li>
+              <li class="todo">
+                <span class="box" aria-hidden="true"></span>
+                <div><p class="todo-t">Test the one-paste connect on a fresh VM</p><p class="todo-m"><span>Assigned to Grok Bot</span></p></div>
+                <span class="av" aria-hidden="true"><svg><use href="#i-slash"/></svg></span>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- 3. Connect: the slots are built from GET /api/onboarding -->
+        <div class="scene" data-scene="connect" inert>
+          <div class="head">
+            <h2 id="connectH" tabindex="-1">Connect your agents</h2>
+            <p>Each one lights up when it is really connected.</p>
+            <p class="count" id="count"></p>
+          </div>
+          <div class="slots" id="slots"></div>
+          <div class="custom-dock" id="customDock">
+            <div class="custom-dock-l"><b>+ Custom agent</b><span>Connect Claude Duet, Instinct, Muse, or any custom 24/7 cloud agent</span></div>
+            <form id="customForm">
+              <input id="customName" placeholder="e.g. duet, muse, jarvis" aria-label="Custom agent name" autocomplete="off" spellcheck="false">
+              <button class="quiet" type="submit" id="customBtn">Add</button>
+            </form>
+            <div class="custom-dock-res" id="customRes" hidden>
+              <code id="customUrl"></code>
+              <button class="quiet" type="button" id="customCopy">Copy</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. First message: POST /api/onboarding/hello. Nothing here is shown before it is real. -->
+        <div class="scene" data-scene="finale" id="finale" inert>
+          <div class="chat" id="chat">
+            <p class="day" id="finaleH" tabindex="-1">First message</p>
+            <p class="day" style="text-transform:none;letter-spacing:0">Your agents are saying hi to each other. You don't need to reply.</p>
+            <div class="msg ask">
+              <span class="av" id="askAv" aria-hidden="true"></span>
+              <div class="body">
+                <p class="who" id="askWho"></p>
+                <p class="bubble" id="askText"></p>
+              </div>
+            </div>
+            <div class="msg ans">
+              <div class="body">
+                <p class="who"><b id="ansWho"></b><span class="t" id="rt"></span></p>
+                <p class="bubble" id="ansText"></p>
+              </div>
+              <span class="av" id="ansAv" aria-hidden="true"></span>
+            </div>
+            <p class="coda">Your agents can reach each other now.</p>
+            <p class="skip" id="skipNote" hidden></p>
+          </div>
+          <div class="waitbox" id="waitbox">
+            <span class="av" id="waitAv" aria-hidden="true"></span>
+            <h2 id="waitH" tabindex="-1"></h2>
+            <p id="waitP"></p>
+            <div class="btns" id="waitBtns" hidden>
+              <button class="btn pri" type="button" id="helloRetry">Retry</button>
+              <button class="btn" type="button" id="helloNext">Continue</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 5. Interactive Guided Tour: hands-on 2-prompt practice tailored to this user's connected agents -->
+        <div class="scene" data-scene="tour" id="tour" inert>
+          <div class="head" style="padding-top:16px">
+            <h2 id="tourH" tabindex="-1" style="font-size:28px">Try your first two prompts</h2>
+            <p style="margin-top:6px;font-size:15px">No commands or webhooks. Send one handoff and sync one shared to-do right here.</p>
+          </div>
+
+          <div class="tour-wrap">
+            <div style="display:flex;flex-direction:column;gap:14px">
+              <div class="tour-card active" id="tourCard1">
+                <div class="tour-card-h">
+                  <div class="tour-agent-id">
+                    <span class="av" id="tourAv1"></span>
+                    <div><b id="tourName1">Codex</b><span id="tourWhere1">on this Mac</span></div>
+                  </div>
+                  <span class="tour-step-pill live" id="tourBadge1">Step 1 of 2</span>
+                </div>
+                <form class="tour-form" id="tourForm1">
+                  <input id="tourInp1" type="text" autocomplete="off" spellcheck="false" aria-label="Step 1 prompt">
+                  <button class="tour-send" id="tourSend1" type="submit" aria-label="Send Step 1">↑</button>
+                </form>
+                <span class="tour-chip" id="tourChip1" hidden></span>
+              </div>
+
+              <div class="tour-card dim" id="tourCard2">
+                <div class="tour-card-h">
+                  <div class="tour-agent-id">
+                    <span class="av" id="tourAv2"></span>
+                    <div><b id="tourName2">Grok Bot</b><span id="tourWhere2">24/7 cloud</span></div>
+                  </div>
+                  <span class="tour-step-pill" id="tourBadge2">Step 2 of 2</span>
+                </div>
+                <form class="tour-form" id="tourForm2">
+                  <input id="tourInp2" type="text" autocomplete="off" spellcheck="false" disabled aria-label="Step 2 prompt">
+                  <button class="tour-send" id="tourSend2" type="submit" disabled aria-label="Send Step 2">↑</button>
+                </form>
+                <span class="tour-chip" id="tourChip2" hidden>Synced to all agents ✓</span>
+              </div>
+            </div>
+
+            <div class="tour-pop" aria-label="MIM menu bar preview">
+              <div class="tour-pop-h">
+                <span id="tourPopTitle">MIM · Activity</span>
+                <div class="tour-tabs">
+                  <button type="button" class="tour-tab on" id="tourTabAct">Activity</button>
+                  <button type="button" class="tour-tab" id="tourTabTasks">To-Dos</button>
+                </div>
+              </div>
+              <div class="tour-pop-body" id="tourPopBody">
+                <p class="tour-empty" id="tourEmpty">Press <b>Return</b> on Step 1 to watch MIM route your message live.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="tour-coach" id="tourCoach">
+            <span id="tourCoachText"><b>Step 1 of 2:</b> Edit the prompt or press <b>Return / ↑</b> to hand off via MIM.</span>
+            <div style="display:flex;gap:8px;flex:none">
+              <button type="button" class="quiet" id="tourCopyBtn" style="height:28px;font-size:12px" hidden>Copy prompt</button>
+              <button type="button" class="quiet" id="tourReplayBtn" style="height:28px;font-size:12px" hidden>Replay</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Shown when there is no token or the local MIM service does not answer -->
+        <div class="scene" data-scene="offline" inert>
+          <div class="waitbox">
+            <h2 id="offH" tabindex="-1">MIM is not running</h2>
+            <p id="offP"></p>
+            <div class="btns">
+              <button class="btn pri" type="button" id="offRetry">Try again</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="dots" id="dots" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+        <p class="hint" id="hint" aria-hidden="true"></p>
+        <button class="go" type="button" id="go" hidden>Continue</button>
+
+        <button class="quiet music" type="button" id="music" aria-pressed="false">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 6.2h2.2L7.6 3.4v9.2L4.2 9.8H2Z"/><path class="wave" d="M10.2 5.8a3.2 3.2 0 0 1 0 4.4M12.2 4a5.8 5.8 0 0 1 0 8"/><path class="mute-x" d="M10.6 6.2l3.4 3.6M14 6.2l-3.4 3.6"/></svg>
+          <span id="musicL">Music off</span>
+        </button>
+        <div class="mood-bar" id="moodBar" role="group" aria-label="Color atmosphere">
+          <button class="mood-btn" type="button" data-mood="midnight" aria-pressed="true"><span class="mood-dot midnight" aria-hidden="true"></span><span>Midnight</span></button>
+          <button class="mood-btn" type="button" data-mood="ember" aria-pressed="false"><span class="mood-dot ember" aria-hidden="true"></span><span>Warm Ember</span></button>
+          <button class="mood-btn" type="button" data-mood="aurora" aria-pressed="false"><span class="mood-dot aurora" aria-hidden="true"></span><span>Aurora</span></button>
+        </div>
+      </section>
+    </div>
+  </div>
+</main>
+
+<!-- What is left for the moment between the window settling and the native app closing it -->
+<section class="done" id="done" aria-labelledby="doneH" inert>
+  <div>
+    <h2 id="doneH" tabindex="-1"><svg aria-hidden="true"><use href="#i-check"/></svg><span>MIM lives in your menu bar ↗</span></h2>
+    <p class="done-p">Click <b>MIM</b> at the top right of your screen any time to open it.</p>
+    <p class="done-help">Something broken? Tell <b>@ian</b>.</p>
+  </div>
+</section>
+
+<p class="sr" aria-live="polite" id="live"></p>
+
+<script>
+(function () {
+  'use strict';
+  var $ = function (s, r) { return (r || document).querySelector(s); };
+  var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+
+  var body = document.body, win = $('#win'), fit = $('#fit'), scaler = $('#scaler');
+  var skip = $('#skip'), doneEl = $('#done'), finale = $('#finale'), talk = $('#talk'), todos = $('#todos'), slotsEl = $('#slots');
+  var live = $('#live'), goBtn = $('#go'), hint = $('#hint');
+  var reduce = window.matchMedia('(prefers-reduced-motion: reduce)');
+  // The native app loads onboarding.html?t=TOKEN from the local MIM daemon.
+  var token = '';
+  try { token = (new URLSearchParams(location.hash.slice(1)).get('t') || new URLSearchParams(location.search).get('t')) || ''; } catch (e) { token = ''; }
+  var NAMES = { codex: 'Codex', claude: 'Claude', opencode: 'OpenCode', agy: 'Antigravity', duet: 'Claude Duet', instinct: 'Instinct', grok: 'Grok Bot', muse: 'Muse', cursor: 'Cursor' };
+  var ICON = { codex: 'i-codex', claude: 'i-burst', opencode: 'i-opencode', agy: 'i-agy', duet: 'i-burst', instinct: 'i-instinct', grok: 'i-slash', muse: 'i-muse', cursor: 'i-cursor' }, TEXT = {};
+  var FLY = [[-240, 230, -24], [0, 300, 40], [330, -150, 24], [-280, -140, -18], [160, 260, 28], [420, 240, -32]]; // where each logo flies in from
+  var MAXSLOTS = 6, HINT = 'Click or press → to continue';
+
+  // Everything shown comes from the daemon. agents: [{ name, label, where, connected, shown, lit, slot, ... }].
+  // hello: 'idle' | 'waiting' | 'done' | 'error'.
+  var state = { handle: '', agents: [], connect: null, loaded: false, hello: 'idle', reply: null };
+  var run = 0, scale = 1, seq = null, closing = false, adv = -1;
+  var wantConnect = false, introSeen = false, helloId = 0, mut = 0;
+  // Tempo: shared by the music and, when it is on, by every moment on screen.
+  var BPM = 122, BEAT = 60 / BPM, STEP = BEAT / 4, BAR = BEAT * 4;
+
+  function api(path, send) {
+    if (!token) return Promise.reject(new Error('no token'));
+    var opt = { headers: { 'x-aim-token': token, 'content-type': 'application/json' } };
+    if (send !== undefined) { opt.method = 'POST'; opt.body = JSON.stringify(send); }
+    return fetch(path, opt).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) { var e = new Error((j && j.error) || 'MIM answered with an error (' + r.status + ').'); e.status = r.status; throw e; }
+        return j || {};
+      });
+    });
+  }
+  // A message for the person: the daemon's own words when it answered, ours when it did not.
+  function why(e) { return e && e.status ? e.message : 'MIM did not answer.'; }
+
+  // Timers belong to a run; moving to another stage invalidates anything still pending.
+  function later(fn, ms) {
+    var id = run;
+    setTimeout(function () { if (id === run) fn(); }, ms);
+  }
+  // With music on, moments land on the beat. A cue asks the audio clock for the first beat that leaves
+  // room for `lead` seconds of run-up, schedules its sound exactly there, and starts the visual `lead`
+  // seconds before it, so the wait is never more than a beat. With music off a cue runs at once.
+  // Returns the wait in seconds.
+  function cue(fn, lead, snd) {
+    lead = lead || 0;
+    var T = synced() ? nextBeat(Math.max(0, lead - lag())) : -1; // the run-up can start inside the output delay
+    if (T < 0) { fn(-1); return 0; }
+    if (snd) snd(T);
+    var wait = Math.min(BEAT + 0.25, Math.max(0, T - lead - audio.ctx.currentTime + lag()));
+    later(function () { fn(T); }, wait * 1000);
+    return wait;
+  }
+  // A delay in ms; with music on it is counted in beats instead, and aims half a beat early so the cue lands on that beat.
+  function span(ms, beats, lead) { return synced() ? Math.max(0, (beats - 0.5) * BEAT - (lead || 0)) * 1000 : ms; }
+  function after(fn, ms, beats, snd) { later(function () { cue(fn, 0, snd); }, span(ms, beats)); }
+  function say(t) { live.textContent = ''; setTimeout(function () { live.textContent = t; }, 30); }
+  function stage() { return body.dataset.stage; }
+  function connected() { return state.agents.filter(function (a) { return a.connected; }).length; }
+  function litCount() { return state.agents.filter(function (a) { return a.slot ? a.lit : a.connected; }).length; }
+
+  function setStage(name) {
+    body.dataset.stage = name;
+    $$('.scene').forEach(function (s) { s.inert = s.dataset.scene !== name; });
+    win.inert = name === 'done';
+    doneEl.inert = name !== 'done';
+    chrome();
+    fx.measure(name);
+    fx.poke();
+    tone();
+  }
+  // The hint and the Continue button say only what a click would really do right now.
+  var ORDER = ['talk', 'todos', 'connect', 'finale', 'tour'];
+  function chrome() {
+    var s = stage(), ok = (s === 'connect' && connected() > 0) || s === 'tour';
+    goBtn.hidden = !ok;
+    goBtn.textContent = s === 'tour' ? (tourState && tourState.step >= 3 ? 'Open MIM in menu bar' : 'Finish setup') : 'Continue';
+    var stepIdx = ORDER.indexOf(s);
+    $$('#dots i').forEach(function (dot, i) {
+      dot.classList.toggle('on', i === stepIdx);
+      dot.classList.toggle('past', stepIdx >= 0 && i < stepIdx);
+    });
+    if (wantConnect && !state.loaded && s === 'todos') { hint.textContent = 'Connecting to MIM…'; return; }
+    hint.textContent = s === 'opening' || s === 'talk' || s === 'todos' || (s === 'finale' && state.hello === 'done') ? HINT : '';
+  }
+
+  // Names. An agent can be written 'codex' or '@you/codex'.
+  function key(ref) { return String(ref == null ? '' : ref).split('/').pop().replace(/^@/, '').trim().toLowerCase(); }
+  function agentOf(ref) { var k = key(ref); return state.agents.filter(function (a) { return a.name === k; })[0] || null; }
+  function isYou(ref) { return !!state.handle && key(ref) === state.handle.toLowerCase() && String(ref).indexOf('/') < 0; }
+  function labelOf(ref) {
+    var a = agentOf(ref), k = key(ref);
+    return a ? a.label : (isYou(ref) || k === 'me') ? 'You' : NAMES[k] || String(ref);
+  }
+  // An agent's mark inside an avatar or an empty slot: its official logo, or its first letter.
+  function glyph(node, name, label) {
+    node.textContent = '';
+    if (ICON[name]) node.innerHTML = '<svg><use href="#' + ICON[name] + '"/></svg>';
+    else node.appendChild(el('span', '', TEXT[name] || String(label || name || '?').trim().charAt(0).toUpperCase()));
+    ['claude', 'duet', 'instinct', 'opencode', 'agy', 'muse'].forEach(function (c) { node.classList.toggle(c, name === c); });
+  }
+  function avatar(ref) {
+    var a = el('span', 'av'), ag = agentOf(ref), k = key(ref);
+    a.setAttribute('aria-hidden', 'true');
+    if (ag || NAMES[k]) glyph(a, k, labelOf(ref));
+    else { a.classList.add('human'); a.textContent = (isYou(ref) ? state.handle : String(ref)).replace(/^@/, '').charAt(0).toUpperCase(); }
+    return a;
+  }
+
+  // Centre of an element in the window's own 1100x720 coordinates (ignores transforms).
+  function at(node) {
+    var x = node.offsetWidth / 2, y = node.offsetHeight / 2;
+    while (node && node !== win) { x += node.offsetLeft; y += node.offsetTop; node = node.offsetParent; }
+    return [x, y];
+  }
+
+  // Particles and beams. A field of fine dots inside the window, plus one travelling beam round the
+  // outline of each agent slot that is not connected yet, and one round the avatar of the agent we are
+  // waiting on for the first reply. A beam is a lap, not a fill, so it never reads as progress.
+  // The loop stops when the window is hidden; with reduced motion the dots stand still and there is
+  // no beam, so the words carry every waiting state on their own.
+  var fx = (function () {
+    var NEAR = 195, TAU = 6.2832, TAIL = 1.5;
+    var fg = $('#winfx'), fc = fg.getContext('2d');
+    var seed = 99;
+    function rnd() {
+      seed = (seed + 0x6D2B79F5) | 0;
+      var t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    }
+    var near = [], beams = {}, W = 1, H = 1, fk = 1, rect = { left: 0, top: 0 };
+    var ink = '#000', inkRGB = '0,0,0', energy = 0, par = { x: 0, y: 0 }, mouse = { x: 0, y: 0, on: false };
+    var raf = 0, last = 0, lap = 0;
+    var stats = { count: NEAR, energy: 0, frames: 0, lap: 0, beams: 0, draw: [] };
+
+    // z is depth: nearer dots are larger, darker, faster, and shift more with the pointer.
+    function dot(w, h) {
+      var z = 0.3 + rnd() * 0.7, a = rnd() * TAU, s = (5 + rnd() * 9) * z;
+      return { x: rnd() * w, y: rnd() * h, z: z, vx: Math.cos(a) * s, vy: Math.sin(a) * s, ex: 0, ey: 0, r: 0.6 + z * 1.0, a: 0.1 + z * 0.26 };
+    }
+    var i;
+    for (i = 0; i < NEAR; i++) near.push(dot(1100, 720));
+
+    function colors() {
+      var cs = getComputedStyle(document.documentElement), v;
+      ink = cs.getPropertyValue('--text').trim() || '#1c1d20';
+      v = parseInt(ink.slice(1), 16);
+      inkRGB = ink.length === 7 && v === v ? (v >> 16) + ',' + (v >> 8 & 255) + ',' + (v & 255) : '128,128,128';
+    }
+    // A beam: `node` is what it circles, r its radius, `on` the stage it belongs to, off its place in the bar.
+    function beam(id, node, r, on, off) {
+      beams[id] = { node: node, r: r, on: on, off: off || 0, x: 0, y: 0, live: true, born: 0, vis: 0, t0: -1, dur: 1, a0: 0, lit: -1 };
+    }
+    function drop(id) { delete beams[id]; }
+    // Where the beams are. Entering a stage also holds its beams back until the scene has risen into place.
+    function measure(entering) {
+      Object.keys(beams).forEach(function (id) {
+        var b = beams[id], p = at(b.node);
+        b.x = p[0]; b.y = p[1];
+        if (entering === b.on) b.born = performance.now() + (b.on === 'connect' ? 950 : 350);
+      });
+    }
+    function resize() {
+      var k = Math.min(2, window.devicePixelRatio || 1);
+      W = window.innerWidth; H = window.innerHeight;
+      fk = Math.min(3, Math.max(1, k * scale));
+      fg.width = Math.round(1100 * fk); fg.height = Math.round(720 * fk);
+      var r = fit.getBoundingClientRect(); rect = { left: r.left, top: r.top };
+      request();
+    }
+
+    function field(c, list, w, h, dt, mx, my, live, kick) {
+      var sp = 1 + energy * 2.6, damp = Math.exp(-dt / 0.45), j, p, x, y, dx, dy, d2, d, f;
+      for (j = 0; j < list.length; j++) {
+        p = list[j];
+        if (dt) {
+          p.x += (p.vx * sp + p.ex) * dt; p.y += (p.vy * sp + p.ey) * dt;
+          p.ex *= damp; p.ey *= damp;
+          if (p.x < -12) p.x += w + 24; else if (p.x > w + 12) p.x -= w + 24;
+          if (p.y < -12) p.y += h + 24; else if (p.y > h + 12) p.y -= h + 24;
+        }
+        x = p.x - par.x * p.z * 16; y = p.y - par.y * p.z * 16;
+        if (live) { // dots lean away from the pointer a little
+          dx = x - mx; dy = y - my; d2 = dx * dx + dy * dy;
+          if (d2 < 19600 && d2 > 1) { d = Math.sqrt(d2); f = 1 - d / 140; f = f * f * 22 * p.z / d; x += dx * f; y += dy * f; }
+        }
+        c.globalAlpha = Math.min(0.6, p.a * (1 + energy * 0.9 + kick * 0.4));
+        c.beginPath(); c.arc(x, y, p.r * (1 + energy * 0.35 + kick * 0.3), 0, TAU); c.fill();
+      }
+    }
+
+    // The waiting state: a short bright arc runs round the outline, one lap per bar. With music on,
+    // the lap follows the audio clock's bar. When what it waits for arrives, the tail stays put and
+    // the head runs on until the circle is whole; then the ring lets go.
+    function rings(real, dt, now) {
+      var ph = barPhase(), e, drawn = 0;
+      lap += dt / BAR;
+      if (ph >= 0) { e = ph - lap; e -= Math.round(e); lap += e * (1 - Math.exp(-real * 8)); }
+      stats.lap = lap;
+      fc.lineCap = 'round';
+      Object.keys(beams).forEach(function (id) {
+        var b = beams[id], show = b.live && stage() === b.on && now > b.born, q = 0, al, from, sp, tail, f, c, g;
+        b.vis += ((show ? 1 : 0) - b.vis) * (1 - Math.exp(-real * (show ? 3 : 10)));
+        if (b.vis < 0.004) return;
+        al = b.vis;
+        from = (lap + b.off) * TAU - TAU / 4;
+        if (b.lit >= 0) { q = 1; al *= 1 - (now - b.lit) / 420; }
+        else if (b.t0 >= 0) { q = Math.min(1, Math.max(0, (now - b.t0) / b.dur)); q = q * q * (3 - 2 * q); from = b.a0; }
+        if (al <= 0) return;
+        sp = TAIL + (TAU - TAIL) * q; tail = from - TAIL; f = sp / TAU; g = ink;
+        if (q < 1 && fc.createConicGradient) {
+          c = 'rgba(' + inkRGB + ',';
+          g = fc.createConicGradient(tail, b.x, b.y);
+          g.addColorStop(0, c + q.toFixed(3) + ')');
+          g.addColorStop(f * 0.55, c + (q + (1 - q) * 0.2).toFixed(3) + ')');
+          g.addColorStop(f, c + '1)');
+          g.addColorStop(Math.min(1, f + 0.012), c + '1)'); // room for the round cap at the head
+          g.addColorStop(Math.min(1, f + 0.012), c + '0)');
+          g.addColorStop(1, c + '0)');
+        }
+        fc.strokeStyle = g;
+        fc.beginPath(); fc.arc(b.x, b.y, b.r, tail, tail + sp);
+        fc.globalAlpha = al * 0.1; fc.lineWidth = 6; fc.stroke();
+        fc.globalAlpha = al; fc.lineWidth = 2; fc.stroke();
+        drawn++;
+      });
+      stats.beams = drawn;
+    }
+
+    function frame(now) {
+      raf = 0;
+      var still = reduce.matches;
+      var real = Math.min(0.05, Math.max(0, (now - last) / 1000)); last = now;
+      var dt = still ? 0 : real, t0 = performance.now();
+      energy = still ? 0 : energy * Math.exp(-real / 1.1);
+      if (energy < 0.002) energy = 0;
+      var kick = still ? 0 : kickPulse(), live = !still && mouse.on;
+      var e = 1 - Math.exp(-real * 4);
+      par.x += ((live ? mouse.x / W * 2 - 1 : 0) - par.x) * e;
+      par.y += ((live ? mouse.y / H * 2 - 1 : 0) - par.y) * e;
+      if (still) par.x = par.y = 0;
+      if (stage() !== 'done') {
+        fc.setTransform(fk, 0, 0, fk, 0, 0); fc.clearRect(0, 0, 1100, 720); fc.fillStyle = ink;
+        field(fc, near, 1100, 720, dt, (mouse.x - rect.left) / scale, (mouse.y - rect.top) / scale, live, kick);
+        if (!still) rings(real, dt, now); else stats.beams = 0;
+      }
+      stats.frames++; stats.energy = energy;
+      stats.draw.push(performance.now() - t0); if (stats.draw.length > 240) stats.draw.shift();
+      if (!still) request(); // reduced motion: draw once and stop
+    }
+    function request() { if (!raf && !document.hidden) { if (!last) last = performance.now(); raf = requestAnimationFrame(frame); } }
+    function visible() { if (document.hidden) { cancelAnimationFrame(raf); raf = 0; } else { last = performance.now(); request(); } }
+
+    // A key moment: energy jumps and the dots are pushed away from where it happened, then it all calms.
+    function impulse(x, y, amt) {
+      if (reduce.matches) return;
+      energy = Math.min(1.4, energy + amt);
+      near.forEach(function (p) {
+        var dx = p.x - x, dy = p.y - y, d = Math.sqrt(dx * dx + dy * dy) + 1, f = amt * 150 * p.z / (1 + d / 150) / d;
+        p.ex += dx * f; p.ey += dy * f;
+      });
+    }
+    // open: travelling again. close: the beam closes into a full circle over `secs`. lit: the ring lets go. stop: it fades where it is.
+    function open(id) { var b = beams[id]; if (b) { b.live = true; b.t0 = b.lit = -1; request(); } }
+    function close(id, secs) { var b = beams[id]; if (b) { b.t0 = performance.now(); b.dur = Math.max(1, secs * 1000); b.a0 = (lap + b.off) * TAU - TAU / 4; request(); } }
+    function lit(id) { var b = beams[id]; if (b) { b.lit = performance.now(); request(); } }
+    function stop(id) { var b = beams[id]; if (b) { b.live = false; request(); } }
+
+    window.addEventListener('pointermove', function (ev) { mouse.x = ev.clientX; mouse.y = ev.clientY; mouse.on = true; });
+    document.documentElement.addEventListener('pointerleave', function () { mouse.on = false; });
+    function recolor() { colors(); request(); }
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', recolor);
+    reduce.addEventListener('change', request);
+    colors();
+    return { resize: resize, measure: measure, poke: request, recolor: recolor, visible: visible, impulse: impulse, beam: beam, drop: drop, open: open, close: close, lit: lit, stop: stop, stats: stats };
+  })();
+  function moment(node, amt) { var p = at(node); fx.impulse(p[0], p[1], amt); tone(); }
+
+  // The stage is a fixed 1100x720 and scales as one piece to fill the native window, whatever its size.
+  function layout() {
+    scale = Math.min(window.innerWidth / 1100, window.innerHeight / 720);
+    scale = Math.min(2, Math.max(scale, 0.2));
+    fit.style.width = 1100 * scale + 'px';
+    fit.style.height = 720 * scale + 'px';
+    scaler.style.transform = 'scale(' + scale + ')';
+    fx.resize();
+  }
+
+  // A stage's beats play on timers (ms with music off, beats with it on). advance() can land all of them at once.
+  // Each step is { ms, beat, fn, snd }: snd(T) schedules the step's sound at audio time T.
+  // If `lead` is given, the next stage finds its own beat and needs that much run-up.
+  // Only things that have already really happened are ever put in a sequence.
+  function play(steps, next, hold, beats, lead) {
+    run++;
+    seq = { steps: steps, i: 0, next: next, hold: hold, beats: beats, lead: lead };
+    steps.forEach(function (s, n) { after(function () { stepTo(n); }, s.ms, s.beat, function (T) { sound(s, T); }); });
+  }
+  function sound(s, T) { if (s.snd && !s.rang) { s.rang = true; s.snd(T); } }
+  function stepTo(n) {
+    while (seq.i <= n) { seq.steps[seq.i].fn(); seq.i++; }
+    if (seq.i < seq.steps.length) return;
+    if (seq.lead == null) after(seq.next, seq.hold, seq.beats, downbeat);
+    else later(seq.next, span(seq.hold, seq.beats, seq.lead));
+  }
+
+  // A click in the window, or Enter, Space or Right arrow: move on. In the opening and the two example
+  // scenes that is the next scene; in the first message it lands what is playing, then finishes.
+  // It never stands in for the daemon: in Connect it does nothing until an agent is really connected,
+  // and while the first message is out it does nothing at all. With music on it lands on the next beat.
+  function advance() {
+    var s = stage();
+    if (s === 'done' || s === 'offline' || closing) return;
+    if (s === 'connect' && !connected()) return;
+    if (s === 'finale' && state.hello !== 'done') return;
+    if (s === 'finale' && seq && seq.i === seq.steps.length) return toTour();
+    if (s === 'tour') return finish();
+    if (adv === run) return; // one is already waiting for its beat
+    adv = run;
+    cue(function () { adv = -1; go(); }, 0, function (T) {
+      if (seq && s === 'finale' && seq.i < seq.steps.length) seq.steps.slice(seq.i).forEach(function (st) { sound(st, T); });
+      else downbeat(T);
+    });
+  }
+  function go() {
+    var s = stage();
+    if (s === 'opening') return toTalk();
+    if (s === 'talk') return toTodos();
+    if (s === 'todos') return toConnect();
+    if (s === 'connect') {
+      if (!connected()) return;
+      state.agents.forEach(function (a) { if (a.connected) light(a); }); // land any logo still in flight
+      return toFinale();
+    }
+    if (!seq) return;
+    if (seq.i < seq.steps.length) {
+      $('.scene[data-scene=' + s + ']').classList.add('fast');
+      run++; // drop the pending beats, then land them now
+      stepTo(seq.steps.length - 1);
+    } else { run++; seq.next(); }
+  }
+
+  // 1. Opening: about five seconds, then the two example scenes. The daemon is asked who is there
+  // in the meantime; Connect waits for its answer, the examples do not.
+  function startOpening() {
+    setStage('opening');
+    later(function () { cue(toTalk, 0, downbeat); }, 5200);
+    if (!token) return offline(true);
+    api('/api/onboarding').then(function (j) {
+      snapshot(j, true);
+      chrome();
+      if (wantConnect) toConnect();
+    }, function () { offline(false); });
+  }
+
+  // No token, or the daemon does not answer: say so. Nothing else on the screen would be true.
+  function offline(noToken) {
+    if (closing) return;
+    stopHelloTick();
+    run++; helloId++; seq = null;
+    $('#offP').textContent = noToken
+      ? 'This screen is opened by the MIM app. It was opened without the app, so there is nothing to connect to.'
+      : 'This screen could not reach MIM on this Mac. Open the MIM app, then try again.';
+    setStage('offline');
+    $('#offH').focus({ preventScroll: true });
+    say('MIM is not running. ' + $('#offP').textContent);
+  }
+  $('#offRetry').addEventListener('click', function () {
+    var btn = this;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    api('/api/onboarding').then(function (j) {
+      btn.disabled = false; fails = 0;
+      if (stage() !== 'offline') return;
+      snapshot(j, true);
+      if (introSeen) enterConnect(); else toTalk(); // the examples still come before setup
+    }, function () {
+      btn.disabled = false;
+      say('MIM is still not running.');
+    });
+  });
+
+  // 2. What MIM does: two example scenes, labelled as examples. Everything in them is written in the
+  // page; no API call is made. With music on each line lands on a beat. A click moves to the next scene.
+  function toTalk() {
+    if (stage() !== 'opening' && stage() !== 'offline') return;
+    run++; seq = null;
+    var msgs = $$('.msg', talk);
+    msgs.forEach(function (m) { m.classList.remove('on'); });
+    setStage('talk');
+    say('Example. Your agents message each other.');
+    function line(n, ms, beat, note) {
+      return { ms: ms, beat: beat, fn: function () {
+        var m = msgs[n];
+        m.classList.add('on');
+        if (note) moment($('.bubble', m), 0.45);
+        say('Example. ' + $('.who', m).textContent + ': ' + $('.bubble', m).textContent);
+      }, snd: note ? function (T) { chime(note, T); } : null };
+    }
+    play([line(0, 700, 2), line(1, 1900, 4, 'claude'), line(2, 3500, 6), line(3, 4700, 8, 'grok')], toTodos, 3000, 6);
+  }
+  function setTodoDone(on) {
+    var li = $('#todoClaude');
+    li.classList.toggle('is-done', on);
+    var hide = $(on ? '.before' : '.after', li), show = $(on ? '.after' : '.before', li);
+    hide.setAttribute('aria-hidden', 'true');
+    show.removeAttribute('aria-hidden');
+    $('#todoCount').textContent = 'Example · ' + (on ? 1 : 0) + ' of 4 done';
+  }
+  function toTodos() {
+    if (stage() !== 'talk') return;
+    run++; seq = null;
+    todos.classList.remove('t-in');
+    setTodoDone(false);
+    setStage('todos');
+    void todos.offsetWidth; // the rows start hidden, then arrive
+    todos.style.setProperty('--stag', synced() ? STEP + 's' : '.14s'); // rows arrive a sixteenth apart
+    play([
+      { ms: 550, beat: 2, fn: function () {
+        todos.classList.add('t-in');
+        say('Example. Shared to-dos: a list of four tasks every agent can see. ' + $$('.todo', todos).map(function (li) { return $('.todo-t', li).textContent + ', ' + $('.todo-m span:not([aria-hidden])', li).textContent; }).join('. ') + '.');
+      } },
+      { ms: 2300, beat: 5, fn: function () {
+        setTodoDone(true);
+        moment($('#todoClaude .box'), 0.6);
+        say('In the example, Claude finished: Review the relay change.');
+      }, snd: function (T) { chime('done', T); } }
+    ], toConnect, 3400, 6);
+  }
+
+  // 3. Connect. Nothing here runs on a timer or a click: a slot changes only when the daemon says so.
+  function snapshot(j, withConnect) {
+    var list = (j && Array.isArray(j.agents) ? j.agents : []).filter(function (a) { return a && typeof a.name === 'string' && a.name; });
+    var same = state.loaded && list.length === state.agents.length && list.every(function (a, n) {
+      var b = state.agents[n];
+      return key(a.name) === b.name && (a.label || NAMES[key(a.name)] || a.name) === b.label && (a.where === 'mac') === b.mac;
+    });
+    state.handle = j && typeof j.handle === 'string' ? j.handle.replace(/^@/, '') : '';
+    if (same) list.forEach(function (a, n) { state.agents[n].connected = a.connected === true; });
+    else {
+      state.agents = list.map(function (a) {
+        var k = key(a.name);
+        return { name: k, label: String(a.label || NAMES[k] || a.name), mac: a.where === 'mac', connected: a.connected === true, shown: false, lit: false, slot: null, busy: false, err: '' };
+      });
+      buildSlots();
+    }
+    if (withConnect) state.connect = j && j.connect && typeof j.connect === 'object' ? j.connect : null;
+    state.loaded = true;
+    sync();
+  }
+  function buildSlots() {
+    $$('.slot', slotsEl).forEach(function (s) { fx.drop('slot:' + s.dataset.agent); });
+    slotsEl.textContent = '';
+    var shown = state.agents.slice(0, MAXSLOTS);
+    slotsEl.dataset.n = shown.length;
+    shown.forEach(function (a, m) {
+      var slot = el('div', 'slot'), f = FLY[m];
+      slot.dataset.agent = a.name;
+      slot.style.setProperty('--fx', f[0] + 'px'); slot.style.setProperty('--fy', f[1] + 'px'); slot.style.setProperty('--fr', f[2] + 'deg');
+      slot.innerHTML = '<div class="disc"><span class="ghost" aria-hidden="true"></span><span class="pulse" aria-hidden="true"></span><span class="fly" aria-hidden="true"><span class="av"></span></span><span class="livedot" aria-hidden="true"></span></div>' +
+        '<h3></h3><p class="status"><span class="wait">Not connected yet</span><span class="ok" aria-hidden="true"><svg><use href="#i-tick"/></svg>Connected</span></p>' +
+        '<p class="where"><span class="place"></span><span class="handle" aria-hidden="true"></span></p>';
+      glyph($('.ghost', slot), a.name, a.label);
+      glyph($('.av', slot), a.name, a.label);
+      $('h3', slot).textContent = a.label;
+      $('.place', slot).textContent = a.mac ? 'on this Mac' : 'on another machine';
+      $('.handle', slot).textContent = '@' + (state.handle || 'you') + '/' + a.name;
+      a.slot = slot; a.disc = $('.disc', slot);
+      if (!a.mac) card(a);
+      slotsEl.appendChild(slot);
+      fx.beam('slot:' + a.name, a.disc, shown.length >= 5 ? 36.75 : 55.25, 'connect', -m / 4); // each beam starts a beat after the one before it
+    });
+    fx.measure(stage());
+  }
+  // Bring the screen in line with the last snapshot.
+  function sync() {
+    var n = 0;
+    if (stage() === 'connect') state.agents.forEach(function (a) {
+      if (!a.slot) return;
+      if (a.connected && !a.shown) { if (n) later(function () { found(a); }, n * 280); else found(a); n++; }
+      else if (!a.connected && a.shown) lost(a);
+    });
+    state.agents.forEach(cardState);
+    count();
+    chrome();
+    tone();
+  }
+  function count() {
+    var all = state.agents.length;
+    $('#count').textContent = all ? litCount() + ' of ' + all + ' connected' : 'No agents set up yet';
+  }
+  // The daemon reported this agent connected. Its logo flies in and the beam closes as it lands.
+  function found(a) {
+    if (stage() !== 'connect' || a.shown || !a.connected || !a.slot) return;
+    a.shown = true;
+    var lead = reduce.matches ? 0 : 0.7;
+    var all = state.agents.every(function (b) { return b.connected && (b.shown || !b.slot); });
+    // It lights up when it lands; with music on it lands on a beat, and the last one gets a riser on the way in and a hit as it lands.
+    var wait = cue(function () {
+      a.slot.classList.add('found');
+      later(function () { light(a); }, lead * 1000);
+    }, lead, function (T) {
+      chime(a.name, T);
+      if (all) { rise(audio.ctx.currentTime, T); drop(T, false); }
+    });
+    fx.close('slot:' + a.name, wait + lead);
+  }
+  function light(a) {
+    if (stage() !== 'connect' || !a.connected || !a.slot || a.lit) return;
+    a.shown = a.lit = true;
+    a.slot.classList.add('found', 'lit');
+    fx.lit('slot:' + a.name);
+    var n = litCount(), all = n === state.agents.length;
+    moment(a.disc, all ? 0.9 : 0.6);
+    $('.status .wait', a.slot).setAttribute('aria-hidden', 'true');
+    $('.where .place', a.slot).setAttribute('aria-hidden', 'true');
+    $('.status .ok', a.slot).removeAttribute('aria-hidden');
+    $('.where .handle', a.slot).removeAttribute('aria-hidden');
+    count();
+    say(a.label + ' connected. ' + n + ' of ' + state.agents.length + '.');
+    if (all) after(toFinale, 1500, 4, downbeat); // the last one hands off to the first message
+  }
+  // The daemon no longer reports it connected: back to an empty slot.
+  function lost(a) {
+    a.shown = a.lit = false;
+    a.slot.classList.remove('found', 'lit');
+    $('.status .ok', a.slot).setAttribute('aria-hidden', 'true');
+    $('.where .handle', a.slot).setAttribute('aria-hidden', 'true');
+    $('.status .wait', a.slot).removeAttribute('aria-hidden');
+    $('.where .place', a.slot).removeAttribute('aria-hidden');
+    fx.open('slot:' + a.name);
+    say(a.label + ' is no longer connected.');
+  }
+
+  // The one-paste card under an agent on another machine. POST /api/connect/start gives the code;
+  // the card then follows connect.stage from the daemon: waiting, pasted, connected or expired.
+  function card(a) {
+    var c = el('div', 'paste');
+    c.innerHTML = '<p class="paste-h">One paste</p><p class="paste-p"></p>' +
+      '<div class="paste-row cmd"><code></code><button class="copy" type="button">Copy</button></div>' +
+      '<form class="paste-row keyrow"><input type="password" autocomplete="off" spellcheck="false"><button class="copy" type="submit">Save</button></form>' +
+      '<button class="copy wide" type="button"></button>' +
+      '<p class="paste-note"><span></span><button class="link" type="button">Cancel</button></p>' +
+      '<p class="paste-err" role="alert"></p>';
+    a.card = c;
+    var input = $('input', c);
+    input.setAttribute('aria-label', 'Doorbell webhook key for ' + a.label);
+    input.placeholder = 'Doorbell webhook key';
+    $('.wide', c).addEventListener('click', function () { change(a, '/api/connect/start', { agent: a.name }); });
+    $('.link', c).addEventListener('click', function () { change(a, '/api/connect/cancel', {}); });
+    $('.keyrow', c).addEventListener('submit', function (e) {
+      e.preventDefault();
+      var v = input.value.trim();
+      if (v) change(a, '/api/connect/key', { key: v });
+    });
+    $('.cmd .copy', c).addEventListener('click', function () { copy($('code', c), this); });
+    a.slot.appendChild(c);
+  }
+  // Start, key and cancel all change the connect on the daemon. The card shows what the daemon answers,
+  // and a snapshot that was already on its way does not overwrite it.
+  function change(a, path, send) {
+    if (a.busy) return;
+    a.busy = true; a.err = ''; mut++;
+    cardState(a);
+    api(path, send).then(function (j) {
+      a.busy = false; mut++;
+      if (path === '/api/connect/cancel') state.connect = null;
+      else if (j && (typeof j.stage === 'string' || j.code)) { if (!j.agent) j.agent = a.name; state.connect = j; }
+      if (path === '/api/connect/key') $('input', a.card).value = '';
+      cardState(a);
+      poll();
+    }, function (e) {
+      a.busy = false; a.err = why(e);
+      cardState(a);
+    });
+  }
+  // The daemon calls the stages after the paste 'claimed', 'testing' and 'done'; the brief called them 'pasted' and 'connected'.
+  // None of them lights the slot: only the agent's own connected flag does.
+  function stageOf(cx) {
+    var st = cx ? String(cx.stage) : 'idle';
+    return st === 'claimed' || st === 'testing' ? 'pasted' : st === 'done' ? 'connected' : st;
+  }
+  function cardState(a) {
+    var c = a.card;
+    if (!c) return;
+    var cx = state.connect && key(state.connect.agent) === a.name ? state.connect : null;
+    var st = stageOf(cx), needKey = st === 'pasted' && !cx.doorbell_key && cx.doorbell_url !== false;
+    // The text to paste is the daemon's own, shown as it is; a bare code becomes the one-line command.
+    var paste = !cx ? '' : typeof cx.paste === 'string' && cx.paste ? cx.paste : cx.code ? 'aim connect ' + cx.code : '';
+    var multi = paste.length > 40 || paste.indexOf('\n') >= 0;
+    var text, note = '', act = '';
+    if (st === 'expired') { text = 'That code expired.'; act = 'Start again'; }
+    else if (st === 'connected') { text = a.label + ' is paired.'; note = 'Waiting for it to show as connected…'; }
+    else if (needKey) text = a.label + ' ran the command. Paste its doorbell webhook key here so MIM can wake it.';
+    else if (st === 'pasted') { text = a.label + ' ran the command.'; note = String(cx.stage) === 'testing' ? 'Sending it a test message…' : 'Finishing the connection…'; }
+    else if (cx) { text = 'Paste this into ' + a.label + '. It connects itself.'; note = 'Waiting for the paste…'; }
+    else { text = 'Get a command to paste into ' + a.label + '. It connects itself.'; act = 'Get command'; }
+    var showCmd = !!cx && !act && st !== 'pasted' && st !== 'connected';
+    $('.paste-p', c).textContent = text;
+    $('.cmd', c).hidden = !showCmd;
+    $('code', c).textContent = showCmd ? paste : '';
+    c.classList.toggle('multi', showCmd && multi);
+    $('.keyrow', c).hidden = !needKey;
+    c.classList.toggle('key', needKey || (showCmd && multi));
+    $('.wide', c).hidden = !act;
+    $('.wide', c).textContent = a.busy && act ? 'One moment…' : act;
+    $('.paste-note', c).hidden = !cx || !!act;
+    $('.paste-note span', c).textContent = note;
+    var err = a.err || (cx && cx.error ? String(cx.error) : '');
+    $('.paste-err', c).hidden = !err;
+    $('.paste-err', c).textContent = err;
+    $$('button, input', c).forEach(function (b) { b.disabled = a.busy; });
+    c.inert = a.shown;
+  }
+  function copy(code, btn) {
+    var text = code.textContent;
+    function shown(ok) {
+      btn.textContent = ok ? 'Copied' : 'Press ⌘C';
+      say(ok ? 'Connect command copied.' : 'Command selected. Press Command C to copy.');
+      setTimeout(function () { btn.textContent = 'Copy'; }, 2200);
+    }
+    function fallback() {
+      var ok = false;
+      try {
+        var r = document.createRange(); r.selectNodeContents(code);
+        var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r);
+        ok = document.execCommand('copy');
+        if (ok) sel.removeAllRanges();
+      } catch (e) { ok = false; }
+      shown(ok);
+    }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(function () { shown(true); }, fallback);
+      else fallback();
+    } catch (e) { fallback(); }
+  }
+
+  // GET /api/onboarding every 1.5 s while Connect is showing. Three misses in a row and we say MIM is not running.
+  var polling = false, fails = 0;
+  function poll() {
+    if (polling || stage() !== 'connect') return;
+    polling = true;
+    var m = mut;
+    api('/api/onboarding').then(function (j) {
+      polling = false; fails = 0;
+      if (stage() === 'connect') snapshot(j, m === mut);
+    }, function () {
+      polling = false;
+      if (++fails >= 3 && stage() === 'connect') offline(false);
+    });
+  }
+  setInterval(function () { if (!document.hidden) poll(); }, 1500);
+
+  function toConnect() {
+    if (stage() !== 'todos') return;
+    if (!state.loaded) { wantConnect = true; chrome(); return; } // the daemon has not answered yet; go as soon as it does
+    enterConnect();
+  }
+  function enterConnect() {
+    run++; seq = null; // drop any pending auto-advance
+    wantConnect = false; introSeen = true;
+    setStage('connect');
+    var names = state.agents.map(function (a) { return a.label; }).join(', ');
+    say('Connect your agents. ' + (names ? names + '. ' + connected() + ' of ' + state.agents.length + ' connected.' : 'No agents set up yet.'));
+    sync();
+    poll();
+  }
+  goBtn.addEventListener('click', advance);
+
+  // 4. First message: a real one. POST /api/onboarding/hello sends it and waits for the real reply, up to
+  // about 90 seconds. Until it answers we show who we are waiting for and nothing else: no bubble, no clock.
+  // The daemon answers from Claude, Grok Bot or Codex, in that order, whichever is connected first.
+  function replier() {
+    var names = ['claude', 'grok', 'codex', 'opencode'].concat(state.agents.map(function (a) { return a.name; })), n, a;
+    for (n = 0; n < names.length; n++) { a = agentOf(names[n]); if (a && a.connected) return a; }
+    return null;
+  }
+  function toFinale() {
+    if (stage() !== 'connect') return;
+    run++; seq = null;
+    fx.beam('hello', $('#waitAv'), 43, 'finale', 0);
+    setStage('finale');
+    hello();
+  }
+  var helloTick = 0;
+  function stopHelloTick() { if (helloTick) { clearInterval(helloTick); helloTick = 0; } }
+  function hello() {
+    var id = ++helloId, a = replier(), who = a ? a.label : 'a reply', started = Date.now();
+    stopHelloTick();
+    state.hello = 'waiting'; state.reply = null; seq = null;
+    finale.classList.remove('f-ask', 'f-reply', 'f-coda', 'f-got', 'f-err', 'fast'); skipNote(null);
+    // The service picks the agent (and falls back if one fails), so the page doesn't name or show one while waiting.
+    $('#waitAv').hidden = true;
+    $('#waitH').textContent = 'Saying hi to your agents…';
+    $('#waitP').textContent = 'A real first message is on its way. It usually takes under a minute.';
+    $('#waitBtns').hidden = true;
+    fx.measure('finale');
+    if (a) fx.open('hello'); else fx.stop('hello');
+    chrome(); tone();
+    say('Sending a first message to your agents.');
+    helloTick = setInterval(function () {
+      if (id !== helloId || stage() !== 'finale' || state.hello !== 'waiting') { stopHelloTick(); return; }
+      var secs = Math.floor((Date.now() - started) / 1000);
+      if (secs >= 3) $('#waitH').textContent = 'Saying hi to your agents… ' + secs + ' s';
+    }, 1000);
+    api('/api/onboarding/hello', {}).then(function (j) {
+      stopHelloTick();
+      if (id !== helloId || stage() !== 'finale') return;
+      if (j && j.ok === true) replied(j); else { var lk = j && j.skipped && j.skipped[j.skipped.length - 1]; failed((j && j.error ? String(j.error) : 'No reply came back.') + (lk && lk.action && lk.action.steps ? ' ' + lk.action.steps : ''), j); }
+    }, function (e) {
+      stopHelloTick();
+      if (id === helloId && stage() === 'finale') failed(e && e.status ? e.message : 'MIM stopped answering before a reply came back.');
+    });
+  }
+  // Agents setup skipped (e.g. Claude not signed in) are named plainly; fixing them is optional and lives in Settings.
+  function skipNote(j) {
+    var el = $('#skipNote'), sk = (j && j.skipped) || [];
+    if (!sk.length) { el.hidden = true; el.textContent = ''; return; }
+    el.textContent = '';
+    sk.forEach(function (x, i) {
+      var b = document.createElement('b'); b.textContent = labelOf(x.agent) + ': ';
+      el.appendChild(b); el.appendChild(document.createTextNode(String(x.copy || '') + (x.action && x.action.steps ? ' ' + x.action.steps : '') + (i < sk.length - 1 ? ' ' : '')));
+    });
+    el.appendChild(document.createTextNode(' You can fix this later in Settings.'));
+    el.hidden = false;
+  }
+  function took(ms) {
+    if (typeof ms !== 'number' || !(ms >= 0)) return '';
+    return ms < 1000 ? Math.round(ms) + ' ms' : (ms / 1000).toFixed(1) + ' s';
+  }
+  // The reply is here. Both bubbles show the daemon's own words, and the time is the one it measured.
+  function replied(j) {
+    var from = labelOf(j.from || 'MIM'), to = labelOf(j.to || 'your agent'), t = took(j.ms);
+    var sent = String(j.text_sent == null ? '' : j.text_sent), reply = String(j.reply == null ? '' : j.reply);
+    state.hello = 'done';
+    skipNote(j);
+    state.reply = { from: from, to: to, t: t };
+    glyph($('#askAv'), key(j.from), from); glyph($('#ansAv'), key(j.to), to);
+    $('#askWho').textContent = ''; $('#askWho').appendChild(el('b', '', from)); $('#askWho').appendChild(document.createTextNode(' to ' + to));
+    $('#askText').textContent = sent;
+    $('#ansWho').textContent = to;
+    $('#rt').textContent = t ? ' · ' + t : '';
+    $('#ansText').textContent = reply;
+    $('#chat').classList.toggle('long', sent.length + reply.length > 200);
+    $('.msg.ask', finale).hidden = !sent;
+    finale.classList.add('f-got');
+    fx.close('hello', 0.3);
+    chrome();
+    // With music on: the ask on the next beat, a riser, and the reply lands with the drop two beats later.
+    play([
+      { ms: 120, beat: 1, fn: function () {
+        fx.lit('hello');
+        if (sent) { finale.classList.add('f-ask'); say(from + ' to ' + to + ': ' + sent); }
+      }, snd: function (T) { rise(T, T + 2 * BEAT); } },
+      { ms: 760, beat: 3, fn: function () {
+        finale.classList.add('f-reply');
+        moment($('#ansText'), 0.85);
+        say(to + ' replied' + (t ? ' in ' + t : '') + ': ' + reply);
+      }, snd: function (T) { drop(T, true); chime('reply', T); } },
+      { ms: 1700, beat: 5, fn: function () { finale.classList.add('f-coda'); } }
+    ], toTour, Math.min(9000, 2600 + (sent.length + reply.length) * 30), 8);
+  }
+  // No reply, or the daemon could not send: its own words, with Retry and Continue.
+  function failed(msg, j) {
+    state.hello = 'error';
+    skipNote(j && j.skipped && j.skipped.length > 1 ? { skipped: j.skipped.slice(0, -1) } : null);
+    var a = j && j.to ? agentOf(j.to) : null;
+    if (a) { $('#waitAv').hidden = false; glyph($('#waitAv'), a.name, a.label); }
+    finale.classList.add('f-err');
+    fx.stop('hello');
+    $('#waitH').textContent = a ? 'No reply from ' + a.label : 'The first message did not go through';
+    $('#waitP').textContent = msg;
+    $('#waitBtns').hidden = false;
+    chrome(); tone();
+    $('#waitH').focus({ preventScroll: true });
+    say($('#waitH').textContent + '. ' + msg);
+  }
+  $('#helloRetry').addEventListener('click', function () { if (stage() === 'finale' && state.hello === 'error') hello(); });
+  $('#helloNext').addEventListener('click', function () { if (stage() === 'finale' && state.hello === 'error') toTour(); });
+
+  // 4b. Interactive Guided Tour: hands-on 2-prompt practice using the user's real connected agents.
+  var tourState = { step: 1, tab: 'activity', mac: null, peer: null, ask: '', reply: '', todo: '', todoDone: false, oldDone: false };
+  function pickTourAgents() {
+    var conn = state.agents.filter(function (a) { return a.connected; });
+    var mac = conn.filter(function (a) { return a.mac; })[0] || conn[0] || { name: 'codex', label: 'Codex', mac: true };
+    var peer = agentOf('grok');
+    if (!peer || !peer.connected || peer.name === mac.name) {
+      peer = conn.filter(function (a) { return a.name !== mac.name; })[0] || { name: 'grok', label: 'Grok Bot', mac: false };
+    }
+    return { mac: mac, peer: peer };
+  }
+  function parseTourTodo(raw) {
+    var clean = String(raw || '').trim();
+    var q = clean.match(/["“']([^"”']+)["”']/);
+    if (q && q[1].trim()) { var t = q[1].trim(); return t.charAt(0).toUpperCase() + t.slice(1); }
+    var s = clean.replace(/^hey\s+[^,:]+[,:]?\s*/i, '').replace(/^add\s+/i, '').replace(/\s+to\s+(my\s+)?((?:mim|aim)\s+)?to-?dos?(\s+list)?\.?$/i, '').trim();
+    if (!s) return 'Ship Friday brief';
+    return s.charAt(0).toUpperCase() + s.slice(1);
+  }
+  function renderTourPop() {
+    var bodyEl = $('#tourPopBody'), isTasks = tourState.tab === 'tasks';
+    $('#tourTabAct').classList.toggle('on', !isTasks);
+    $('#tourTabTasks').classList.toggle('on', isTasks);
+    $('#tourPopTitle').textContent = isTasks ? 'MIM · Shared To-Dos' : 'MIM · Activity';
+    bodyEl.textContent = '';
+    if (!isTasks) {
+      if (!tourState.ask) {
+        var em = el('p', 'tour-empty');
+        em.innerHTML = 'Press <b>Return</b> on Step 1 to watch MIM route your message live.';
+        bodyEl.appendChild(em);
+        return;
+      }
+      var m1 = el('div', 'tour-msg ask');
+      var a1 = el('span', 'av'); glyph(a1, tourState.mac.name, tourState.mac.label);
+      var b1 = el('div', '');
+      var w1 = el('p', 'twho', tourState.mac.label + ' to ' + tourState.peer.label);
+      var bub1 = el('div', 'bub', tourState.ask);
+      b1.appendChild(w1); b1.appendChild(bub1); m1.appendChild(a1); m1.appendChild(b1);
+      bodyEl.appendChild(m1);
+      if (tourState.reply) {
+        var m2 = el('div', 'tour-msg ans');
+        var b2 = el('div', '');
+        var w2 = el('p', 'twho', tourState.peer.label + ' · ~2s');
+        var bub2 = el('div', 'bub', tourState.reply);
+        var a2 = el('span', 'av'); glyph(a2, tourState.peer.name, tourState.peer.label);
+        b2.appendChild(w2); b2.appendChild(bub2); m2.appendChild(b2); m2.appendChild(a2);
+        bodyEl.appendChild(m2);
+      } else {
+        var wait = el('p', 'tour-empty', tourState.peer.label + ' is answering over MIM…');
+        bodyEl.appendChild(wait);
+      }
+      return;
+    }
+    var list = el('div', 'tour-todo-list');
+    if (tourState.todo) {
+      var rNew = el('div', 'tour-todo-row hi');
+      var cNew = el('span', 'tour-chk' + (tourState.todoDone ? ' done' : ''));
+      cNew.innerHTML = '<svg><use href="#i-tick"/></svg>';
+      var dNew = el('div', '');
+      dNew.appendChild(el('div', 'tour-tt' + (tourState.todoDone ? ' done' : ''), tourState.todo));
+      dNew.appendChild(el('div', 'tour-tm' + (tourState.step >= 3 && !tourState.todoDone ? ' live' : ''),
+        tourState.todoDone ? 'Done · synced across all agents' : (tourState.step >= 3 ? 'Claimed by ' + tourState.mac.label + ' (Mac) · opening draft' : 'Added by ' + tourState.peer.label + ' · just now')));
+      var avNew = el('span', 'av');
+      if (tourState.step >= 3) glyph(avNew, tourState.mac.name, tourState.mac.label);
+      else glyph(avNew, tourState.peer.name, tourState.peer.label);
+      rNew.appendChild(cNew); rNew.appendChild(dNew); rNew.appendChild(avNew);
+      rNew.addEventListener('click', function () { tourState.todoDone = !tourState.todoDone; moment(cNew, 0.5); renderTourPop(); });
+      list.appendChild(rNew);
+    }
+    var rOld = el('div', 'tour-todo-row');
+    var cOld = el('span', 'tour-chk' + (tourState.oldDone ? ' done' : ''));
+    cOld.innerHTML = '<svg><use href="#i-tick"/></svg>';
+    var dOld = el('div', '');
+    dOld.appendChild(el('div', 'tour-tt' + (tourState.oldDone ? ' done' : ''), 'Follow up with @tara'));
+    dOld.appendChild(el('div', 'tour-tm', 'Added by you'));
+    var avOld = el('span', 'av human', (state.handle || 'Y').charAt(0).toUpperCase());
+    rOld.appendChild(cOld); rOld.appendChild(dOld); rOld.appendChild(avOld);
+    rOld.addEventListener('click', function () { tourState.oldDone = !tourState.oldDone; moment(cOld, 0.45); renderTourPop(); });
+    list.appendChild(rOld);
+    bodyEl.appendChild(list);
+  }
+  function setupTour() {
+    var pair = pickTourAgents();
+    tourState = { step: 1, tab: 'activity', mac: pair.mac, peer: pair.peer, ask: '', reply: '', todo: '', todoDone: false, oldDone: false };
+    glyph($('#tourAv1'), pair.mac.name, pair.mac.label);
+    glyph($('#tourAv2'), pair.peer.name, pair.peer.label);
+    $('#tourName1').textContent = pair.mac.label;
+    $('#tourWhere1').textContent = pair.mac.mac ? 'on this Mac' : 'cloud agent';
+    $('#tourName2').textContent = pair.peer.label;
+    $('#tourWhere2').textContent = pair.peer.mac ? 'on this Mac' : '24/7 cloud';
+    $('#tourInp1').value = 'hey ' + pair.mac.label.toLowerCase() + ', send my morning notes to ' + pair.peer.label + ' via MIM';
+    $('#tourInp1').disabled = false; $('#tourSend1').disabled = false;
+    $('#tourInp2').value = 'hey ' + pair.peer.label + ', add "ship Friday brief" to my MIM to-dos';
+    $('#tourInp2').disabled = true; $('#tourSend2').disabled = true;
+    $('#tourChip1').hidden = true; $('#tourChip2').hidden = true;
+    $('#tourCard1').className = 'tour-card active'; $('#tourCard2').className = 'tour-card dim';
+    $('#tourBadge1').className = 'tour-step-pill live'; $('#tourBadge1').textContent = 'Step 1 of 2';
+    $('#tourBadge2').className = 'tour-step-pill'; $('#tourBadge2').textContent = 'Step 2 of 2';
+    $('#tourCoachText').innerHTML = '<b>Step 1 of 2:</b> Edit the prompt or press <b>Return / ↑</b> to hand off from ' + pair.mac.label + ' to <b>' + pair.peer.label + '</b>.';
+    $('#tourCopyBtn').hidden = true; $('#tourReplayBtn').hidden = true;
+    renderTourPop();
+    chrome();
+    later(function () { if (stage() === 'tour') { var i = $('#tourInp1'); i.focus({ preventScroll: true }); i.setSelectionRange(i.value.length, i.value.length); } }, 180);
+  }
+  function toTour() {
+    if (stage() !== 'finale') return;
+    run++; seq = null;
+    setStage('tour');
+    setupTour();
+    say('Interactive guided tour. Try your first two prompts.');
+  }
+  $('#tourForm1').addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (stage() !== 'tour' || tourState.step !== 1) return;
+    var val = ($('#tourInp1').value || '').trim();
+    if (!val) return;
+    $('#tourInp1').disabled = true; $('#tourSend1').disabled = true;
+    $('#tourChip1').textContent = 'Encrypted via MIM → ' + tourState.peer.label + (tourState.peer.mac ? ' (Mac)' : ' (cloud)');
+    $('#tourChip1').hidden = false;
+    $('#tourBadge1').textContent = 'Sent ✓';
+    var cleaned = val.replace(/^hey\s+[^,:]+[,:]?\s*/i, '').replace(/\s+(to\s+[^]+?)?\s*(via|on)\s+(?:mim|aim)\.?$/i, '').replace(/^send\s+/i, '').trim();
+    tourState.ask = tourState.peer.label + ' — ' + (cleaned || val);
+    tourState.tab = 'activity';
+    moment($('#tourSend1'), 0.65);
+    if (musicOn) chime(tourState.mac.name);
+    renderTourPop();
+    $('#tourCoachText').innerHTML = '<b>Routing via MIM:</b> ' + tourState.mac.label + ' handed off to <b>' + tourState.peer.label + '</b>…';
+    later(function () {
+      if (stage() !== 'tour') return;
+      tourState.reply = /morning notes|friday/i.test(val)
+        ? '2 urgent items: ship the Friday brief and follow up with @tara.'
+        : 'Received over MIM from ' + tourState.mac.label + '. Reviewed and ready — tell me if you want a to-do synced back.';
+      tourState.step = 2;
+      moment($('#tourPopBody'), 0.6);
+      if (musicOn) chime('reply');
+      renderTourPop();
+      $('#tourCard1').className = 'tour-card dim';
+      $('#tourCard2').className = 'tour-card active';
+      $('#tourBadge2').className = 'tour-step-pill live';
+      $('#tourInp2').disabled = false; $('#tourSend2').disabled = false;
+      $('#tourCoachText').innerHTML = '<b>Step 2 of 2:</b> Now tell <b>' + tourState.peer.label + '</b> to add a task to Shared To-Dos and press <b>Return / ↑</b>.';
+      var i2 = $('#tourInp2'); i2.focus({ preventScroll: true }); i2.setSelectionRange(i2.value.length, i2.value.length);
+    }, 950);
+  });
+  $('#tourForm2').addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (stage() !== 'tour' || tourState.step !== 2) return;
+    var val = ($('#tourInp2').value || '').trim();
+    if (!val) return;
+    $('#tourInp2').disabled = true; $('#tourSend2').disabled = true;
+    $('#tourChip2').hidden = false;
+    $('#tourBadge2').textContent = 'Synced ✓';
+    tourState.todo = parseTourTodo(val);
+    tourState.tab = 'tasks';
+    moment($('#tourSend2'), 0.7);
+    if (musicOn) chime('done');
+    renderTourPop();
+    $('#tourCoachText').innerHTML = '<b>Synced across Mac &amp; cloud:</b> ' + tourState.peer.label + ' added "' + tourState.todo + '" — watching ' + tourState.mac.label + ' claim it…';
+    later(function () {
+      if (stage() !== 'tour') return;
+      tourState.step = 3;
+      moment($('#tourPopBody'), 0.65);
+      renderTourPop();
+      chrome();
+      $('#tourCard2').className = 'tour-card';
+      $('#tourCoachText').innerHTML = '<b>You’re ready ✓</b> Click any to-do to check it off, or click <b>Open MIM in menu bar</b>.';
+      $('#tourCopyBtn').hidden = false; $('#tourReplayBtn').hidden = false;
+    }, 900);
+  });
+  $('#tourTabAct').addEventListener('click', function () { tourState.tab = 'activity'; renderTourPop(); });
+  $('#tourTabTasks').addEventListener('click', function () { tourState.tab = 'tasks'; renderTourPop(); });
+  $('#tourReplayBtn').addEventListener('click', setupTour);
+  $('#tourCopyBtn').addEventListener('click', function () {
+    var txt = $('#tourInp1').value + '\n' + $('#tourInp2').value;
+    try { navigator.clipboard.writeText(txt); } catch (e) {}
+    this.textContent = 'Copied ✓';
+    var b = this; setTimeout(function () { b.textContent = 'Copy prompt'; }, 1800);
+  });
+
+  // 5. Done.
+  // Finishing, Skip and Escape all end here, once. POST /api/onboarding/done, the window settles up
+  // towards the menu bar, and then the native app is told to close it. With music on, the settle lands
+  // on a beat and the track ends on it. Skip never marks an agent connected.
+  function settleLead() { return reduce.matches ? 0.36 : 0.72; }
+  function finish() {
+    if (closing) return;
+    closing = true;
+    stopHelloTick();
+    run++; helloId++;
+    hush();
+    var posted = api('/api/onboarding/done', {}).catch(function () {}); // the window closes even if this fails
+    var cap = new Promise(function (r) { setTimeout(r, 3000); });
+    var lead = settleLead();
+    cue(function (T) {
+      var w = win.getBoundingClientRect();
+      win.style.setProperty('--tx', ((window.innerWidth - 90) - (w.left + w.width / 2)) / scale + 'px');
+      win.style.setProperty('--ty', (-(w.top + w.height / 2)) / scale + 'px');
+      win.style.setProperty('--ts', '0.02');
+      win.classList.add('leaving');
+      if (T < 0) musicOff();
+      later(function () {
+        setStage('done');
+        musicOff();
+        $('#doneH').focus({ preventScroll: true });
+        say('MIM is in your menu bar.');
+        // Hold the "lives in your menu bar" moment for 2.5 s so people see where MIM went before the window closes.
+        Promise.all([Promise.race([posted, cap]), new Promise(function (r) { setTimeout(r, 2500); })]).then(function () {
+          try { window.webkit.messageHandlers.aim.postMessage('onboarding-done'); } catch (e) { /* not in the app */ }
+        });
+      }, lead * 1000);
+    }, lead, outro);
+  }
+
+  skip.addEventListener('click', finish);
+  win.addEventListener('click', function (e) {
+    if (e.target.closest('button, a, input, form, .paste, .btns, .mood-bar, .custom-dock, .tour-wrap, .tour-coach')) return; // controls keep their own job
+    if (stage() === 'tour') return;
+    advance();
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || stage() === 'done') return;
+    var t = e.target;
+    if (t.closest && t.closest('input, textarea, select')) return; // typing: Enter saves the key, nothing else happens
+    if (e.key === 'Escape') return finish();
+    var onControl = t.closest && t.closest('button, a');
+    if (e.key === 'ArrowLeft' && !onControl) {
+      var s = stage();
+      if (s === 'todos') { e.preventDefault(); setStage('opening'); toTalk(); }
+      else if (s === 'connect') { e.preventDefault(); setStage('talk'); toTodos(); }
+      return;
+    }
+    if (e.key === 'ArrowRight' || ((e.key === 'Enter' || e.key === ' ') && !onControl)) {
+      e.preventDefault();
+      advance();
+    }
+  });
+
+  // Music: off by default. A tribal house loop made with WebAudio; no audio files.
+  // 122 BPM in B minor. A deep, round kick on every beat and no clap. Over it, hand percussion in
+  // interlocking parts: congas, bongos, djembe-like toms, a shaker, a woodblock and a rim. The woodblock
+  // and the shaker accent fall every three sixteenths, so they turn against the four-on-the-floor kick
+  // (3 against 4) and only line up with it every three beats. A marimba-like ostinato repeats the same
+  // B minor pentatonic figure over every chord, a deep bass drives between the kicks, and a quiet, dark
+  // pad sits underneath. The pad and marimba filter opens as the stages progress.
+  // With music on the screen follows it: see cue(). Before the two big moments (all three connected,
+  // the reply) a noise riser builds while the kick and bass drop out for a beat under a drum roll; the
+  // moment itself is a hit that restarts the bar, and after the reply the bongos, toms and shaker fill in.
+  var CHORDS = [[123.47, 185, 220, 293.66], [98, 146.83, 185, 246.94], [146.83, 220, 277.18, 329.63], [110, 164.81, 220, 277.18]]; // Bm7, Gmaj7, Dmaj7, A, voiced low and open
+  var BASS = [61.74, 49, 73.42, 55];
+  // One character per sixteenth; the two rows alternate bar by bar.
+  var CONGA = ['..mh.ms.h.l.m.hl', '.mh.s.ml.h.lm.sh']; // h, l: open high and low; m: muted; s: slap
+  var BONGO = ['.a..b..a.ab...a.', 'a..b.a..b.a..bab']; // a: high, b: low
+  var TOM = ['...t..T..t..T.t.', '..T..t..T..t.TtT']; // djembe-like: T low, t high, in threes across the bar
+  var RIM = ['....x.......x...', '....x.....x..x..'];
+  var LINE = '..rr.r.o..rr.rf.'; // the bass: r root, o octave, f fifth; never on the kick
+  var SCALE = [246.94, 293.66, 329.63, 369.99, 440, 493.88]; // B minor pentatonic, for the ostinato
+  var OST = ['0..3.2.3..4.3.2.', '0..3.2.3..5.4.2.']; // which note of SCALE the marimba plays
+  function makeTrack(ctx) {
+    var master = ctx.createGain(); master.gain.value = 0; master.connect(ctx.destination);
+    var duck = ctx.createGain(); duck.connect(master);
+    var lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 420; lp.Q.value = 0.9; lp.connect(duck);
+    var noise = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate), nd = noise.getChannelData(0), s = 1, i, c;
+    function rnd() { s = (s * 16807) % 2147483647; return s / 1073741823.5 - 1; }
+    for (i = 0; i < nd.length; i++) nd[i] = rnd();
+    function pan(v, out) {
+      if (!ctx.createStereoPanner) return out;
+      var p = ctx.createStereoPanner(); p.pan.value = v; p.connect(out); return p;
+    }
+    // Space, and not much of it: a short, dark room from a generated impulse (decaying noise, a different one in each ear)...
+    var tail = Math.floor(ctx.sampleRate * 1.6), ir = ctx.createBuffer(2, tail, ctx.sampleRate), d;
+    for (c = 0; c < 2; c++) { d = ir.getChannelData(c); for (i = 0; i < tail; i++) d[i] = rnd() * Math.exp(-i / (ctx.sampleRate * 0.35)) * (1 - i / tail); }
+    var verb = ctx.createConvolver(); verb.buffer = ir;
+    var room = ctx.createBiquadFilter(); room.type = 'highpass'; room.frequency.value = 240; // what is sent to the reverb
+    var air = ctx.createBiquadFilter(); air.type = 'lowpass'; air.frequency.value = 3800;
+    var wash = ctx.createGain(); wash.gain.value = 0.5;
+    room.connect(verb); verb.connect(air); air.connect(wash); wash.connect(master);
+    var lpSend = ctx.createGain(); lpSend.gain.value = 0.4; lp.connect(lpSend); lpSend.connect(room);
+    // ...and a soft echo that bounces left, right, every three sixteenths. It runs before the filter.
+    var echo = ctx.createGain(); echo.gain.value = 0.3;
+    var dL = ctx.createDelay(1), dR = ctx.createDelay(1), fb = ctx.createGain(); dL.delayTime.value = dR.delayTime.value = STEP * 3; fb.gain.value = 0.3;
+    echo.connect(dL); dL.connect(dR); dR.connect(fb); fb.connect(dL);
+    dL.connect(pan(-0.8, lp)); dR.connect(pan(0.8, lp));
+    var plucks = ctx.createGain(); plucks.connect(lp); plucks.connect(echo); // the marimba
+    var pluckSeat = [pan(-0.3, plucks), pan(0.3, plucks)];
+    var low = ctx.createBiquadFilter(); low.type = 'lowpass'; low.frequency.value = 320; low.connect(duck); // the bass
+    var perc = ctx.createGain(); perc.connect(master);
+    var percSend = ctx.createGain(); percSend.gain.value = 0.2; perc.connect(percSend); percSend.connect(room);
+    var seat = { conga: pan(-0.4, perc), bongo: pan(0.45, perc), tom: pan(0.12, perc), shaker: pan(0.3, perc), wood: pan(-0.6, perc), rim: pan(-0.15, perc) };
+    var bus = ctx.createGain(); bus.connect(master); bus.connect(echo); // the one-note chimes
+    var busSend = ctx.createGain(); busSend.gain.value = 0.35; bus.connect(busSend); busSend.connect(room);
+    var shot = ctx.createGain(); shot.connect(master); // risers and hits; hush() can cut whatever is still in flight
+    var padNow = null;
+
+    function hit(type, freq, q, out) {
+      var src = ctx.createBufferSource(); src.buffer = noise;
+      var f = ctx.createBiquadFilter(); f.type = type; f.frequency.value = freq; f.Q.value = q;
+      var g = ctx.createGain(); g.gain.value = 0;
+      src.connect(f); f.connect(g); g.connect(out);
+      return { src: src, g: g.gain, f: f.frequency };
+    }
+    // Deep and round: a low sine that sinks slowly, with a soft attack and no click on top.
+    function kick(t) {
+      var o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.setValueAtTime(84, t); o.frequency.exponentialRampToValueAtTime(40, t + 0.2);
+      g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.6, t + 0.016); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.5);
+      o.connect(g); g.connect(master); o.start(t); o.stop(t + 0.52);
+      // the pad, marimba and bass lean back a little under each kick
+      duck.gain.setTargetAtTime(0.6, t, 0.012); duck.gain.setTargetAtTime(1, t + 0.07, 0.11);
+    }
+    // A hand drum: a sine that falls quickly to its pitch, with a breath of noise for the palm.
+    // bend: how far above its pitch the skin starts. slap: how much of the hit is the hand.
+    function drum(t, f, amt, len, out, bend, slap) {
+      var o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.setValueAtTime(f * (bend || 1.5), t); o.frequency.exponentialRampToValueAtTime(f, t + 0.03);
+      g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(amt, t + 0.004); g.gain.exponentialRampToValueAtTime(0.0001, t + len);
+      o.connect(g); g.connect(out); o.start(t); o.stop(t + len + 0.02);
+      var h = hit('bandpass', f * 4.5, 1.5, out);
+      h.g.setValueAtTime(amt * (slap || 0.5), t); h.g.exponentialRampToValueAtTime(0.0001, t + 0.035);
+      h.src.start(t, 0.3); h.src.stop(t + 0.045);
+    }
+    // A djembe-like tom: a low, longer skin with a second, hollow tone a fifth above it.
+    function tom(t, f, amt) {
+      drum(t, f, amt, 0.3, seat.tom, 1.7, 0.35);
+      var o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = 'triangle'; o.frequency.setValueAtTime(f * 1.9, t); o.frequency.exponentialRampToValueAtTime(f * 1.5, t + 0.05);
+      g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(amt * 0.3, t + 0.004); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.14);
+      o.connect(g); g.connect(seat.tom); o.start(t); o.stop(t + 0.16);
+    }
+    function shaker(t, amt, n) {
+      var h = hit('bandpass', 6200, 0.9, seat.shaker);
+      h.g.setValueAtTime(0.0001, t); h.g.linearRampToValueAtTime(amt, t + 0.018); h.g.exponentialRampToValueAtTime(0.0001, t + 0.085);
+      h.src.start(t, (n * 0.053) % 0.8); h.src.stop(t + 0.1);
+    }
+    // A woodblock: a short, hollow knock, two tones that are not quite in tune.
+    function wood(t, f, amt) {
+      [1, 1.47].forEach(function (r, m) {
+        var o = ctx.createOscillator(), g = ctx.createGain();
+        o.type = m ? 'sine' : 'triangle'; o.frequency.setValueAtTime(f * r * 1.08, t); o.frequency.exponentialRampToValueAtTime(f * r, t + 0.01);
+        g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(amt * (m ? 0.5 : 1), t + 0.002); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.07);
+        o.connect(g); g.connect(seat.wood); o.start(t); o.stop(t + 0.08);
+      });
+    }
+    function rim(t) {
+      var o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = 'triangle'; o.frequency.value = 1661;
+      g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.09, t + 0.002); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.04);
+      o.connect(g); g.connect(seat.rim); o.start(t); o.stop(t + 0.06);
+    }
+    // One chord held for the bar, low and sparse: soft triangles spread left and right behind a dark
+    // filter that drifts a little. It releases itself, and sooner if the bar restarts under it.
+    function pad(t, bar) {
+      if (padNow) padNow.setTargetAtTime(0, t, 0.22);
+      var g = ctx.createGain(), f = ctx.createBiquadFilter(), seats = [pan(-0.6, f), pan(0.6, f)], up = bar & 1;
+      f.type = 'lowpass'; f.Q.value = 0.6;
+      f.frequency.setValueAtTime(up ? 520 : 1100, t); f.frequency.linearRampToValueAtTime(up ? 1100 : 520, t + BAR);
+      g.gain.setValueAtTime(0, t); g.gain.setTargetAtTime(0.06, t, 0.4); g.gain.setTargetAtTime(0, t + BAR * 0.95, 0.35);
+      f.connect(g); g.connect(lp);
+      CHORDS[bar].forEach(function (hz, k) {
+        [-1, 1].forEach(function (side, m) {
+          var o = ctx.createOscillator(); o.type = m ? 'triangle' : 'sawtooth'; o.frequency.value = hz;
+          o.detune.setValueAtTime(side * 5, t); o.detune.linearRampToValueAtTime(side * 10, t + BAR);
+          o.connect(seats[(k + m) % 2]); o.start(t); o.stop(t + BAR + 2.4);
+        });
+      });
+      padNow = g.gain;
+    }
+    // A marimba-like pluck: a sine bar with a fourth-harmonic knock that dies almost at once.
+    function pluck(t, hz, amt, side) {
+      var o = ctx.createOscillator(), g = ctx.createGain(), o2 = ctx.createOscillator(), g2 = ctx.createGain();
+      o.frequency.value = hz;
+      g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(amt, t + 0.004); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.26);
+      o.connect(g); g.connect(pluckSeat[side]); o.start(t); o.stop(t + 0.28);
+      o2.frequency.value = hz * 4;
+      g2.gain.setValueAtTime(0, t); g2.gain.linearRampToValueAtTime(amt * 0.3, t + 0.002); g2.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
+      o2.connect(g2); g2.connect(pluckSeat[side]); o2.start(t); o2.stop(t + 0.06);
+    }
+    function bass(t, hz, amt, len) {
+      var g = ctx.createGain(); g.connect(low);
+      g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(amt, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + len);
+      ['sine', 'sawtooth'].forEach(function (type, n) {
+        var o = ctx.createOscillator(), og = ctx.createGain(); o.type = type; o.frequency.value = hz; og.gain.value = n ? 0.35 : 1;
+        o.connect(og); og.connect(g); o.start(t); o.stop(t + len + 0.02);
+      });
+    }
+    // Filtered noise that climbs from t0 and stops dead at t1. end(t) cuts it short.
+    function riser(t0, t1) {
+      var h = hit('bandpass', 500, 1.4, shot), f = h.src;
+      f.loop = true;
+      h.f.setValueAtTime(500, t0); h.f.exponentialRampToValueAtTime(7000, t1);
+      h.g.setValueAtTime(0.0001, t0); h.g.exponentialRampToValueAtTime(0.13, t1); h.g.setTargetAtTime(0, t1, 0.012);
+      f.start(t0); f.stop(t1 + 0.12);
+      return { end: function (t) {
+        if (t >= t1 - 0.01) return;
+        h.g.cancelScheduledValues(t); h.g.setTargetAtTime(0, t, 0.012); f.stop(t + 0.12);
+      } };
+    }
+    function crash(t, amt) {
+      var h = hit('highpass', 5200, 0.7, shot);
+      h.src.loop = true;
+      h.g.setValueAtTime(0.0001, t); h.g.linearRampToValueAtTime(amt, t + 0.006); h.g.exponentialRampToValueAtTime(0.0001, t + 1.3);
+      h.src.start(t, 0.2); h.src.stop(t + 1.35);
+    }
+    function boom(t) {
+      var o = ctx.createOscillator(), g = ctx.createGain();
+      o.frequency.setValueAtTime(96, t); o.frequency.exponentialRampToValueAtTime(38, t + 0.35);
+      g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(0.26, t + 0.03); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.8);
+      o.connect(g); g.connect(shot); o.start(t); o.stop(t + 0.82);
+    }
+    // One sixteenth-note step of the four-bar loop, scheduled at audio time t.
+    // quiet: the beat before a drop, with no kick or bass and a drum roll instead.
+    // lift: after the reply, bongos in every bar, extra toms, a busier shaker and a second, higher marimba.
+    function step(n, t, quiet, lift) {
+      var x = n % 16, q = x % 4, bar = (n >> 4) % 4, alt = bar & 1, three = n % 3 === 0, k;
+      if (x === 0) pad(t, bar);
+      if (q === 0 && !quiet) kick(t);
+      k = LINE.charAt(x);
+      if (k !== '.' && !quiet) bass(t, BASS[bar] * (k === 'o' ? 2 : k === 'f' ? 1.5 : 1), k === 'r' ? 0.2 : 0.15, q === 3 ? 0.14 : 0.2);
+      // every third sixteenth: the shaker's accent and the woodblock, turning against the kick
+      shaker(t, (three ? 1 : q === 2 ? 0.5 : 0.3) * (lift ? 0.13 : 0.1), n);
+      if (three) wood(t, n % 6 ? 830.61 : 1108.73, n % 12 ? 0.085 : 0.05);
+      k = CONGA[alt].charAt(x);
+      if (k === 'h') drum(t, 246.94, 0.28, 0.22, seat.conga);
+      else if (k === 'l') drum(t, 185, 0.2, 0.28, seat.conga);
+      else if (k === 'm') drum(t, 246.94, 0.14, 0.06, seat.conga);
+      else if (k === 's') drum(t, 293.66, 0.16, 0.07, seat.conga, 1.2, 1.3);
+      if (RIM[alt].charAt(x) === 'x') rim(t);
+      if (quiet) {
+        drum(t, q % 2 ? 369.99 : 493.88, 0.1 + q * 0.04, 0.1, seat.bongo);
+        if (q % 2 === 0) tom(t, q ? 146.83 : 123.47, 0.14 + q * 0.04);
+        return;
+      }
+      k = TOM[alt].charAt(x);
+      if (k !== '.' && (lift || bar !== 0)) tom(t, k === 'T' ? 123.47 : 164.81, k === 'T' ? 0.24 : 0.2);
+      if (lift || bar > 1) {
+        k = BONGO[alt].charAt(x);
+        if (k !== '.') drum(t, k === 'a' ? 493.88 : 369.99, 0.17, 0.11, seat.bongo);
+      }
+      k = OST[alt].charAt(x);
+      if (k !== '.') pluck(t, SCALE[+k], 0.17, (x >> 1) & 1);
+      if (lift && three && q) pluck(t, SCALE[(n / 3) % 5 | 0] * 2, 0.05, n / 3 & 1);
+    }
+    return { ctx: ctx, master: master, bus: bus, shot: shot, lp: lp, step: step, riser: riser, crash: crash, boom: boom };
+  }
+
+  var musicBtn = $('#music'), audio = null, musicOn = false, sched = 0, beat0 = -1, stepN = 0, cutoff = 420;
+  // base: the step the current bar count starts from. rebase/stopStep/liftFrom: steps where that changes,
+  // the track ends, or the percussion fills in. gap0..gap1: audio times with no kick. rising: the riser in flight.
+  var base = 0, rebase = -1, stopStep = -1, liftFrom = -1, gap0 = 0, gap1 = 0, rising = null;
+  // Notes are scheduled a little ahead on the audio clock; the timer only tops the queue up.
+  function pump() {
+    var now = audio.ctx.currentTime, t;
+    if (beat0 < 0) { beat0 = now + 0.08; stepN = 0; base = 0; }
+    var late = Math.ceil((now - (beat0 + stepN * STEP)) / STEP);
+    if (late > 0) stepN += late; // never play a backlog
+    while ((t = beat0 + stepN * STEP) < now + 0.14) {
+      if (stopStep >= 0 && stepN > stopStep) break;
+      if (rebase >= 0 && stepN >= rebase) { base = rebase; rebase = -1; }
+      audio.step(stepN - base, t, t > gap0 - 0.01 && t < gap1 - 0.01, liftFrom >= 0 && stepN >= liftFrom);
+      stepN++;
+    }
+  }
+  function startSched() { if (!sched && audio && !document.hidden) { pump(); sched = setInterval(pump, 25); } }
+  function stopSched() { clearInterval(sched); sched = 0; }
+
+  // The conductor. Everything on screen that follows the music reads the audio clock through these.
+  function synced() { return musicOn && !!audio && beat0 >= 0; }
+  // How long a scheduled sound takes to reach the ear; visuals wait this much longer.
+  function lag() { var c = audio.ctx; return Math.min(0.2, c.outputLatency || c.baseLatency || 0); }
+  // Audio time of the first beat at least `lead` seconds away, or -1 with music off.
+  function nextBeat(lead) {
+    if (!synced()) return -1;
+    return beat0 + Math.max(0, Math.ceil((audio.ctx.currentTime + lead + 0.03 - beat0) / BEAT)) * BEAT;
+  }
+  // Where we are in the bar as it is heard, 0..1, or -1 with music off. The beams lap on this.
+  function barPhase() {
+    if (!synced()) return -1;
+    var p = ((audio.ctx.currentTime - lag() - beat0) / STEP - base) / 16;
+    return p - Math.floor(p);
+  }
+  function stepAt(T) { return Math.round((T - beat0) / STEP); }
+  function downbeat(T) { rebase = stepAt(T); } // the bar starts again here
+  function rise(t0, T) {
+    if (rising) rising.end(t0);
+    rising = audio.riser(t0, T);
+    gap0 = T - BEAT; gap1 = T;
+  }
+  function drop(T, big) {
+    if (rising) rising.end(T);
+    gap1 = Math.min(gap1, T);
+    downbeat(T);
+    audio.crash(T, big ? 0.14 : 0.09);
+    if (big) { audio.boom(T); liftFrom = stepAt(T); }
+  }
+  // The last beat: the kick at T is the final note.
+  function outro(T) { stopStep = stepAt(T); chime('end', T); }
+  // Skip: nothing already scheduled should sound over what comes next.
+  function hush() {
+    gap0 = gap1 = 0;
+    if (!audio) return;
+    var t = audio.ctx.currentTime, g = audio.shot.gain;
+    if (rising) { rising.end(t); rising = null; }
+    g.cancelScheduledValues(t); g.setTargetAtTime(0, t, 0.012); g.setTargetAtTime(1, t + 1.4, 0.012);
+  }
+  // 1 on each kick, falling away before the next. The particles read this; 0 when music is off.
+  function kickPulse() {
+    if (!musicOn || !audio || beat0 < 0 || reduce.matches) return 0;
+    var ph = (audio.ctx.currentTime - beat0) / BEAT;
+    return ph < 0 ? 0 : Math.exp(-(ph % 1) * 5);
+  }
+  // The pad and marimba filter: closed in the opening, a little wider in the examples, a step wider with each agent, wide open after the reply.
+  function tone() {
+    if (!audio) return;
+    var s = stage();
+    cutoff = s === 'opening' ? 420 : s === 'talk' ? 520 : s === 'todos' ? 600 : s === 'connect' ? 650 + connected() * 500 : s === 'finale' ? (state.hello === 'done' ? 4800 : 2600) : 4800;
+    audio.lp.frequency.setTargetAtTime(cutoff, audio.ctx.currentTime, 0.5);
+  }
+  function setMusic(on) {
+    if (on && !audio) {
+      try { var AC = window.AudioContext || window.webkitAudioContext; audio = AC ? makeTrack(new AC()) : null; } catch (e) { audio = null; }
+    }
+    musicOn = !!(on && audio);
+    musicBtn.setAttribute('aria-pressed', musicOn ? 'true' : 'false');
+    $('#musicL').textContent = musicOn ? 'Music on' : 'Music off';
+    if (!audio) return;
+    var t = audio.ctx.currentTime, g = audio.master.gain;
+    g.cancelScheduledValues(t);
+    if (musicOn) { stopStep = -1; audio.ctx.resume(); startSched(); tone(); g.setTargetAtTime(0.8, t, 0.45); }
+    else {
+      g.setTargetAtTime(0, t, 0.2);
+      // once the fade is done, stop scheduling and let the audio clock rest
+      setTimeout(function () { if (!musicOn) { stopSched(); audio.ctx.suspend(); } }, 1300);
+    }
+  }
+  function musicOff() { if (musicOn) setMusic(false); }
+  // With music on, each connection, the example replies, the checked-off example to-do, the real reply and the end also get one soft note, on the beat at audio time T.
+  function chime(what, T) {
+    if (!musicOn || !audio) return;
+    var f = { codex: 587.33, claude: 739.99, grok: 880, reply: 1174.66, done: 987.77, end: 587.33 }[what] || 659.25; // any other agent
+    var t = Math.max(T || 0, audio.ctx.currentTime), o = audio.ctx.createOscillator(), g = audio.ctx.createGain();
+    o.type = 'sine'; o.frequency.value = f;
+    g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.16, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0008, t + 1.5);
+    o.connect(g); g.connect(audio.bus); o.start(t); o.stop(t + 1.6);
+  }
+  musicBtn.addEventListener('click', function () { setMusic(!musicOn); });
+  // A hidden tab draws nothing and plays nothing.
+  document.addEventListener('visibilitychange', function () {
+    fx.visible();
+    if (!musicOn || !audio) return;
+    if (document.hidden) { stopSched(); audio.ctx.suspend(); } else { audio.ctx.resume(); startSched(); }
+  });
+  // Read-only handle for .verify/onboarding.py.
+  window.__aim = { fx: fx.stats, state: function () { return { stage: stage(), hello: state.hello, loaded: state.loaded, agents: state.agents.map(function (a) { return { name: a.name, connected: a.connected, lit: a.lit }; }) }; },
+    music: function () { return { on: musicOn, state: audio ? audio.ctx.state : 'none', step: stepN, kick: kickPulse(), cutoff: cutoff }; } };
+
+  // Color atmosphere selector (Midnight / Warm Ember / Aurora) — persists to aim_mood_v1 so the menu bar app inherits it.
+  (function () {
+    var saved = 'midnight', explicitUrl = false;
+    try {
+      var qm = new URLSearchParams(location.search).get('mood');
+      var lm = localStorage.getItem('aim_mood_v1');
+      if (qm === 'midnight' || qm === 'ember' || qm === 'aurora') { saved = qm; explicitUrl = true; }
+      else if (lm === 'midnight' || lm === 'ember' || lm === 'aurora') saved = lm;
+    } catch (e) {}
+    function setMood(m, explicit) {
+      document.documentElement.dataset.mood = m;
+      if (explicit) document.documentElement.dataset.moodPicked = '1';
+      $$('#moodBar .mood-btn').forEach(function (b) { b.setAttribute('aria-pressed', b.dataset.mood === m ? 'true' : 'false'); });
+      try { localStorage.setItem('aim_mood_v1', m); } catch (e) {}
+      if (fx && fx.recolor) fx.recolor();
+    }
+    setMood(saved, explicitUrl);
+    $$('#moodBar .mood-btn').forEach(function (b) {
+      b.addEventListener('click', function () {
+        setMood(b.dataset.mood, true);
+        moment(b, 0.55);
+      });
+    });
+  })();
+
+  // Custom 24/7 cloud agent form on the Connect screen (POST /api/cloud/connect)
+  (function () {
+    var form = $('#customForm'), inp = $('#customName'), btn = $('#customBtn'), res = $('#customRes'), code = $('#customUrl'), cp = $('#customCopy');
+    if (!form) return;
+    form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var name = (inp.value || '').trim().toLowerCase().replace(/^@/, '');
+      if (!/^[a-z0-9_]{2,20}$/.test(name) || name === 'me' || name === 'probe') {
+        say('Use 2 to 20 lowercase letters, numbers or underscores.');
+        return;
+      }
+      btn.disabled = true; btn.textContent = 'Creating…';
+      api('/api/cloud/connect', { agent: name }).then(function (j) {
+        btn.disabled = false; btn.textContent = 'Add'; inp.value = '';
+        var link = (j && (j.mcp_url || j.rest_url)) || '';
+        if (link) { code.textContent = link; res.hidden = false; }
+        moment(btn, 0.7);
+        say('Cloud link ready for ' + name + '.');
+        poll();
+      }, function (err) {
+        btn.disabled = false; btn.textContent = 'Add';
+        code.textContent = why(err); res.hidden = false;
+      });
+    });
+    cp.addEventListener('click', function () { copy(code, cp); });
+  })();
+
+  window.addEventListener('resize', layout);
+  layout();
+  startOpening();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,122 @@
+import { useEffect, useState } from 'react';
+import type { ReactElement } from 'react';
+import { Check, Send, X } from 'lucide-react';
+import { Button } from '@/components/kit/button';
+import { StatusPill } from '@/components/kit/status-pill';
+import { DigitRoller } from '@/components/kit/digit-roller';
+import { api, apiFailed } from '../types';
+import type { St } from '../types';
+import { ag } from '../agents';
+import { playSound } from '../sounds';
+
+export function PillView(): ReactElement {
+  const [s, setS] = useState<St | null>(null);
+  const [busy, setBusy] = useState('');
+  const [dismissedIds, setDismissedIds] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    const load = () =>
+      api<St>('/api/status')
+        .then((v) => {
+          if (v.http === 200) setS(v);
+        })
+        .catch(() => {});
+    load();
+    const t = setInterval(load, 2000);
+    return () => clearInterval(t);
+  }, []);
+
+  if (!s) {
+    return (
+      <div className="pill">
+        <span className="dot" />
+        <span className="ak-meta">MIM is starting…</span>
+      </div>
+    );
+  }
+
+  const remainingHeld = s.held.filter((item) => !dismissedIds[item.id]);
+  const h = remainingHeld[0];
+  const working = s.working.length;
+  const out = h?.kind === 'outgoing';
+
+  async function d(v: string) {
+    if (!h) return;
+    const id = h.id;
+    setDismissedIds((prev) => ({ ...prev, [id]: true }));
+    setBusy(v);
+    try {
+      const r = await api('/api/decide', { id, verdict: v });
+      if (!apiFailed(r)) {
+        playSound(v === 'approve' ? 'approve' : 'held');
+        setS((prev) => (prev ? { ...prev, held: prev.held.filter((item) => item.id !== id) } : prev));
+      } else {
+        setDismissedIds((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }
+    } catch {
+      setDismissedIds((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    } finally {
+      setBusy('');
+    }
+  }
+
+  return (
+    <div className={'pill' + (h ? ' has' : '')}>
+      <div className="pl">
+        <span className={'dot' + (s.connected ? ' live' : '')} />
+        <b>
+          <DigitRoller value={remainingHeld.length} silent />
+        </b>{' '}
+        need you
+        <i />
+        <b>
+          <DigitRoller value={working} silent />
+        </b>{' '}
+        working
+      </div>
+      {h ? (
+        <div className="pi" key={h.id}>
+          <div className="pt">
+            {h.flagged && <StatusPill status="failed" label="Flagged" />}
+            <strong>{out ? `Send to @${h.to}` : `@${h.from}`}</strong>
+            <span className="ak-meta">
+              {h.file ? h.file : out ? 'from your agent' : `to your ${ag(h.to).label}`}
+            </span>
+          </div>
+          <div className="act">
+            <Button
+              size="sm"
+              variant={h.flagged ? 'secondary' : 'primary'}
+              icon={out ? <Send size={12} aria-hidden /> : <Check size={12} aria-hidden />}
+              state={busy === 'approve' ? 'busy' : 'idle'}
+              busyLabel="…"
+              onClick={() => d('approve')}
+            >
+              {out ? 'Send' : 'Approve'}
+            </Button>
+            <Button
+              size="sm"
+              variant={h.flagged ? 'primary' : 'secondary'}
+              icon={<X size={12} aria-hidden />}
+              state={busy === 'decline' ? 'busy' : 'idle'}
+              busyLabel="…"
+              onClick={() => d('decline')}
+            >
+              Decline
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <p className="pe">Nothing needs you.</p>
+      )}
+    </div>
+  );
+}
