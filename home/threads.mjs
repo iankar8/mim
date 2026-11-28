@@ -54,7 +54,7 @@ export function createThreads({dir,handle,onChange=()=>{}}){
       const allow=force||patch.force||patch.status==='failed'||patch.status==='held'||cur.status==='held'||cur.status==='failed'||(nextR!==undefined&&(curR===undefined||nextR>curR));
       if(allow){cur.status=patch.status;cur.status_at=patch.status_at||Date.now();changed=true;}
     }
-    for(const k of ['status_note','latency_ms','mode','retry_count','text','error_code','error_action','error_details','batch_id','batch_label','reactions']){
+    for(const k of ['status_note','latency_ms','mode','retry_count','text','error_code','error_action','error_details','batch_id','batch_label','reactions','session_id','workdir']){
       if(patch[k]!==undefined&&cur[k]!==patch[k]){cur[k]=patch[k];changed=true;}
     }
     return changed;
@@ -123,6 +123,8 @@ export function createThreads({dir,handle,onChange=()=>{}}){
       batch_id:msg.batch_id||undefined,
       batch_label:msg.batch_label||undefined,
       reactions:Array.isArray(msg.reactions)?msg.reactions:undefined,
+      session_id:msg.session_id||undefined,
+      workdir:msg.workdir||undefined,
       external:!!msg.external,
     };
     applyRecord(rec);

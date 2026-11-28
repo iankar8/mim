@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
-import { Check, ChevronDown, Copy, Search, SmilePlus, X } from 'lucide-react';
+import { Check, ChevronDown, Copy, Search, SmilePlus, Terminal, X } from 'lucide-react';
 import { api, apiFailed, clock, dayLabel, dur, friendsOn, TEST_AGENT_RE } from '../types';
 import type { ChatMsg, Held, St } from '../types';
 import { ag, displayParty, knownAgents, receiptText } from '../agents';
@@ -222,6 +222,26 @@ export function ActivityView({
       byEmoji.set(r.emoji, cur);
     }
     return [...byEmoji.entries()].map(([emoji, info]) => ({ emoji, ...info }));
+  }
+
+  async function openInTerminal(m: CollapsedMsg) {
+    const agent = m.from.replace(/^@?[^/]+\//, '');
+    if (!m.session_id) return;
+    const r = await api<{ launched?: boolean; command?: string }>('/api/session/open', {
+      agent,
+      session_id: m.session_id,
+      workdir: m.workdir,
+    });
+    if (apiFailed(r)) {
+      setMsg(r.error ?? 'Could not open session in Terminal.');
+      return;
+    }
+    if (r.command) navigator.clipboard?.writeText(r.command).catch(() => {});
+    setMsg(
+      r.launched
+        ? `Opened ${ag(agent).label} session in Terminal.`
+        : `Copied resume command to clipboard.`,
+    );
   }
 
   async function retryMessage(id: string) {
@@ -552,6 +572,16 @@ export function ActivityView({
                           </span>
                         )}
                       </span>
+                      {m.session_id && !m.external && (
+                        <button
+                          type="button"
+                          aria-label="Continue session in Terminal"
+                          title="Continue this session in Terminal"
+                          onClick={() => void openInTerminal(m)}
+                        >
+                          <Terminal size={12} aria-hidden />
+                        </button>
+                      )}
                       <button
                         type="button"
                         aria-label={copiedId === m.id ? 'Copied message' : 'Copy message'}

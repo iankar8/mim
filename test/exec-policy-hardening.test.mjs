@@ -29,7 +29,8 @@ process.env.AIM_HOME_DIR = homeDir;
 process.env.AIM_WORK_DIR = workDir;
 process.env.AIM_AGENTS = 'codex,claude,agy';
 
-const { adapters, getExecPolicy, setExecPolicy, resolveExecProfile } = await import('../home/adapters.mjs');
+const { adapters, getExecPolicy, setExecPolicy, resolveExecProfile, setBinding, getBinding, buildResumeCommand } = await import('../home/adapters.mjs');
+const { createThreads } = await import('../home/threads.mjs');
 
 test('3-tier execution policy defaults, user overrides, stateless canaries, and locked-down friend isolation', async () => {
   const def = getExecPolicy();
@@ -91,6 +92,22 @@ test('3-tier execution policy defaults, user overrides, stateless canaries, and 
   assert.ok(!/^codex\|/m.test(extLog), 'external message must never invoke codex');
   assert.match(extLog, /--no-session-persistence/);
   assert.match(extLog, /--tools  ?--setting-sources/);
+
+  // Auto-follow binding mode + buildResumeCommand + thread session_id persistence.
+  const autoBind = setBinding('agy', 'auto');
+  assert.equal(autoBind.id, 'auto');
+  assert.equal(autoBind.mode, 'auto');
+  assert.equal(getBinding('agy')?.mode, 'auto');
+  setBinding('agy', null);
+
+  const cmd = buildResumeCommand({ agent: 'claude', session_id: '11111111-1111-4111-8111-111111111111', workdir: workDir });
+  assert.match(cmd.command, /claude --resume 11111111-1111-4111-8111-111111111111$/);
+  assert.throws(() => buildResumeCommand({ agent: 'claude', session_id: 'bad; rm -rf /' }), /Invalid session ID/);
+
+  const thr = createThreads({ dir: homeDir, handle: 'ian' });
+  thr.append({ id: 'm_s1', from: '@ian/claude', to: '@ian/me', text: 'Done', status: 'replied', session_id: '11111111-1111-4111-8111-111111111111', workdir: workDir });
+  assert.equal(thr.getById('m_s1')?.session_id, '11111111-1111-4111-8111-111111111111');
+  assert.equal(thr.getById('m_s1')?.workdir, workDir);
 
   // Reset policy cleanly.
   setExecPolicy({ owner: 'full', agents: 'read_only', workdir: workDir });

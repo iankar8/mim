@@ -44,7 +44,11 @@ async function callHome(n,a){
   if(n==='aim_task_release')return api('/api/task/release',{agent:AGENT,id:a.id});
   if(n==='aim_inbox'){const R=path.join(Q,'replies'),rs=rd(R);for(const r of rs){mkdirSync(path.join(R,'seen'),{recursive:true});renameSync(path.join(R,r.in_reply_to+'.json'),path.join(R,'seen',r.in_reply_to+'.json'));}
     const TD=path.join(Q,'tasks'),ts=rd(TD);for(const t of ts){mkdirSync(path.join(TD,'seen'),{recursive:true});renameSync(path.join(TD,t.id+'.json'),path.join(TD,'seen',t.id+'.json'));}
-    return {waiting:rd(path.join(Q,'inbox')),replies_to_you:rs,new_tasks:ts};}
+    let recent_thread=[];
+    try{const port=JSON.parse(readFileSync(path.join(DIR,'api.json'),'utf8')).port,tok=getSecret(KEY)?.api_token;
+      const tr=await fetch(`http://127.0.0.1:${port}/api/threads/${encodeURIComponent(AGENT)}?limit=5`,{headers:{'x-aim-token':tok},signal:AbortSignal.timeout(3000)}).then(r=>r.ok?r.json():null);
+      if(Array.isArray(tr?.messages))recent_thread=tr.messages.map(m=>({id:m.id,from:m.from,to:m.to,text:String(m.text||'').slice(0,500),at:m.at,status:m.status,session_id:m.session_id||undefined}));}catch{}
+    return {waiting:rd(path.join(Q,'inbox')),replies_to_you:rs,new_tasks:ts,recent_thread};}
   if(n==='aim_reply'){if(!/^[A-Za-z0-9_-]+$/.test(a.id||'')||!existsSync(path.join(Q,'inbox',a.id+'.json')))return {error:'no waiting message with that id'};
     const o=path.join(Q,'outbox');mkdirSync(o,{recursive:true,mode:0o700});writeFileSync(path.join(o,a.id+'.reply.txt.tmp'),String(a.text));renameSync(path.join(o,a.id+'.reply.txt.tmp'),path.join(o,a.id+'.reply.txt'));return {ok:true,queued:a.id};}
   if(n==='aim_react'){const em=String(a.emoji||'').trim().slice(0,12);if(!a.id||!em)return {error:'need id and emoji'};

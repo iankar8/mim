@@ -1,6 +1,6 @@
 import {release as osRelease} from 'node:os';// MIM home daemon (Mac): live relay connection, policy, agent adapters, local API for the menu bar app.
-import http from 'node:http';import {readFileSync,writeFileSync,mkdirSync,existsSync,chmodSync,readdirSync,statSync,renameSync,rmSync} from 'node:fs';import path from 'node:path';import {randomBytes} from 'node:crypto';
-import {track} from './track.mjs';import * as A from '../client/aim.mjs';import {Home} from '../client/home.mjs';import {getSecret,setSecret,delSecret} from './keychain.mjs';import {adapters,wrap,classifyAgentError,canaryInfo,getBinding,setBinding,listRecentSessions,getThreadStats,apiFallbackReply,getExecPolicy,setExecPolicy} from './adapters.mjs';import {screenAll,screen} from './screen.mjs';import {bus} from './bus.mjs';import {checkUpdate,getPendingUpdate,applyStagedUpdate,shouldAutoApply,getSystemIdleSecondsAsync,isAppRunningAsync,processAnnouncement,dismissAnnouncement,getActiveAnnouncement,VERSION} from './update.mjs';import {phoneChannel} from './phone.mjs';import {createThreads} from './threads.mjs';import {ensureMcpConfig,mcpStatus} from './mcp-install.mjs';
+import http from 'node:http';import {execFile} from 'node:child_process';import {readFileSync,writeFileSync,mkdirSync,existsSync,chmodSync,readdirSync,statSync,renameSync,rmSync} from 'node:fs';import path from 'node:path';import {randomBytes} from 'node:crypto';
+import {track} from './track.mjs';import * as A from '../client/aim.mjs';import {Home} from '../client/home.mjs';import {getSecret,setSecret,delSecret} from './keychain.mjs';import {adapters,wrap,classifyAgentError,canaryInfo,getBinding,setBinding,listRecentSessions,getThreadStats,apiFallbackReply,getExecPolicy,setExecPolicy,buildResumeCommand} from './adapters.mjs';import {screenAll,screen} from './screen.mjs';import {bus} from './bus.mjs';import {checkUpdate,getPendingUpdate,applyStagedUpdate,shouldAutoApply,getSystemIdleSecondsAsync,isAppRunningAsync,processAnnouncement,dismissAnnouncement,getActiveAnnouncement,VERSION} from './update.mjs';import {phoneChannel} from './phone.mjs';import {createThreads} from './threads.mjs';import {ensureMcpConfig,mcpStatus} from './mcp-install.mjs';
 const RELAY=process.env.AIM_RELAY||'https://aim2-relay-stage.ian-208.workers.dev',DIR=process.env.AIM_HOME_DIR||path.join(process.env.HOME,'.aim2'),PORT=+(process.env.AIM_PORT||47811),APP_DIR=path.dirname(process.argv[1]);
 const KEY=process.env.AIM_KEY_NS||'mac';mkdirSync(DIR,{recursive:true,mode:0o700});chmodSync(DIR,0o700);
 const P=n=>path.join(DIR,n),load=(n,d)=>{if(!existsSync(P(n)))return d;try{return JSON.parse(readFileSync(P(n),'utf8'));}catch{return d;}},save=(n,v)=>{const dst=P(n),tmp=`${dst}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;writeFileSync(tmp,JSON.stringify(v,null,1),{mode:0o600});renameSync(tmp,dst);};
@@ -240,7 +240,7 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
       const cd=cooldowns.get(cand);
       if(cd&&cd.until>Date.now()&&order.length>1){if(cand===m.to.agent){firstErr=firstErr||Object.assign(new Error(cd.raw),{stderr:''});failedFrom=failedFrom||{agent:cand,copy:cd.copy};}continue;}
       if(cand!==m.to.agent&&status.agents[cand]?.state==='down')continue;
-      const C=adapters[cand];C.lastUsage=null;
+      const C=adapters[cand];C.lastUsage=null;C.lastSessionId=null;C.lastWorkdir=null;
       try{text=await C.run({id:m.id,own,from:m.from,text:String(m.body?.text??'').slice(0,8000)+fileNote,mode,canary:isSelfTest,onStatus:(st,note)=>threads?.updateStatus(m.id,{status:st,status_note:note,force:true})});answerer=cand;A=C;break;}
       catch(e){const c=classifyAgentError(cand,e);if(!canFail||!FAILOVER.has(c.code))throw e;setCooldown(cand,c,e);firstErr=firstErr||e;if(cand===m.to.agent)failedFrom={agent:cand,copy:c.copy};
         log({...meta,outcome:'failover_skip',agent:cand,error_code:c.code});}
@@ -294,7 +294,7 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
       }else{
         threads?.updateStatus(m.id,{status:'replied',latency_ms:usage.ms,status_note:fallbackNote});
         const parent=threads?.getById(m.id);
-        threads?.append({id:r.id,thread:parent?.thread,from:`@${sec.handle}/${answerer}`,to:'@'+meta.from,text:text.slice(0,8000),in_reply_to:m.id,at:Date.now(),status:'replied',latency_ms:usage.ms,mode:(apiFallbackMeta||(failedFrom&&answerer!==m.to.agent))?'failover':(A.lastMode||undefined),status_note:fallbackNote,external:!own});
+        threads?.append({id:r.id,thread:parent?.thread,from:`@${sec.handle}/${answerer}`,to:'@'+meta.from,text:text.slice(0,8000),in_reply_to:m.id,at:Date.now(),status:'replied',latency_ms:usage.ms,mode:(apiFallbackMeta||(failedFrom&&answerer!==m.to.agent))?'failover':(A.lastMode||undefined),status_note:fallbackNote,session_id:apiFallbackMeta?undefined:(A.lastSessionId||undefined),workdir:apiFallbackMeta?undefined:(A.lastWorkdir||undefined),external:!own});
       }
     }
     status.held=status.held.filter(h=>h.id!==m.id);pushEvt('held',{id:m.id,cleared:true});if(!m.canary&&!apiFallbackMeta&&status.agents[answerer]?.state==='down')setAgent(answerer,'up');done(m);
@@ -533,8 +533,23 @@ function serve(){http.createServer(async(req,res)=>{
       return send(200,{ok:true,agent:a});
     }catch(e){return send(502,{error:String(e.message||e).slice(0,160)});}}
   if(u.pathname==='/api/mcp/install'&&req.method==='POST'){if(!sec.account_token)return send(403,{error:'Owner Mac only.'});const res=ensureMcpConfig({agents:Object.keys(adapters),dataDir:DIR,keyNs:KEY,log});return send(200,{ok:true,result:res,mcp:mcpStatus({agents:Object.keys(adapters)})});}
-  if(u.pathname==='/api/bindings'&&req.method==='GET'){return send(200,{bindings:{codex:getBinding('codex'),claude:getBinding('claude')},recent:{codex:listRecentSessions('codex'),claude:listRecentSessions('claude')}});}
-  if(u.pathname==='/api/bind'&&req.method==='POST'){const {agent,id,label}=await readJson(req);try{const binding=setBinding(agent,id??null,label);log({outcome:'thread_bound',agent,cleared:!id});return send(200,{ok:true,binding});}catch(e){return send(400,{error:String(e.message).slice(0,160)});}}
+  if(u.pathname==='/api/bindings'&&req.method==='GET'){return send(200,{bindings:{codex:getBinding('codex'),claude:getBinding('claude'),agy:getBinding('agy'),opencode:getBinding('opencode')},recent:{codex:listRecentSessions('codex'),claude:listRecentSessions('claude'),agy:listRecentSessions('agy')}});}
+  if(u.pathname==='/api/bind'&&req.method==='POST'){const {agent,id,label}=await readJson(req);try{const binding=setBinding(agent,id??null,label);log({outcome:'thread_bound',agent,cleared:!id,auto:id==='auto'||id==='__auto__'});return send(200,{ok:true,binding});}catch(e){return send(400,{error:String(e.message).slice(0,160)});}}
+  if(u.pathname==='/api/session/open'&&req.method==='POST'){
+    try{
+      const b=await readJson(req);
+      const info=buildResumeCommand(b);
+      let launched=false;
+      if(process.platform==='darwin'){
+        const esc=info.command.replace(/\\/g,'\\\\').replace(/"/g,'\\"');
+        launched=await new Promise(res=>{
+          execFile('osascript',['-e','tell application "Terminal"','-e','activate','-e',`do script "${esc}"`,'-e','end tell'],{timeout:5000},(err)=>res(!err));
+        });
+      }
+      log({outcome:'session_opened',agent:info.agent,launched});
+      return send(200,{ok:true,launched,command:info.command,workdir:info.workdir});
+    }catch(e){return send(400,{error:String(e.message).slice(0,160)});}
+  }
   if(u.pathname==='/api/decide'&&req.method==='POST'){const {id,verdict}=await readJson(req);const [c,o]=await decide(id,verdict,'mac');return send(c,o);}
   if(u.pathname==='/api/phone/enroll'&&req.method==='POST'){try{return send(200,{url:await phone.enroll()});}catch(e){return send(502,{error:String(e.message).slice(0,120)});}}
   if(u.pathname==='/api/phone/revoke'&&req.method==='POST'){await phone.revoke();return send(200,{ok:true});}

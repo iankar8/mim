@@ -69,6 +69,7 @@ export interface Health {
 
 export interface Binding {
   id: string;
+  mode?: 'auto' | string;
   fresh?: boolean;
   label?: string | null;
   bound_at?: number | null;
@@ -128,6 +129,8 @@ export interface ChatMsg {
   batch_id?: string;
   batch_label?: string;
   reactions?: { emoji: string; from: string; at: number }[];
+  session_id?: string;
+  workdir?: string;
   external?: boolean;
   error_code?: string;
   error_action?: { kind: string; label: string; steps?: string };

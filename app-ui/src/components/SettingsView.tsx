@@ -279,9 +279,11 @@ function Agents({
         setMsg(r.error ?? 'Could not update thread binding.');
       } else {
         setMsg(
-          id
-            ? `Pinned ${ag(agent).label} to ${label || id.slice(0, 8)}.`
-            : `Reset ${ag(agent).label} to fresh session.`,
+          id === 'auto'
+            ? `${ag(agent).label} will follow your latest active session.`
+            : id
+              ? `Pinned ${ag(agent).label} to ${label || id.slice(0, 8)}.`
+              : `Reset ${ag(agent).label} to dedicated MIM session.`,
         );
         reload();
         void fetchBindings();
@@ -303,19 +305,25 @@ function Agents({
           .sort((x, y) => (y.done ?? 0) - (x.done ?? 0))[0];
         const waiting = (s.asks ?? []).filter((x) => x.to === n && x.state === 'open').length;
         const state = st ? st.state : hasRemote || last ? 'up' : 'not_connected';
-        const bindable = (n === 'codex' || n === 'claude') && Boolean(s.agents[n] || s.usage?.[n]);
+        const bindable = (n === 'codex' || n === 'claude' || n === 'agy') && Boolean(s.agents[n] || s.usage?.[n]);
         const hasMcpAgent =
           (n === 'codex' || n === 'claude' || n === 'opencode' || n === 'agy') && Boolean(s.agents[n] || s.usage?.[n]);
         const current = s.bindings?.[n] ?? null;
         const sessions = recent[n] ?? [];
-        const selectedThread = current && !current.fresh ? current.id : '__fresh__';
+        const isAutoBind = current?.id === 'auto' || current?.mode === 'auto';
+        const selectedThread = isAutoBind
+          ? '__auto__'
+          : current && !current.fresh
+            ? current.id
+            : '__fresh__';
         const threadOptions = [
-          { value: '__fresh__', label: 'Fresh session (default)' },
+          { value: '__fresh__', label: 'Dedicated MIM session (default)' },
+          { value: '__auto__', label: 'Follow latest active session (auto)' },
           ...sessions.map((sess) => ({
             value: sess.id,
             label: `${sess.label} · ${sess.id.slice(0, 8)}`,
           })),
-          ...(current && !current.fresh && !sessions.some((x) => x.id === current.id)
+          ...(current && !isAutoBind && !current.fresh && !sessions.some((x) => x.id === current.id)
             ? [
                 {
                   value: current.id,
@@ -350,7 +358,11 @@ function Agents({
                     {bindable && (
                       <div className="bind-row">
                         <span>
-                          {current && !current.fresh ? 'Pinned thread:' : 'Fresh session on next message'}
+                          {isAutoBind
+                            ? 'Following latest active session'
+                            : current && !current.fresh
+                              ? 'Pinned thread:'
+                              : 'Dedicated MIM session'}
                         </span>
                         <SelectMenu
                           ariaLabel={`Pin thread for ${a.label}`}
@@ -360,11 +372,13 @@ function Agents({
                           onChange={(val) =>
                             val === '__fresh__'
                               ? void bind(n, null)
-                              : void bind(
-                                  n,
-                                  val,
-                                  sessions.find((x) => x.id === val)?.label,
-                                )
+                              : val === '__auto__'
+                                ? void bind(n, 'auto', 'Follow latest active session')
+                                : void bind(
+                                    n,
+                                    val,
+                                    sessions.find((x) => x.id === val)?.label,
+                                  )
                           }
                         />
                       </div>
