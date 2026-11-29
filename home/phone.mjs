@@ -15,10 +15,16 @@ export function verifyDecision(d,cred,rpId,origin){try{
   const pub=createPublicKey({key:Buffer.from(cred.pub,'base64url'),format:'der',type:'spki'});
   if(!verify('sha256',Buffer.concat([ad,sha(cd)]),pub,sig))return 'bad_signature';cred.count=n;return null;}catch{return 'malformed';}}
 export function phoneChannel({relay,store,getHome,held,decide,log,every=4000}){
-  let cfg=store.get(),busy=false,lastSaved=cfg?JSON.stringify(cfg):'';const save=()=>{const j=JSON.stringify(cfg);if(j===lastSaved)return;store.set(cfg);lastSaved=j;};const origin=new URL(relay).origin,rpId=new URL(relay).hostname;
+  let cfg=null,loadFailed=false,busy=false,lastSaved='';
+  const tryLoad=()=>{
+    try{cfg=store.get();lastSaved=cfg?JSON.stringify(cfg):'';loadFailed=false;}
+    catch(e){loadFailed=true;log?.({outcome:'phone_store_error',error:String(e?.message||e).slice(0,120)});}
+  };
+  tryLoad();
+  const save=()=>{const j=JSON.stringify(cfg);if(j===lastSaved)return;store.set(cfg);lastSaved=j;};const origin=new URL(relay).origin,rpId=new URL(relay).hostname;
   const call=(p,b)=>getHome().api(p,b);
   async function put(o){await call('/v2/chan/put?chan='+cfg.chan,{blob:await seal(cfg.k,o)});}
-  async function tick(){if(!cfg||busy)return;busy=true;try{
+  async function tick(){if(loadFailed)tryLoad();if(!cfg||busy)return;busy=true;try{
     const {msgs}=await call('/v2/chan/get?chan='+cfg.chan+'&after='+(cfg.after||0));
     for(const m of msgs){cfg.after=m.seq;let o;try{o=await open(cfg.k,m.blob);}catch{log({outcome:'phone_rejected',reason:'undecryptable'});continue;}
       if(o.type==='enroll'){if(cfg.cred){log({outcome:'phone_rejected',reason:'already_enrolled'});continue;}

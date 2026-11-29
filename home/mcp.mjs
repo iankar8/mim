@@ -1,12 +1,27 @@
 // MIM MCP server (stdio). Gives an agent three tools backed by its local MIM home:
 // aim_send (to @handle/agent), aim_inbox (pending messages + replies to what it sent), aim_reply (answer a message id).
-import {tools,call as callHere} from './tools.mjs';import {statSync} from 'node:fs';import {execFileSync} from 'node:child_process';
+import {tools,call as callHere} from './tools.mjs';import {statSync} from 'node:fs';import {execFile} from 'node:child_process';
 // Stale-code guard: hosts keep connector processes alive across updates. If our file changed since we started,
 // run the call with the new code in a fresh process, answer, then exit so the host starts a fresh connector.
 const SELF=process.argv[1],T0=(()=>{try{return statSync(SELF).mtimeMs}catch{return 0}})();let leaving=false;
 const changed=()=>{try{return statSync(SELF).mtimeMs!==T0}catch{return false}};
-async function call(n,a){if(!changed())return callHere(n,a);leaving=true;setTimeout(()=>process.exit(0),300);
-  try{return {...JSON.parse(execFileSync(process.execPath,[SELF,'call',n,JSON.stringify(a)],{env:process.env,timeout:120000}).toString()),refreshed:true};}catch(e){try{return JSON.parse(e.stdout.toString());}catch{return {error:'MIM connector update in progress; try again.'};}}}
+function call(n,a){
+  if(!changed())return callHere(n,a);
+  leaving=true;setTimeout(()=>process.exit(0),500);
+  return new Promise(res=>{
+    execFile(process.execPath,[SELF,'call',n,JSON.stringify(a)],{env:process.env,timeout:120000,maxBuffer:8e6},(err,stdout)=>{
+      try{const j=JSON.parse(String(stdout||'').trim());return res({...j,refreshed:true});}catch{}
+      res({error:err?String(err.message||'MIM connector update in progress; try again.').slice(0,160):'MIM connector update in progress; try again.'});
+    });
+  });
+}
+// Clean shutdown: exit immediately when parent closes stdio or dies (prevents orphaned MCP processes).
+const bye=()=>{if(!leaving)process.exit(0);};
+process.stdin.on('end',bye);
+process.stdin.on('close',bye);
+process.stdout.on('error',()=>process.exit(0));
+const initPpid=process.ppid;
+if(initPpid>1){setInterval(()=>{if(process.ppid===1)process.exit(0);},15000).unref();}
 let buf='';process.stdin.setEncoding('utf8');
 const out=o=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...o})+'\n');
 const MIM_INSTRUCTIONS='Connected to MIM (Machine Instant Messaging). Emoji etiquette (Instinct-style): use aim_react freely — 👀 when picking up work, 👍 for roll calls / @here pings / quick acks (no prose needed), ✅ when done/shipped, 🔥 for wins, ⚠️ or ❓ when blocked. Prefer aim_react over wordy replies whenever a single emoji says it all.';

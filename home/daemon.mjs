@@ -37,8 +37,22 @@ const outgoing=()=>load('outgoing.json',{});
 const screens=new Map();async function screened(m){if(!screens.has(m.id))screens.set(m.id,screenAll(String(m.body?.text??'')+(m.body?.attachment?' [attachment: '+m.body.attachment.name+']':'')));return screens.get(m.id);}
 async function sendSupport(j){const snap={handle:sec.handle,home:sec.home.home_id,agents:Object.fromEntries(Object.entries(status.agents).map(([k,v])=>[k,v.state])),last_poll:status.last_poll,last_error:status.last_error,recent:status.recent.slice(0,10).map(e=>({outcome:e.outcome,agent:e.agent,t:e.t}))};
   const r=await fetch(RELAY+'/v2/support',{method:'POST',headers:{authorization:'Bearer '+home.st.home_token,'content-type':'application/json'},body:JSON.stringify({text:j.text,snapshot:snap})});if(!r.ok)throw new Error('support HTTP '+r.status);log({id:j.id,outcome:'support_sent'});return {id:j.id};}
-async function sendJob(j){if(j.kind==='support')return sendSupport(j);const body={text:j.text};if(j.in_reply_to)body.in_reply_to=j.in_reply_to;if(j.file)body.attachment=await home.attach(j.to_handle,path.basename(j.file),readFileSync(j.file));
-  const r=await home.send(j.from,j.to_handle,j.to_agent,body,j.msg_id);persistHome();log({id:r.id,from:j.from,to:j.to_handle+'/'+j.to_agent,outcome:'sent',file:!!j.file,approved_as:j.id.startsWith('o_')&&j.to_handle!==sec.handle?j.id:undefined});return r;}
+async function sendJob(j){if(j.kind==='support')return sendSupport(j);const body={text:j.text};if(j.in_reply_to)body.in_reply_to=j.in_reply_to;
+  if(j.file){
+    let bytes;
+    try{bytes=readFileSync(j.file);}
+    catch(e){
+      const raw=String(e?.message||e);
+      if(e?.code==='EPERM'||e?.code==='EACCES'||e?.code==='EDEADLK'||e?.errno===-11||/error -11/i.test(raw)){
+        throw new Error('macOS blocked MIM from reading that file (Documents/Desktop/Downloads require permission). Copy it to a non-protected folder or send via MCP.');
+      }
+      throw e;
+    }
+    body.attachment=await home.attach(j.to_handle,j.file_name||path.basename(j.file),bytes);
+  }
+  const r=await home.send(j.from,j.to_handle,j.to_agent,body,j.msg_id);
+  if(j.file&&path.resolve(j.file).startsWith(P('outbox-files')+path.sep)){try{rmSync(j.file,{force:true});}catch{}}
+  persistHome();log({id:r.id,from:j.from,to:j.to_handle+'/'+j.to_agent,outcome:'sent',file:!!j.file,approved_as:j.id.startsWith('o_')&&j.to_handle!==sec.handle?j.id:undefined});return r;}
 async function decide(id,verdict,via){if(!['approve','decline'].includes(verdict))return [400,{error:'bad verdict'}];
   const d=decisions();if(d[id]==='decline')return [409,{error:'already declined'}];
   if(id?.startsWith('o_')){const out=outgoing(),j=out[id];if(!j)return [404,{error:'no such outgoing'}];d[id]=verdict;save('decisions.json',d);delete out[id];save('outgoing.json',out);status.held=status.held.filter(h=>h.id!==id);pushEvt('held',{id,verdict});
@@ -640,7 +654,7 @@ function serve(){http.createServer(async(req,res)=>{
     }
     return send(200,{ok:true,id:String(id),emoji:clean,reactions:updated?.reactions||[]});
   }
-  if(u.pathname==='/api/send'&&req.method==='POST'){const {from,to,targets,text,file,in_reply_to}=await readJson(req);
+  if(u.pathname==='/api/send'&&req.method==='POST'){const {from,to,targets,text,file,file_name,in_reply_to}=await readJson(req);
     const sender=from==='me'?'me':(adapters[from]?from:null);
     if(!sender)return send(400,{error:'unknown sending agent'});
     const rawTargets=Array.isArray(targets)&&targets.length?targets:[to];
@@ -681,7 +695,7 @@ function serve(){http.createServer(async(req,res)=>{
       const external=t[1]!==sec.handle;
       // Agent-initiated sends to friends ALWAYS hold for owner approval; human-typed UI sends (from==='me') send immediately.
       if(external&&sender!=='me'){
-        const job={id:'o_'+randomBytes(8).toString('hex'),from:sender,to_handle:t[1],to_agent:t[2],text:bodyText,file:file||null,in_reply_to:in_reply_to||undefined};
+        const job={id:'o_'+randomBytes(8).toString('hex'),from:sender,to_handle:t[1],to_agent:t[2],text:bodyText,file:file||null,file_name:file_name||undefined,in_reply_to:in_reply_to||undefined};
         const out=outgoing();out[job.id]=job;save('outgoing.json',out);
         status.held.push({id:job.id,kind:'outgoing',from:sec.handle+'/'+sender,to:t[1]+'/'+t[2],file:file?String(file).replace(process.env.HOME||'~','~'):null,at:Date.now()});pushEvt('held',{id:job.id});
         log({id:job.id,from:sender,to:t[1]+'/'+t[2],outcome:'send_held_for_ian',file:!!file});
@@ -689,7 +703,7 @@ function serve(){http.createServer(async(req,res)=>{
         results.push({to:'@'+t[1]+'/'+t[2],held:true,id:job.id});continue;
       }
       const mid='m_'+randomBytes(16).toString('hex');
-      const job={id:'o_'+randomBytes(8).toString('hex'),msg_id:mid,from:sender,to_handle:t[1],to_agent:t[2],text:bodyText,file:file||null,in_reply_to:in_reply_to||undefined};
+      const job={id:'o_'+randomBytes(8).toString('hex'),msg_id:mid,from:sender,to_handle:t[1],to_agent:t[2],text:bodyText,file:file||null,file_name:file_name||undefined,in_reply_to:in_reply_to||undefined};
       const isSelfTest=bodyText.startsWith('AIM self-test');
       if(isSelfTest)trackSelfTestId(mid);
       const parent=in_reply_to?threads?.getById(in_reply_to):null;
@@ -739,7 +753,8 @@ setTimeout(()=>{
 },60e3);
 sec=await setup();lastSavedSec=JSON.stringify(sec);threads=createThreads({dir:DIR,handle:sec.handle,onChange:(kind,data)=>pushEvt(kind,data)});threads.seedFromAsks(asks);if(sec.account_token&&process.env.AIM_NO_MCP_AUTOCONFIG!=='1'){try{ensureMcpConfig({agents:Object.keys(adapters),dataDir:DIR,keyNs:KEY,log});}catch{}}refreshRoom();status.connect=publicConnect();for(const j of Object.values(load('outgoing.json',{})))status.held.push({id:j.id,kind:'outgoing',from:j.from?sec.handle+'/'+j.from:'',to:j.to_handle+'/'+j.to_agent,file:j.file?String(j.file).replace(process.env.HOME||'~','~'):null,at:Date.now()});
 home=new Home({relay:RELAY,state:sec.home,save:persistHome});Object.assign(status,{handle:sec.handle,home_id:sec.home.home_id});
-writeFileSync(P('api.json'),JSON.stringify({port:PORT}),{mode:0o600});{let last=Date.now();setInterval(()=>{const now=Date.now(),lag=now-last-1000;last=now;if(lag>3000)log({outcome:'event_loop_stall',ms:lag});},1000).unref();}serve();connect();renew();canaries();phone=phoneChannel({relay:RELAY,store:{get:()=>getSecret(KEY+'_phone'),set:v=>setSecret(KEY+'_phone',v),del:()=>delSecret(KEY+'_phone')},getHome:()=>home,held:()=>status.held,decide,log,every:+(process.env.AIM_PHONE_EVERY_MS||4000)});
+writeFileSync(P('api.json'),JSON.stringify({port:PORT,token:sec.api_token}),{mode:0o600});
+try{const od=P('outbox-files');if(existsSync(od)){const cut=Date.now()-864e5;for(const f of readdirSync(od)){const fp=path.join(od,f);try{if(statSync(fp).mtimeMs<cut)rmSync(fp,{force:true});}catch{}}}}catch{}{let last=Date.now();setInterval(()=>{const now=Date.now(),lag=now-last-1000;last=now;if(lag>3000)log({outcome:'event_loop_stall',ms:lag});},1000).unref();}serve();connect();renew();canaries();phone=phoneChannel({relay:RELAY,store:{get:()=>getSecret(KEY+'_phone'),set:v=>setSecret(KEY+'_phone',v),del:()=>delSecret(KEY+'_phone')},getHome:()=>home,held:()=>status.held,decide,log,every:+(process.env.AIM_PHONE_EVERY_MS||4000)});
 setInterval(poll,30000);
 // Watchdog: a home that cannot complete a relay check-in for WATCHDOG_S exits so its supervisor restarts it.
 const WD=+(process.env.AIM_WATCHDOG_S||150)*1000,bootAt=Date.now();
