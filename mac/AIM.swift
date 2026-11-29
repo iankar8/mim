@@ -842,12 +842,25 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
     let selectedAgents = agents
     DispatchQueue.global(qos: .userInitiated).async {
       app.track("setup_submitted")
+      app.installPayload()
       try? app.fm.createDirectory(atPath: app.dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
       try? app.fm.removeItem(atPath: app.dataDir + "/api.json")
+      try? app.fm.removeItem(atPath: app.dataDir + "/daemon.err")
       let path = app.writeServicePlist(agents: selectedAgents, handle: handle, invite: invite)
       let uid = getuid()
-      _ = app.runTool("/bin/launchctl", ["bootout", "gui/\(uid)", path])
-      _ = app.runTool("/bin/launchctl", ["bootstrap", "gui/\(uid)", path])
+      let nodeExists = app.fm.isExecutableFile(atPath: app.appDir + "/node")
+      _ = app.runToolOut("/bin/launchctl", ["bootout", "gui/\(uid)/com.aim2.home"])
+      _ = app.runToolOut("/bin/launchctl", ["bootout", "gui/\(uid)", path])
+      Thread.sleep(forTimeInterval: 0.4)
+      _ = app.runToolOut("/bin/launchctl", ["enable", "gui/\(uid)/com.aim2.home"])
+      var boot = app.runToolOut("/bin/launchctl", ["bootstrap", "gui/\(uid)", path])
+      if boot.status != 0 {
+        Thread.sleep(forTimeInterval: 0.8)
+        _ = app.runToolOut("/bin/launchctl", ["bootout", "gui/\(uid)/com.aim2.home"])
+        Thread.sleep(forTimeInterval: 0.4)
+        boot = app.runToolOut("/bin/launchctl", ["bootstrap", "gui/\(uid)", path])
+      }
+      _ = app.runToolOut("/bin/launchctl", ["kickstart", "-k", "gui/\(uid)/com.aim2.home"])
       var ok = false
       let deadline = Date().addingTimeInterval(40)
       while Date() < deadline {
@@ -865,11 +878,23 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
           self.onSuccess()
         }
       } else {
-        let err = (try? String(contentsOfFile: app.dataDir + "/daemon.err", encoding: .utf8))?.split(separator: "\n").suffix(3).joined(separator: " ") ?? ""
-        _ = app.runTool("/bin/launchctl", ["bootout", "gui/\(uid)", path])
+        let daemonErr = (try? String(contentsOfFile: app.dataDir + "/daemon.err", encoding: .utf8))?.split(separator: "\n").suffix(3).joined(separator: " ") ?? ""
+        let diag: String
+        if !daemonErr.isEmpty {
+          diag = daemonErr
+        } else if !nodeExists {
+          diag = "bundled node missing in ~/.aim2-app"
+        } else if boot.status != 0 {
+          let bOut = boot.out.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
+          diag = "launchctl bootstrap exit \(boot.status)\(bOut.isEmpty ? "" : ": " + bOut)"
+        } else {
+          diag = "did not start (no daemon.err after 40s)"
+        }
+        _ = app.runToolOut("/bin/launchctl", ["bootout", "gui/\(uid)/com.aim2.home"])
         try? app.fm.removeItem(atPath: path)
-        app.track("setup_failed", err: err.isEmpty ? "did not start" : String(err.suffix(120)))
-        let note = "That didn't work: " + (err.isEmpty ? "MIM did not start." : String(err.prefix(220)))
+        app.track("setup_failed", err: String(diag.suffix(120)))
+        let hint = (boot.status == 125 || boot.status == 5) ? " Check System Settings → Login Items & Extensions to allow MIM in the background." : ""
+        let note = "That didn't work: " + String(diag.prefix(200)) + hint
         DispatchQueue.main.async {
           self.isSubmitting = false
           self.progressSpinner.stopAnimation(nil)
@@ -973,6 +998,9 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         let dst = appDir + "/" + f; if fm.fileExists(atPath: dst) { try? fm.removeItem(atPath: dst) }
         try? fm.copyItem(atPath: p + "/" + f, toPath: dst)
       }
+      // Strip macOS download quarantine xattrs so launchd can execute ~/.aim2-app/node cleanly.
+      _ = runTool("/usr/bin/xattr", ["-cr", appDir])
+      try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: appDir + "/node")
       write("payload installed \(bundled) (was \(current))")
     }
   }
@@ -1149,6 +1177,15 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
   func runTool(_ exe: String, _ args: [String]) -> Int32 {
     let p = Process(); p.launchPath = exe; p.arguments = args; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
     try? p.run(); p.waitUntilExit(); return p.terminationStatus
+  }
+
+  func runToolOut(_ exe: String, _ args: [String]) -> (status: Int32, out: String) {
+    let p = Process(); p.launchPath = exe; p.arguments = args
+    let pipe = Pipe(); p.standardOutput = pipe; p.standardError = pipe
+    do { try p.run() } catch { return (-1, error.localizedDescription) }
+    p.waitUntilExit()
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
   }
 
   // Native 18x18pt template speech-bubble mark for the macOS menu bar (auto-adapts to light/dark/wallpaper).

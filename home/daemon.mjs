@@ -1,6 +1,6 @@
 import {release as osRelease} from 'node:os';// MIM home daemon (Mac): live relay connection, policy, agent adapters, local API for the menu bar app.
 import http from 'node:http';import {execFile} from 'node:child_process';import {readFileSync,writeFileSync,mkdirSync,existsSync,chmodSync,readdirSync,statSync,renameSync,rmSync} from 'node:fs';import path from 'node:path';import {randomBytes} from 'node:crypto';
-import {track} from './track.mjs';import * as A from '../client/aim.mjs';import {Home} from '../client/home.mjs';import {getSecret,setSecret,delSecret} from './keychain.mjs';import {adapters,wrap,classifyAgentError,canaryInfo,getBinding,setBinding,listRecentSessions,getThreadStats,apiFallbackReply,getExecPolicy,setExecPolicy,buildResumeCommand} from './adapters.mjs';import {screenAll,screen} from './screen.mjs';import {bus} from './bus.mjs';import {checkUpdate,getPendingUpdate,applyStagedUpdate,shouldAutoApply,getSystemIdleSecondsAsync,isAppRunningAsync,processAnnouncement,dismissAnnouncement,getActiveAnnouncement,VERSION} from './update.mjs';import {phoneChannel} from './phone.mjs';import {createThreads} from './threads.mjs';import {ensureMcpConfig,mcpStatus} from './mcp-install.mjs';
+import {track} from './track.mjs';import * as A from '../client/aim.mjs';import {Home} from '../client/home.mjs';import {getSecret,setSecret,delSecret} from './keychain.mjs';import {adapters,wrap,classifyAgentError,canaryInfo,getBinding,setBinding,listRecentSessions,getThreadStats,apiFallbackReply,getExecPolicy,setExecPolicy,buildResumeCommand,buildSigninCommand} from './adapters.mjs';import {screenAll,screen} from './screen.mjs';import {bus} from './bus.mjs';import {checkUpdate,getPendingUpdate,applyStagedUpdate,shouldAutoApply,getSystemIdleSecondsAsync,isAppRunningAsync,processAnnouncement,dismissAnnouncement,getActiveAnnouncement,VERSION} from './update.mjs';import {phoneChannel} from './phone.mjs';import {createThreads} from './threads.mjs';import {ensureMcpConfig,mcpStatus} from './mcp-install.mjs';
 const RELAY=process.env.AIM_RELAY||'https://aim2-relay-stage.ian-208.workers.dev',DIR=process.env.AIM_HOME_DIR||path.join(process.env.HOME,'.aim2'),PORT=+(process.env.AIM_PORT||47811),APP_DIR=path.dirname(process.argv[1]);
 const KEY=process.env.AIM_KEY_NS||'mac';mkdirSync(DIR,{recursive:true,mode:0o700});chmodSync(DIR,0o700);
 const P=n=>path.join(DIR,n),load=(n,d)=>{if(!existsSync(P(n)))return d;try{return JSON.parse(readFileSync(P(n),'utf8'));}catch{return d;}},save=(n,v)=>{const dst=P(n),tmp=`${dst}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;writeFileSync(tmp,JSON.stringify(v,null,1),{mode:0o600});renameSync(tmp,dst);};
@@ -340,7 +340,7 @@ const cooldowns=new Map();
 function setCooldown(agent,c,e){const raw=String(e?.message||e||'')+' '+String(e?.stderr||'');let until=0;
   const ep=/\|(\d{10})\b/.exec(raw)||/reset[^0-9]{0,20}(\d{10})\b/i.exec(raw);if(ep)until=+ep[1]*1000;
   const mins=/(?:resets?|try again)\s+in\s+(?:(\d+)\s*h(?:ours?|rs?)?)?[\s,]*(?:(\d+)\s*m)?/i.exec(raw);if(!until&&mins&&(mins[1]||mins[2]))until=Date.now()+((+mins[1]||0)*60+(+mins[2]||0))*60e3;
-  if(!until||until<Date.now())until=Date.now()+(c.code==='out_of_usage'?60:10)*60e3;
+  if(!until||until<Date.now())until=Date.now()+(c.code==='not_signed_in'||c.code==='not_installed'?360:c.code==='out_of_usage'?60:10)*60e3;
   cooldowns.set(agent,{until,code:c.code,copy:c.copy,raw:raw.slice(0,400)});setAgent(agent,'down',{error:c.copy,code:c.code});}
 // v1 wake rules: loop guard (max 4 agent-to-agent messages per pair per 30 min) and daily wake budgets. One alert each.
 const BUDGET={codex:+(process.env.AIM_BUDGET_CODEX||40),claude:+(process.env.AIM_BUDGET_CLAUDE||40),opencode:+(process.env.AIM_BUDGET_OPENCODE||40),agy:+(process.env.AIM_BUDGET_AGY||40)},wakes=load('wakes.json',[]),alerted=new Set();
@@ -497,7 +497,7 @@ function serve(){http.createServer(async(req,res)=>{
   if(u.pathname.startsWith('/api/threads/')&&req.method==='GET'){const key=decodeURIComponent(u.pathname.slice(13));const lim=Math.min(Math.max(+(u.searchParams.get('limit')||150),10),500);return send(200,{thread:key,messages:threads?threads.getMessages(key,lim):[]});}
   if(u.pathname==='/api/retry'&&req.method==='POST'){const {id}=await readJson(req);if(!id)return send(400,{error:'need id'});
     const fj=failedJobs.get(id);
-    if(fj?.kind==='incoming'){retries.delete(id);failedJobs.delete(id);threads?.updateStatus(id,{status:'thinking',status_note:'Retrying…',force:true});process_(fj.m);return send(200,{ok:true});}
+    if(fj?.kind==='incoming'){cooldowns.delete(fj.m?.to?.agent);retries.delete(id);failedJobs.delete(id);threads?.updateStatus(id,{status:'thinking',status_note:'Retrying…',force:true});process_(fj.m);return send(200,{ok:true});}
     if(fj?.kind==='outgoing'){failedJobs.delete(id);threads?.updateStatus(id,{status:'sending',status_note:undefined,force:true});
       try{const r=await sendJob(fj.job);threads?.updateStatus(id,{status:'sent',status_note:undefined,force:true});return send(200,{ok:true,id:r.id});}
       catch(e){const err=String(e.message).slice(0,160);failedJobs.set(id,fj);threads?.updateStatus(id,{status:'failed',status_note:err,force:true});return send(502,{error:err});}}
@@ -549,6 +549,21 @@ function serve(){http.createServer(async(req,res)=>{
   if(u.pathname==='/api/mcp/install'&&req.method==='POST'){if(!sec.account_token)return send(403,{error:'Owner Mac only.'});const res=ensureMcpConfig({agents:Object.keys(adapters),dataDir:DIR,keyNs:KEY,log});return send(200,{ok:true,result:res,mcp:mcpStatus({agents:Object.keys(adapters)})});}
   if(u.pathname==='/api/bindings'&&req.method==='GET'){return send(200,{bindings:{codex:getBinding('codex'),claude:getBinding('claude'),agy:getBinding('agy'),opencode:getBinding('opencode')},recent:{codex:listRecentSessions('codex'),claude:listRecentSessions('claude'),agy:listRecentSessions('agy')}});}
   if(u.pathname==='/api/bind'&&req.method==='POST'){const {agent,id,label}=await readJson(req);try{const binding=setBinding(agent,id??null,label);log({outcome:'thread_bound',agent,cleared:!id,auto:id==='auto'||id==='__auto__'});return send(200,{ok:true,binding});}catch(e){return send(400,{error:String(e.message).slice(0,160)});}}
+  if(u.pathname==='/api/agent/signin'&&req.method==='POST'){
+    try{
+      const b=await readJson(req);
+      const info=buildSigninCommand(b.agent);
+      let launched=false;
+      if(process.platform==='darwin'){
+        const esc=info.command.replace(/\\/g,'\\\\').replace(/"/g,'\\"');
+        launched=await new Promise(res=>{
+          execFile('osascript',['-e','tell application "Terminal"','-e','activate','-e',`do script "${esc}"`,'-e','end tell'],{timeout:5000},(err)=>res(!err));
+        });
+      }
+      log({outcome:'agent_signin_opened',agent:info.agent,launched});
+      return send(200,{ok:true,launched,command:info.command});
+    }catch(e){return send(400,{error:String(e.message).slice(0,160)});}
+  }
   if(u.pathname==='/api/session/open'&&req.method==='POST'){
     try{
       const b=await readJson(req);
@@ -608,7 +623,8 @@ function serve(){http.createServer(async(req,res)=>{
     return send(r.http,r.error?{error:r.error}:{ok:true});}
   if(u.pathname==='/api/selftest'&&req.method==='POST'){const a=await readJson(req);
     if(!sec.account_token)return send(403,{error:'Self-test runs on the owner Mac only.'});
-    if(!a.agent||a.agent==='all'){await selfTestAll();return send(200,{ok:true,health:healthSummary()});}
+    if(!a.agent||a.agent==='all'){cooldowns.clear();await selfTestAll({force:true});return send(200,{ok:true,health:healthSummary()});}
+    cooldowns.delete(a.agent);
     const local=Object.keys(adapters),remote=!local.includes(a.agent);
     await selfTestOne(a.agent,remote,Math.min(Math.max(+a.timeout_s||60,5),240)*1000);return send(200,{ok:true,health:healthSummary()});}
   if(u.pathname==='/api/wait'&&req.method==='POST'){const {agent,timeout_s}=await readJson(req);if(!adapters[agent])return send(400,{error:'unknown agent'});
@@ -795,12 +811,13 @@ async function selfTestOne(target,remote,tmo=STTMO){const from=remote?Object.key
   if(!ok&&prev!==false){log({outcome:'alert_selftest_failed',agent:target,reason});notice('st_'+target+'_'+Date.now(),target+' failed its health check',reason);}
   if(ok&&prev===false){log({outcome:'selftest_recovered',agent:target});notice('str_'+target+'_'+Date.now(),target+' passed its health check again','Round trip is working.');}}
 let stRunning=false;
-async function selfTestAll(){if(stRunning||!sec.account_token||process.env.AIM_SELFTEST==='0')return;stRunning=true;try{
+async function selfTestAll({force=false}={}){if(stRunning||!sec.account_token||process.env.AIM_SELFTEST==='0')return;stRunning=true;try{
   const skip=new Set([...(process.env.AIM_SELFTEST_SKIP||'').split(',').filter(Boolean),...onDemandAgents()]);
   const local=Object.keys(adapters),remote=[...new Set((status.homes||[]).filter(h=>h.home_id!==sec.home.home_id&&!h.on_demand).flatMap(h=>h.agents))].filter(a=>a!=='probe'&&!local.includes(a)&&!skip.has(a));
   for(const a of local){
+    if(!force&&(status.agents[a]?.code==='not_signed_in'||status.agents[a]?.code==='not_installed'))continue;
     const aliveAt=lastAlive.get(a);
-    if(aliveAt&&Date.now()-aliveAt<STEVERY&&stState[a]!==false){
+    if(!force&&aliveAt&&Date.now()-aliveAt<STEVERY&&stState[a]!==false){
       const rec={at:Date.now(),agent:a,from:'live',ok:true,ms:0,remote:false,live_skip:true};
       stRecs.push(rec);writeFileSync(STF,JSON.stringify(rec)+'\n',{flag:'a',mode:0o600});stState[a]=true;continue;
     }

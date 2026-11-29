@@ -163,7 +163,7 @@ export interface St {
   last_poll: number | null;
   last_error: string | null;
   held: Held[];
-  agents: Record<string, { state: string; checked?: number; canary_at?: number; canary_ms?: number; next_at?: number }>;
+  agents: Record<string, { state: string; code?: string; error?: string; checked?: number; canary_at?: number; canary_ms?: number; next_at?: number }>;
   homes?: { home_id: string; last_seen: number; agents: string[]; on_demand?: boolean }[];
   friends: Friend[];
   policies?: Record<string, 'ask' | 'auto' | 'deliver'>;

@@ -353,6 +353,42 @@ function Agents({
                     : ''}
                   {waiting ? ` · ${waiting} waiting` : ''}
                 </p>
+                {st?.code === 'not_signed_in' && (
+                  <div className="meta bind-line" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span style={{ color: 'var(--warn, #d97706)' }}>
+                      Not signed in on CLI{n === 'claude' ? ' (separate from Claude Desktop)' : ''}
+                    </span>
+                    <button
+                      type="button"
+                      className="inline-link"
+                      onClick={async () => {
+                        const r = await api<{ launched?: boolean; command?: string }>('/api/agent/signin', { agent: n });
+                        if (apiFailed(r)) setMsg(r.error ?? 'Could not open Terminal.');
+                        else {
+                          if (r.command) navigator.clipboard?.writeText(r.command).catch(() => {});
+                          setMsg(r.launched ? `Opened Terminal to sign in to ${a.label}.` : `Copied sign-in command for ${a.label}.`);
+                        }
+                      }}
+                    >
+                      Sign in in Terminal
+                    </button>
+                    <button
+                      type="button"
+                      className="inline-link"
+                      onClick={async () => {
+                        setMsg(`Checking ${a.label}…`);
+                        const r = await api('/api/selftest', { agent: n });
+                        if (apiFailed(r)) setMsg(r.error ?? `Could not check ${a.label}.`);
+                        else {
+                          reload();
+                          setMsg(`Checked ${a.label}.`);
+                        }
+                      }}
+                    >
+                      Check again
+                    </button>
+                  </div>
+                )}
                 {hasMcpAgent && (
                   <div className="meta bind-line">
                     {bindable && (

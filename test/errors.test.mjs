@@ -11,7 +11,7 @@ case "$FAKE_MODE" in
   ok) echo '{"is_error":false,"result":"hello","usage":{}}';;
 esac`);chmodSync(path.join(T,'bin','claude'),0o755);
 process.env.PATH=path.join(T,'bin')+':'+process.env.PATH;process.env.AIM_HOME_DIR=path.join(T,'home');process.env.AIM_AGENTS='claude';
-const {adapters,classifyAgentError,redactDetails}=await import('../home/adapters.mjs');
+const {adapters,classifyAgentError,redactDetails,buildSigninCommand}=await import('../home/adapters.mjs');
 const msg={own:true,from:{handle:'austin',agent:'codex'},text:'hi'};
 async function failWith(mode){process.env.FAKE_MODE=mode;try{await adapters.claude.run(msg);}catch(e){return e;}assert.fail('expected an error');}
 
@@ -19,6 +19,10 @@ test('Austin\'s not-signed-in output: plain copy, sign-in steps, no retry, no ra
   const c=classifyAgentError('claude',await failWith('signin'));
   assert.equal(c.code,'not_signed_in');assert.equal(c.retryable,false);
   assert.equal(c.copy,"Claude Code isn't signed in on this Mac.");assert.match(c.action.steps,/\/login/);
+  assert.equal(c.action.label,'Sign in in Terminal');
+  assert.match(buildSigninCommand('claude').command,/claude/);
+  assert.match(buildSigninCommand('codex').command,/codex/);
+  assert.throws(()=>buildSigninCommand('ghost'),/Unsupported agent/);
   assert.doesNotMatch(c.copy,/[{"]/);assert.ok(c.details.length<=300);
 });
 test('out of usage is not retried and offers Codex',async()=>{

@@ -98,6 +98,14 @@ export function buildResumeCommand({agent,session_id,workdir}={}){
   const cmd=b==='claude'?`claude --resume ${sid}`:b==='codex'?`codex resume ${sid}`:b==='agy'?`agy --conversation ${sid}`:`opencode -s ${sid}`;
   return {agent:b,session_id:sid,workdir:wd,command:`cd ${shellQuote(wd)} && ${cmd}`};
 }
+export function buildSigninCommand(agent){
+  const b=baseAgent(agent);
+  if(b==='claude'){const bin=findClaudeBin();return {agent:b,command:`echo "Sign in to Claude Code CLI (type /login if prompted), then return to MIM and click Check again." && ${shellQuote(bin)}`};}
+  if(b==='codex'){return {agent:b,command:'echo "Sign in to Codex CLI, then return to MIM and click Check again." && codex'};}
+  if(b==='opencode'){const bin=findOpencodeBin();return {agent:b,command:`echo "Connect an OpenCode provider, then return to MIM and click Check again." && ${shellQuote(bin)} providers`};}
+  if(b==='agy'){const bin=findAgyBin();return {agent:b,command:`echo "Sign in to Antigravity CLI, then return to MIM and click Check again." && ${shellQuote(bin)}`};}
+  throw new Error('Unsupported agent for Terminal sign-in');
+}
 function readFirstLine(file,maxBytes=4096){
   try{const fd=openSync(file,'r');const buf=Buffer.alloc(maxBytes);const n=readSync(fd,buf,0,maxBytes,0);closeSync(fd);return buf.subarray(0,n).toString('utf8').split('\n')[0];}catch{return '';}
 }
@@ -315,7 +323,7 @@ export function classifyAgentError(agent,err){
   const L=AGENT_LABEL[agent]||(base!==agent&&AGENT_LABEL[base]?`${AGENT_LABEL[base]} (${agent})`:agent),t=msg.toLowerCase();
   const out=(code,retryable,copy,action)=>({code,retryable,copy,action,details:redactDetails(raw)});
   if(/not logged in|please run \/login|\/login|setup-token|claude_code_oauth_token|not authenticated|unauthenticated|unauthorized|unexpected status 401\b|\b401 unauthorized\b|invalid api key|please log in|login required|oauth token (has )?expired|token_expired|refresh_token_reused|invalid_grant|failed to authenticate|authentication_error|no provider|provider.*not configured/.test(t))
-    return out('not_signed_in',false,`${L} isn't signed in on this Mac.`,{kind:'signin',label:'How to sign in',steps:base==='codex'?'Open Terminal, run codex, then sign in.':base==='opencode'?'Open Terminal, run opencode providers, then connect a provider.':base==='agy'?'Open Terminal, run agy, then sign in.':'Open Terminal, run claude, then type /login.'});
+    return out('not_signed_in',false,`${L} isn't signed in on this Mac.`,{kind:'signin',label:'Sign in in Terminal',steps:base==='codex'?'Click "Sign in in Terminal" (or run codex in Terminal), complete login, then click Check again.':base==='opencode'?'Click "Sign in in Terminal" (or run opencode providers), connect a provider, then click Check again.':base==='agy'?'Click "Sign in in Terminal" (or run agy in Terminal), sign in, then click Check again.':'Claude Code CLI signs in separately from Claude Desktop. Click "Sign in in Terminal" (or run claude and type /login), then click Check again.'});
   if(/usage limit|rate limit|rate_limit|credit balance|quota|429|limit reached|out of (usage|credits|extra usage)|hit your limit|reached your.{0,30}limit|limit will reset|5-hour limit|weekly limit|session limit|spending (cap|limit)|too many requests|insufficient_quota|capacity limit/.test(t))
     return out('out_of_usage',false,`${L} is out of usage right now. Try again after it resets.`,{kind:'switch',label:base==='codex'?'Use Claude instead':'Use Codex instead'});
   if(/enoent|command not found|not found in path|no such file or directory.*(claude|codex|opencode|agy)|can't find/.test(t))

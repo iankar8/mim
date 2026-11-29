@@ -244,6 +244,21 @@ export function ActivityView({
     );
   }
 
+  async function openSigninTerminal(agentName: string, msgId: string) {
+    setOpenErr(msgId);
+    const r = await api<{ launched?: boolean; command?: string }>('/api/agent/signin', { agent: agentName });
+    if (apiFailed(r)) {
+      setMsg(r.error ?? 'Could not open Terminal for sign-in.');
+      return;
+    }
+    if (r.command) navigator.clipboard?.writeText(r.command).catch(() => {});
+    setMsg(
+      r.launched
+        ? `Opened Terminal to sign in to ${ag(agentName).label}. Click Check again once signed in.`
+        : `Copied sign-in command for ${ag(agentName).label}. Paste it in Terminal, then click Check again.`,
+    );
+  }
+
   async function retryMessage(id: string) {
     const r = await api('/api/retry', { id });
     if (apiFailed(r)) setMsg(r.error ?? 'Could not retry.');
@@ -627,7 +642,10 @@ export function ActivityView({
                         <button
                           type="button"
                           className="retry-btn"
-                          onClick={() => setOpenErr((o) => (o === m.id ? null : m.id))}
+                          onClick={() => {
+                            const toAgent = m.to.replace(/^@?[^/]+\//, '');
+                            void openSigninTerminal(toAgent, m.id);
+                          }}
                         >
                           {m.error_action.label}
                         </button>
