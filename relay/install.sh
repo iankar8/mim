@@ -1,6 +1,6 @@
 #!/bin/sh
 # MIM installer for macOS.  Usage:
-#   First Mac:  curl -fsSL __RELAY__/install.sh | sh -s -- --handle <your-handle> --invite AIM-XXXX-XXXX
+#   First Mac:  curl -fsSL __RELAY__/install.sh | sh -s -- --handle <your-handle>
 #   Second Mac: curl -fsSL __RELAY__/install.sh | sh -s -- --handle <your-handle> --pair --machine mini
 # Installs to ~/.aim2-app, starts the MIM home as a login service, and adds the MIM menu bar app.
 set -eu
@@ -23,7 +23,7 @@ MACHINE="$(printf '%s' "$MACHINE" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]'
 ROOT="${AIM_INSTALL_ROOT:-$HOME}"; APP="$ROOT/.aim2-app"; DATA="${AIM_HOME_DIR:-$ROOT/.aim2}"; NS="${AIM_KEY_NS:-mac}"; PORT="${AIM_PORT:-47811}"
 NODE="$(command -v node || true)"
 if [ -z "$NODE" ] || [ "$("$NODE" -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then say "MIM needs Node 22 or newer. Install it with:  brew install node   (or from nodejs.org), then run this again."; exit 1; fi
-if [ ! -f "$DATA/secrets-installed" ] && [ -z "$HANDLE" ]; then say "First install needs your handle (--handle <your-handle> --invite AIM-XXXX-XXXX, or --handle <your-handle> --pair --machine mini for a second Mac)."; exit 2; fi
+if [ ! -f "$DATA/secrets-installed" ] && [ -z "$HANDLE" ]; then say "First install needs your handle (--handle <your-handle>, or --handle <your-handle> --pair --machine mini for a second Mac)."; exit 2; fi
 if [ -n "$HANDLE" ] && ! printf '%s' "$HANDLE" | grep -Eq '^[a-z0-9_]{3,30}$'; then say "Handle must be 3 to 30 lowercase letters, numbers or underscores."; exit 2; fi
 case "$HANDLE" in yourname|username|yourhandle|handle|example|your_name|myhandle|placeholder) say "Pick your own handle — '$HANDLE' is just an example."; exit 2;; esac
 if [ -n "$INVITE" ] && ! printf '%s' "$INVITE" | grep -Eq '^AIM-[A-Z0-9]{4}-[A-Z0-9]{4}$'; then say "Invite codes look like AIM-XXXX-XXXX."; exit 2; fi

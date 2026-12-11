@@ -1,0 +1,12 @@
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+:root,[data-theme=light]{color-scheme:light;--ak-accent:#1b2236;--ak-panel:#fff;--ak-sunken:#f2f2f4;--ak-ink:#1c1d20;--ak-ink-2:#44464b;--ak-ink-muted:#6b6c70;--ak-action:#1b2430;--ak-action-on:#fff;--ak-st-queued:#5d5f66;--ak-st-live:#1f6feb;--ak-st-final:#23855a;--ak-st-warning:#a16207;--ak-st-failed:#c4352b;--ak-elev-control:0 0 0 1px #00000018,0 1px 2px #00000014;--ak-ease:cubic-bezier(.22,1,.36,1);--ak-fast:160ms;--ak-state:240ms;--ak-radius-control:10px;--ak-font:"Geist Variable","Geist",system-ui,sans-serif;--ak-font-mono:"Geist Mono Variable","Geist Mono",ui-monospace,"SF Mono",Menlo,monospace;--ak-text:.875rem;--ak-text-small:.78125rem;--ak-tracking:-.006em}
+[data-theme=dark]{color-scheme:dark;--ak-panel:#212531;--ak-sunken:#2b3040;--ak-ink:#f0efe9;--ak-ink-2:#b8bcc8;--ak-ink-muted:#8e94a4;--ak-action:#efede6;--ak-action-on:#14161c;--ak-st-queued:#a1a5b2;--ak-st-live:#64aeff;--ak-st-final:#5bd198;--ak-st-warning:#f5c46b;--ak-st-failed:#ff8f85;--ak-elev-control:0 0 0 1px #ffffff1a,inset 0 1px 0 #ffffff0f,0 1px 2px #00000080}
+:where(body){background:var(--bg);color:var(--ak-ink);font:var(--ak-text) var(--ak-font);letter-spacing:var(--ak-tracking);font-feature-settings:"ss01","cv11";-webkit-font-smoothing:antialiased}
+:where([data-theme]){color:var(--ak-ink)}
+:where(a,button,input,select,textarea,summary,[tabindex]):focus-visible{outline:2px solid var(--ak-action);outline-offset:2px}
+.ak-meta{flex:none;font-size:var(--ak-text-small);color:var(--ak-ink-muted);font-variant-numeric:tabular-nums}
+.ak-num{font-variant-numeric:tabular-nums;white-space:nowrap}
+.ak-pill{--s:var(--ak-st-queued);display:inline-flex;flex:none;align-items:center;gap:5px;height:22px;padding:0 8px 0 6px;border-radius:999px;font:500 12px/1 var(--ak-font);white-space:nowrap;color:var(--s);background:color-mix(in srgb,var(--s) 13%,var(--ak-panel));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--s) 24%,transparent)}
+.ak-pill-dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+.ak-pill[data-state=live]{--s:var(--ak-st-live)}.ak-pill[data-state=final]{--s:var(--ak-st-final)}.ak-pill[data-state=warning]{--s:var(--ak-st-warning)}.ak-pill[data-state=failed]{--s:var(--ak-st-failed)}

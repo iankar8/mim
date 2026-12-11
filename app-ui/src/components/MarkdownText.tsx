@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, memo, useEffect, useRef, useState } from 'react';
 import type { ReactElement, ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { openExternalUrl } from '../sounds';
@@ -390,7 +390,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }): ReactElement
   );
 }
 
-export function MarkdownText({ text, allowLinks = true }: MarkdownTextProps): ReactElement {
+export const MarkdownText = memo(function MarkdownText({ text, allowLinks = true }: MarkdownTextProps): ReactElement {
   const blocks = parseBlocks(text);
   if (blocks.length === 0) return <Fragment />;
 
@@ -426,4 +426,4 @@ export function MarkdownText({ text, allowLinks = true }: MarkdownTextProps): Re
       })}
     </Fragment>
   );
-}
+});

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent, ReactElement } from 'react';
-import { Check, CornerDownLeft, X } from 'lucide-react';
+import type { KeyboardEvent, MouseEvent, ReactElement } from 'react';
+import { Check, Clock, CornerDownLeft, GitMerge, RotateCcw, Scale, Sparkles, Terminal, X } from 'lucide-react';
 import { api } from '../types';
-import type { St } from '../types';
+import type { St, Suggestion } from '../types';
 import { ag, knownAgents } from '../agents';
 import { closePanel, playSound, postNative } from '../sounds';
 import { AimLogo, Mark } from './Mark';
@@ -17,23 +17,37 @@ interface MentionOption {
 
 const MENTION_RE = /(?:^|\s)@([a-z0-9_]*)$/i;
 const INLINE_MENTION_RE = /(?:^|\s)@([a-z0-9_]{2,20})\b/gi;
+const COUNCIL_PREFIX_RE = /^\/council\s+/i;
+const LATER_PREFIX_RE = /^(?:@([a-z0-9_]{2,20})\s+)?\/later\s+/i;
 const BAR_HEIGHT = 68;
 const ERR_HEIGHT = 26;
 const LIST_HEAD_HEIGHT = 28;
 const ROW_HEIGHT = 42;
+const DECK_ROW_HEIGHT = 46;
 const FOOT_HEIGHT = 36;
 const MAX_HEIGHT = 356;
 
 export function SpotlightView(): ReactElement {
   const [s, setS] = useState<St | null>(null);
+  const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [targets, setTargets] = useState<string[]>([]);
   const [text, setText] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
   const [sendOnPick, setSendOnPick] = useState(false);
   const [selIdx, setSelIdx] = useState(0);
+  const [deckSelIdx, setDeckSelIdx] = useState(0);
+  const [runningId, setRunningId] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [err, setErr] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    };
+  }, []);
 
   const loadStatus = useCallback(() => {
     api<St>('/api/status')
@@ -43,19 +57,37 @@ export function SpotlightView(): ReactElement {
       .catch(() => {});
   }, []);
 
+  const loadSuggestions = useCallback(() => {
+    api<{ suggestions?: Suggestion[] }>('/api/suggestions')
+      .then((v) => {
+        if (v.http === 200 && Array.isArray(v.suggestions)) {
+          setSuggestions(v.suggestions.slice(0, 3));
+        }
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     loadStatus();
+    loadSuggestions();
     inputRef.current?.focus();
     const onFocus = () => {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
       setErr('');
+      setConfirm('');
       setPickerOpen(false);
       setSendOnPick(false);
+      setDeckSelIdx(0);
       loadStatus();
+      loadSuggestions();
       setTimeout(() => inputRef.current?.focus(), 16);
     };
     window.addEventListener('aim-spotlight-focus', onFocus);
     return () => window.removeEventListener('aim-spotlight-focus', onFocus);
-  }, [loadStatus]);
+  }, [loadStatus, loadSuggestions]);
 
   const agents = useMemo(() => (s ? knownAgents(s) : []), [s]);
   const healthyCount = useMemo(
@@ -105,21 +137,67 @@ export function SpotlightView(): ReactElement {
     setSelIdx(0);
   }, [mentionQuery, pickerOpen]);
 
+  useEffect(() => {
+    setDeckSelIdx((prev) => (suggestions.length === 0 ? 0 : Math.min(prev, suggestions.length - 1)));
+  }, [suggestions.length]);
+
+  const isCouncilMode = COUNCIL_PREFIX_RE.test(text);
+  const laterMatch = !isCouncilMode ? LATER_PREFIX_RE.exec(text) : null;
+  const isLaterMode = Boolean(laterMatch);
+
+  const showMenu = drawerOpen && filteredOptions.length > 0;
+  const showDeck = !showMenu && !confirm && text === '' && targets.length === 0 && suggestions.length > 0;
+
   // Smoothly resize the native Liquid Glass NSPanel (top-edge pinned, like Spotlight & Raycast).
   useEffect(() => {
-    const hasMenu = drawerOpen && filteredOptions.length > 0;
     let h = BAR_HEIGHT;
-    if (err) h += ERR_HEIGHT;
-    if (hasMenu) {
+    if (err || confirm) h += ERR_HEIGHT;
+    if (showMenu) {
       const rows = Math.min(filteredOptions.length, 5);
       h += 1 + LIST_HEAD_HEIGHT + rows * ROW_HEIGHT + 12 + FOOT_HEIGHT;
+    } else if (showDeck) {
+      const rows = Math.min(suggestions.length, 3);
+      h += 1 + LIST_HEAD_HEIGHT + rows * DECK_ROW_HEIGHT + 12 + FOOT_HEIGHT;
     }
     postNative({
       type: 'resize-spotlight',
       height: Math.min(MAX_HEIGHT, h),
-      expanded: hasMenu,
+      expanded: showMenu || showDeck,
     });
-  }, [drawerOpen, filteredOptions.length, err]);
+  }, [showMenu, showDeck, filteredOptions.length, suggestions.length, err, confirm]);
+
+  const executeSuggestion = async (sug: Suggestion) => {
+    if (runningId || sending) return;
+    setRunningId(sug.id);
+    setErr('');
+    try {
+      const r = await api<{ open_main?: boolean }>('/api/suggestions/exec', { id: sug.id });
+      if (r.http >= 400 || r.error) {
+        setErr(r.error || 'Could not run suggestion.');
+        setRunningId(null);
+        return;
+      }
+      playSound('tap');
+      setSuggestions((prev) => prev.filter((x) => x.id !== sug.id));
+      setRunningId(null);
+      if (r.open_main) {
+        postNative({ type: 'open-main' });
+      } else {
+        closePanel();
+      }
+    } catch {
+      setErr('MIM daemon is unreachable.');
+      setRunningId(null);
+    }
+  };
+
+  const dismissSuggestion = (sug: Suggestion, e: MouseEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSuggestions((prev) => prev.filter((x) => x.id !== sug.id));
+    void api('/api/suggestions/dismiss', { id: sug.id }).catch(() => {});
+    inputRef.current?.focus();
+  };
 
   const addTarget = (id: string) => {
     setTargets((prev) => {
@@ -181,10 +259,105 @@ export function SpotlightView(): ReactElement {
     }
   };
 
+  const pickBestLocalAgent = (): string => {
+    const local = Object.keys(s?.agents ?? {});
+    const pref = ['codex', 'claude', 'agy', 'opencode', ...local];
+    const healthy = pref.find((a) => local.includes(a) && s?.agents?.[a]?.state !== 'down');
+    return healthy ?? local[0] ?? 'codex';
+  };
+
+  const finishWithConfirm = (message: string) => {
+    playSound('tap');
+    setText('');
+    setTargets([]);
+    setPickerOpen(false);
+    setSendOnPick(false);
+    setSending(false);
+    setConfirm(message);
+    if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
+      setConfirm('');
+      closePanel();
+    }, 850);
+  };
+
+  const dispatchCouncil = async (question: string) => {
+    if (sending) return;
+    setSending(true);
+    setErr('');
+    setConfirm('');
+    try {
+      const r = await api<{ agents?: string[]; batch_id?: string }>('/api/council', {
+        text: question,
+      });
+      if (r.http >= 400 || r.error) {
+        setErr(r.error || 'Could not start /council.');
+        setSending(false);
+        return;
+      }
+      const names = (r.agents ?? []).map((a) => ag(a).label).join(' + ');
+      finishWithConfirm(names ? `Council sent to ${names}` : 'Council sent');
+    } catch {
+      setErr('MIM daemon is unreachable.');
+      setSending(false);
+    }
+  };
+
+  const dispatchLater = async (toAgent: string, taskText: string) => {
+    if (sending) return;
+    setSending(true);
+    setErr('');
+    setConfirm('');
+    try {
+      const r = await api('/api/task/create', {
+        from: 'me',
+        to_agent: toAgent,
+        title: taskText.slice(0, 200),
+        text: taskText,
+        defer: 'idle',
+      });
+      if (r.http >= 400 || r.error) {
+        setErr(r.error || 'Could not queue idle task.');
+        setSending(false);
+        return;
+      }
+      finishWithConfirm(`Queued for idle · ${ag(toAgent).label}`);
+    } catch {
+      setErr('MIM daemon is unreachable.');
+      setSending(false);
+    }
+  };
+
   const submit = async () => {
     if (sending) return;
     const raw = text.trim();
     if (!raw) return;
+
+    if (COUNCIL_PREFIX_RE.test(text)) {
+      const question = text.replace(COUNCIL_PREFIX_RE, '').trim();
+      if (!question) {
+        setErr('Type a question after /council.');
+        return;
+      }
+      await dispatchCouncil(question);
+      return;
+    }
+
+    const lm = LATER_PREFIX_RE.exec(text);
+    if (lm) {
+      const taskText = text.replace(LATER_PREFIX_RE, '').trim();
+      if (!taskText) {
+        setErr('Type a task after /later.');
+        return;
+      }
+      const explicitTarget =
+        targets.find((t) => t !== 'here') ??
+        (lm[1] ? lm[1].toLowerCase() : undefined);
+      const toAgent = explicitTarget || pickBestLocalAgent();
+      await dispatchLater(toAgent, taskText);
+      return;
+    }
 
     const inlineFound = extractInlineTargets(raw);
     if (targets.length === 0 && inlineFound.length === 0) {
@@ -229,6 +402,15 @@ export function SpotlightView(): ReactElement {
       postNative({ type: 'open-main' });
       return;
     }
+    if (showDeck && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && ['1', '2', '3'].includes(e.key)) {
+      const idx = Number(e.key) - 1;
+      const picked = suggestions[idx];
+      if (picked) {
+        e.preventDefault();
+        void executeSuggestion(picked);
+        return;
+      }
+    }
     if (e.key === 'Escape') {
       e.preventDefault();
       if (pickerOpen && mentionQuery === null) {
@@ -260,6 +442,29 @@ export function SpotlightView(): ReactElement {
         applyOption(filteredOptions[selIdx] ?? filteredOptions[0], false);
         return;
       }
+    } else if (showDeck) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setDeckSelIdx((i) => (i + 1) % suggestions.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setDeckSelIdx((i) => (i - 1 + suggestions.length) % suggestions.length);
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        const picked = suggestions[deckSelIdx] ?? suggestions[0];
+        if (picked) void executeSuggestion(picked);
+        return;
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        setSendOnPick(false);
+        setPickerOpen(true);
+        return;
+      }
     } else {
       if (e.key === 'Tab' || (e.key === 'ArrowDown' && !text.trim())) {
         e.preventDefault();
@@ -288,17 +493,60 @@ export function SpotlightView(): ReactElement {
         ? `Broadcast to ${healthyCount || agents.length || 'all'} healthy agents`
         : `Encrypted to ${effectiveTargets.map((t) => '@' + t).join(', ')}`;
 
-  const showMenu = drawerOpen && filteredOptions.length > 0;
   const readyToSend = Boolean(text.trim()) && !sending;
 
+  const renderDeckIcon = (sug: Suggestion) => {
+    if (sug.kind === 'sync_pair') {
+      return (
+        <span className="spot-deck-orb warn" aria-hidden>
+          <GitMerge size={13} />
+        </span>
+      );
+    }
+    if (sug.kind === 'open_session') {
+      return (
+        <span className="spot-deck-orb" aria-hidden>
+          <Terminal size={13} />
+        </span>
+      );
+    }
+    if (sug.kind === 'retry' || sug.kind === 'rotate_codex') {
+      return (
+        <span className="spot-deck-orb" aria-hidden>
+          <RotateCcw size={13} />
+        </span>
+      );
+    }
+    if (sug.agent && ['codex', 'claude', 'opencode', 'agy', 'grok', 'muse', 'duet', 'instinct'].includes(sug.agent)) {
+      return <Mark name={sug.agent} size={22} />;
+    }
+    return (
+      <span className="spot-deck-orb" aria-hidden>
+        <Sparkles size={13} />
+      </span>
+    );
+  };
+
   return (
-    <div className={'spot' + (showMenu ? ' expanded' : '')} role="dialog" aria-label="MIM Quick Message">
+    <div className={'spot' + (showMenu || showDeck ? ' expanded' : '')} role="dialog" aria-label="MIM Quick Message">
       <div className="spot-bar">
         <span className="spot-brand" aria-hidden>
           <AimLogo live={Boolean(s?.connected)} />
         </span>
 
         <div className="spot-pills">
+          {isCouncilMode && (
+            <span className="spot-pill council" aria-label="Council mode">
+              <Scale size={12} aria-hidden />
+              <span>Council · 2 models</span>
+            </span>
+          )}
+          {isLaterMode && (
+            <span className="spot-pill later" aria-label="Idle queue mode">
+              <Clock size={12} aria-hidden />
+              <span>/later · idle queue</span>
+            </span>
+          )}
           {targets.map((t) => (
             <span key={t} className={'spot-pill' + (t === 'here' ? ' here' : '')}>
               {t !== 'here' && <Mark name={t} size={15} />}
@@ -325,12 +573,13 @@ export function SpotlightView(): ReactElement {
             placeholder={
               targets.length
                 ? `Message ${targets.map((t) => '@' + t).join(', ')}…`
-                : 'Message an agent…  (@claude, @here)'
+                : 'Message an agent…  (@claude, /council, /later)'
             }
             value={text}
             onChange={(e) => {
               setText(e.target.value);
               if (err) setErr('');
+              if (confirm) setConfirm('');
               if (sendOnPick) setSendOnPick(false);
             }}
             onKeyDown={onKeyDown}
@@ -338,16 +587,24 @@ export function SpotlightView(): ReactElement {
         </div>
 
         <div className="spot-trail">
-          {readyToSend && effectiveTargets.length > 0 ? (
+          {readyToSend && (isCouncilMode || isLaterMode || effectiveTargets.length > 0) ? (
             <button
               type="button"
               className="spot-send"
               disabled={sending}
               onClick={() => void submit()}
-              title="Send (Return)"
+              title={isCouncilMode ? 'Run Council (Return)' : isLaterMode ? 'Queue for idle (Return)' : 'Send (Return)'}
             >
               <CornerDownLeft size={13} aria-hidden />
-              <span>{sending ? 'Sending' : 'Send'}</span>
+              <span>
+                {sending
+                  ? 'Sending'
+                  : isCouncilMode
+                    ? 'Council'
+                    : isLaterMode
+                      ? 'Queue'
+                      : 'Send'}
+              </span>
             </button>
           ) : readyToSend ? (
             <button
@@ -379,6 +636,77 @@ export function SpotlightView(): ReactElement {
       </div>
 
       {err && <p className="spot-err" role="alert">{err}</p>}
+      {confirm && !err && (
+        <p className="spot-confirm" role="status">
+          <Check size={12} aria-hidden />
+          <span>{confirm}</span>
+        </p>
+      )}
+
+      {showDeck && (
+        <>
+          <div className="spot-div" />
+          <div className="spot-sec">
+            <span>Suggested next</span>
+            <span>{suggestions.length} ready</span>
+          </div>
+          <ul className="spot-menu spot-deck" role="listbox" aria-label="Suggested actions">
+            {suggestions.map((sug, idx) => {
+              const active = idx === deckSelIdx;
+              const busy = runningId === sug.id;
+              return (
+                <li key={sug.id} role="option" aria-selected={active} className="spot-deck-item">
+                  <button
+                    type="button"
+                    className={'spot-deck-row' + (active ? ' on' : '')}
+                    disabled={Boolean(runningId)}
+                    onMouseEnter={() => setDeckSelIdx(idx)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      void executeSuggestion(sug);
+                    }}
+                  >
+                    <span className="spot-deck-l">
+                      {renderDeckIcon(sug)}
+                      <span className="spot-deck-copy">
+                        <strong className="spot-deck-title">
+                          {sug.title}
+                          {sug.badge && <span className="spot-deck-badge">{sug.badge}</span>}
+                        </strong>
+                        {sug.subtitle && <span className="spot-deck-sub">{busy ? 'Running…' : sug.subtitle}</span>}
+                      </span>
+                    </span>
+                    <span className="spot-deck-r">
+                      <kbd className="spot-row-kbd">⌘{idx + 1}</kbd>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="spot-deck-x"
+                    aria-label={`Dismiss ${sug.title}`}
+                    title="Dismiss for 4 hours"
+                    onMouseDown={(e) => dismissSuggestion(sug, e)}
+                  >
+                    <X size={11} />
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          <div className="spot-foot">
+            <span className="spot-foot-l">
+              <i className="spot-live-dot" aria-hidden />
+              Type to message any agent, or run a suggestion
+            </span>
+            <span className="spot-foot-r">
+              <span><kbd>⌘1–{suggestions.length}</kbd> run</span>
+              <span><kbd>↑↓</kbd> move</span>
+              <span><kbd>Tab</kbd> agents</span>
+              <span><kbd>esc</kbd></span>
+            </span>
+          </div>
+        </>
+      )}
 
       {showMenu && (
         <>

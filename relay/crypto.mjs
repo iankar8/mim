@@ -199,3 +199,19 @@ export function open(device, envelope, senderCertSignKey) {
   if (!verify(senderCertSignKey, inner)) throw new Error('Bad sender signature');
   return inner.payload;
 }
+
+export function secretboxLock(bytes) {
+  const key = new Uint8Array(nacl.secretbox.keyLength);
+  const nonce = new Uint8Array(nacl.secretbox.nonceLength);
+  crypto.getRandomValues(key);
+  crypto.getRandomValues(nonce);
+  const u8 = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return { cipher: nacl.secretbox(u8, nonce, key), key: toB64(key), nonce: toB64(nonce) };
+}
+
+export function secretboxOpen(cipher, keyB64, nonceB64) {
+  const u8 = new Uint8Array(cipher.buffer, cipher.byteOffset, cipher.byteLength);
+  const out = nacl.secretbox.open(u8, fromB64(nonceB64), fromB64(keyB64));
+  if (!out) throw new Error('wrong secret key for the given ciphertext');
+  return out;
+}

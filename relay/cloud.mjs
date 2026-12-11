@@ -6,9 +6,9 @@
 // Guardrail: Cloud Homes are hard-locked to own-account agents & tasks only (never message external accounts).
 import * as C from './crypto.mjs';
 
-let tablesReady = false;
+const tablesReadyDbs = new WeakSet();
 async function ensureTables(db) {
-  if (tablesReady) return;
+  if (db && typeof db === 'object' && tablesReadyDbs.has(db)) return;
   await db.batch([
     db.prepare(`CREATE TABLE IF NOT EXISTS cloud_homes(
       token_hash TEXT PRIMARY KEY,
@@ -32,7 +32,105 @@ async function ensureTables(db) {
       expires_at INTEGER NOT NULL
     )`),
   ]);
-  tablesReady = true;
+  if (db && typeof db === 'object') tablesReadyDbs.add(db);
+}
+
+const PRETTY_AGENT = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  agy: 'Antigravity',
+  opencode: 'OpenCode',
+  grok: 'Grok Bot',
+  duet: 'Claude Duet',
+  instinct: 'Instinct',
+  muse: 'Muse',
+};
+
+export function prettyAgent(a) {
+  return PRETTY_AGENT[a] || a || 'agent';
+}
+
+export function formatAlertMessage(kind, { to_agent, task_id, age_s } = {}) {
+  const who = prettyAgent(to_agent);
+  const mins = Math.max(1, Math.round((Number(age_s) || 0) / 60));
+  if (kind === 'unacked_slow') {
+    return `${who} didn't pick up your message after ${mins} minutes (device may be offline or not polling).`;
+  }
+  if (kind === 'message_expired') {
+    return `${who} never received your message before it expired after 24 hours.`;
+  }
+  if (kind === 'lease_expired') {
+    return `${who} claimed task ${task_id} but didn't finish it before the lease expired.`;
+  }
+  if (kind === 'task_unclaimed') {
+    return `${who} didn't pick up task ${task_id} after ${mins} minutes.`;
+  }
+  return null;
+}
+
+const alertsReadyDbs = new WeakSet();
+export async function ensureDeliveryAlertsTable(db) {
+  if (db && typeof db === 'object' && alertsReadyDbs.has(db)) return;
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS delivery_alerts(
+      id TEXT PRIMARY KEY,
+      handle TEXT NOT NULL,
+      to_home TEXT,
+      kind TEXT NOT NULL,
+      msg_id TEXT,
+      task_id TEXT,
+      to_agent TEXT,
+      age_s INTEGER,
+      created_at INTEGER NOT NULL,
+      acked INTEGER NOT NULL DEFAULT 0,
+      message TEXT
+    )`
+  ).run();
+  await db.prepare('ALTER TABLE delivery_alerts ADD COLUMN message TEXT').run().catch(() => {});
+  if (db && typeof db === 'object') alertsReadyDbs.add(db);
+}
+
+const tasksSchemaReadyDbs = new WeakSet();
+export async function ensureTasksSchema(db) {
+  if (db && typeof db === 'object' && tasksSchemaReadyDbs.has(db)) return;
+  await db.prepare('ALTER TABLE tasks ADD COLUMN fail_reason TEXT').run().catch(() => {});
+  if (db && typeof db === 'object') tasksSchemaReadyDbs.add(db);
+}
+
+export function certWarning(certOrJson, t = Math.floor(Date.now() / 1000)) {
+  try {
+    const c = typeof certOrJson === 'string' ? JSON.parse(certOrJson) : certOrJson;
+    const exp = Number(c?.payload?.expires_at);
+    if (!Number.isFinite(exp) || exp <= 0) return null;
+    const rem = exp - t;
+    if (rem <= 0) return { status: 'expired', expires_at: exp, hours_left: 0 };
+    if (rem < 6 * 3600) {
+      return { status: 'expiring_soon', expires_at: exp, hours_left: Math.round((rem / 3600) * 100) / 100 };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function pullDeliveryAlerts(db, handle, homeId) {
+  await ensureDeliveryAlertsTable(db);
+  const { results } = await db.prepare(
+    'SELECT id,kind,msg_id,task_id,to_agent,age_s,created_at,message FROM delivery_alerts WHERE acked=0 AND (to_home=? OR (to_home IS NULL AND handle=?)) ORDER BY created_at LIMIT 20'
+  ).bind(homeId, handle).all();
+  if (results.length) {
+    await db.batch(results.map((r) => db.prepare('UPDATE delivery_alerts SET acked=1 WHERE id=?').bind(r.id)));
+  }
+  return results.map((r) => {
+    const a = { id: r.id, kind: r.kind, created_at: r.created_at };
+    if (r.msg_id) a.msg_id = r.msg_id;
+    if (r.task_id) a.task_id = r.task_id;
+    if (r.to_agent) a.to_agent = r.to_agent;
+    if (r.age_s !== null && r.age_s !== undefined) a.age_s = r.age_s;
+    const msg = r.message || formatAlertMessage(r.kind, r);
+    if (msg) a.message = msg;
+    return a;
+  });
 }
 
 function randB64Url(n = 24) {
@@ -122,6 +220,11 @@ function toolsFor(handle, agent) {
       },
     },
     {
+      name: 'aim_context',
+      description: `Read shared context for @${handle}: open Shared Tasks across all connected agents and the connected agent roster. Message bodies stay end-to-end encrypted and are never read here; a local brain on the Mac is read via the Mac's own aim_context.`,
+      inputSchema: { type: 'object', properties: { limit: { type: 'number', description: 'Max tasks (default 15, max 40).' } } },
+    },
+    {
       name: 'aim_tasks',
       description: `List shared MIM tasks and @${handle}'s personal to-dos (to_agent: "me") across all connected agents.`,
       inputSchema: { type: 'object', properties: {} },
@@ -163,7 +266,7 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
     await ensureTables(db);
     const th = await sha(secret);
     const row = await db.prepare(
-      'SELECT c.*, h.revoked FROM cloud_homes c JOIN homes h ON h.home_id=c.home_id WHERE c.token_hash=? AND h.revoked=0'
+      'SELECT c.*, h.revoked, h.cert FROM cloud_homes c JOIN homes h ON h.home_id=c.home_id WHERE c.token_hash=? AND h.revoked=0'
     ).bind(th).first();
     if (!row) return null;
     const device = JSON.parse(await openWakeKey(env, row.device_enc));
@@ -174,7 +277,7 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
     if (!st.task_titles) st.task_titles = {};
     await db.prepare('UPDATE cloud_homes SET last_used=? WHERE token_hash=?').bind(now(), th).run();
     await db.prepare('UPDATE homes SET last_seen=? WHERE home_id=?').bind(now(), row.home_id).run();
-    return { token_hash: th, handle: row.handle, agent: row.agent, home_id: row.home_id, device, state: st };
+    return { token_hash: th, handle: row.handle, agent: row.agent, home_id: row.home_id, cert: row.cert, device, state: st };
   }
 
   async function saveCloudState(ctx) {
@@ -278,6 +381,7 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
     const waiting = [];
     const replies = [];
     const tasks = [];
+    const rejected = [];
     const ackNow = [];
     const idCache = new Map();
 
@@ -290,12 +394,21 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
           senderId = await getAccountIdentity(r.from_handle);
           idCache.set(r.from_handle, senderId);
         }
-        if (!senderId) { ackNow.push(msgId); continue; }
+        if (!senderId) {
+          rejected.push({ id: msgId, from_handle: r.from_handle, from_home: r.from_home, reason: 'sender_identity_missing' });
+          ackNow.push(msgId);
+          continue;
+        }
         const sh = senderId.homes.find((h) => h.home_id === r.from_home);
-        if (!sh) { ackNow.push(msgId); continue; }
+        if (!sh) {
+          rejected.push({ id: msgId, from_handle: r.from_handle, from_home: r.from_home, reason: 'sender_home_missing_or_expired' });
+          ackNow.push(msgId);
+          continue;
+        }
         const envObj = JSON.parse(r.envelope);
         const p = C.open(ctx.device, envObj, sh.cert.payload.sign_key);
         if (p.from.handle !== r.from_handle || p.from.home !== r.from_home || p.to.agent !== r.to_agent || p.to.handle !== ctx.handle) {
+          rejected.push({ id: msgId, from_handle: r.from_handle, from_home: r.from_home, reason: 'routing_mismatch' });
           ackNow.push(msgId);
           continue;
         }
@@ -341,7 +454,8 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
         if (firstFetch && p.from.agent === 'me') {
           sendSealed(ctx, 'me', { receipt: 'thinking', for: msgId }).catch(() => {});
         }
-      } catch {
+      } catch (e) {
+        rejected.push({ id: msgId, from_handle: r.from_handle, from_home: r.from_home, reason: e?.message || 'open_failed' });
         ackNow.push(msgId);
       }
     }
@@ -351,35 +465,53 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
       await db.prepare('UPDATE messages SET acked=1, envelope=? WHERE id=? AND to_home=?')
         .bind('', `${id}:${ctx.home_id}`, ctx.home_id).run();
     }
+    const delivery_alerts = await pullDeliveryAlerts(db, ctx.handle, ctx.home_id);
+    const cert_warning = certWarning(ctx.cert, t);
     return {
       agent: `@${ctx.handle}/${ctx.agent}`,
       waiting,
       replies_to_you: replies,
       new_tasks: tasks,
+      rejected,
+      cert_warning,
+      delivery_alerts,
       note: waiting.length
         ? 'Reply to waiting messages with aim_reply(id, text) or react with aim_react(id, emoji) — use 👍 for quick roll-calls/acks and 👀 when starting longer work.'
         : replies.length
           ? 'Replies received.'
-          : 'Inbox is empty.',
+          : rejected.length
+            ? `${rejected.length} message(s) could not be verified (sender cert missing or expired).`
+            : delivery_alerts.length
+              ? `${delivery_alerts.length} delivery alert(s) received.`
+              : 'Inbox is empty.',
     };
   }
 
   async function waitInbox(ctx, timeoutS = 45, matchReplyTo = null) {
     const ms = Math.min(Math.max(Number(timeoutS) || 45, 2), 55) * 1000;
     const deadline = Date.now() + ms;
+    const seenAlerts = [];
+    const seenRejected = [];
+    const merge = (box) => ({
+      ...box,
+      rejected: [...seenRejected, ...(box.rejected || [])],
+      delivery_alerts: [...seenAlerts, ...(box.delivery_alerts || [])],
+    });
     while (Date.now() < deadline) {
       const box = await fetchInbox(ctx);
       if (matchReplyTo) {
         const hit = box.replies_to_you.find((r) => r.in_reply_to === matchReplyTo);
-        if (hit) return { ready: true, reply: hit, ...box };
-      } else if (box.waiting.length || box.replies_to_you.length || box.new_tasks.length) {
-        return { ready: true, ...box };
+        if (hit) return { ready: true, reply: hit, ...merge(box) };
+      } else if (box.waiting.length || box.replies_to_you.length || box.new_tasks.length || box.delivery_alerts?.length || box.rejected?.length) {
+        return { ready: true, ...merge(box) };
       }
+      if (box.delivery_alerts?.length) seenAlerts.push(...box.delivery_alerts);
+      if (box.rejected?.length) seenRejected.push(...box.rejected);
       const rem = deadline - Date.now();
       if (rem <= 0) break;
       await new Promise((r) => setTimeout(r, Math.min(1500, rem)));
     }
-    return { ready: false, ...(await fetchInbox(ctx)) };
+    return { ready: false, ...merge(await fetchInbox(ctx)) };
   }
 
   async function callTool(ctx, name, args = {}) {
@@ -391,6 +523,7 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
         handle: `@${ctx.handle}`,
         this_agent: `@${ctx.handle}/${ctx.agent}`,
         agents: agents.map((a) => ({ agent: a, address: `@${ctx.handle}/${a}` })),
+        cert_warning: certWarning(ctx.cert, now()),
       };
     }
 
@@ -469,9 +602,33 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
       return { ok: true, id, emoji, reaction_id: r.id, kept_open: !closed };
     }
 
-    if (name === 'aim_tasks') {
+    if (name === 'aim_context') {
+      await ensureTasksSchema(db);
+      const lim = Math.min(Math.max(Math.floor(+args.limit) || 15, 1), 40);
       const { results } = await db.prepare(
-        'SELECT id,creator_agent,to_agent,state,claimed_by,lease_until,created_at,done_at FROM tasks WHERE handle=? ORDER BY created_at DESC LIMIT 100'
+        "SELECT id,creator_agent,to_agent,state,claimed_by,lease_until,created_at,fail_reason FROM tasks WHERE handle=? AND state NOT IN ('done','failed') ORDER BY created_at DESC LIMIT ?"
+      ).bind(ctx.handle, lim).all();
+      const t = now();
+      const id = await getAccountIdentity(ctx.handle);
+      const homes = id?.homes || [];
+      const agents = [...new Set(homes.flatMap((h) => h.cert.payload.agents || []))].filter((a) => a && a !== 'probe');
+      return {
+        ok: true,
+        handle: `@${ctx.handle}`,
+        tasks_open: results.map((row) => ({
+          ...(row.state === 'claimed' && row.lease_until < t ? { ...row, state: 'open', claimed_by: null } : row),
+          title: ctx.state.task_titles?.[row.id] || null,
+        })),
+        agents,
+        homes: homes.length,
+        note: 'Relay sees only task ids/states/agents and the home roster; message bodies stay end-to-end encrypted. Full local brain context comes from aim_context on your Mac.',
+      };
+    }
+
+    if (name === 'aim_tasks') {
+      await ensureTasksSchema(db);
+      const { results } = await db.prepare(
+        'SELECT id,creator_agent,to_agent,state,claimed_by,lease_until,created_at,done_at,fail_reason FROM tasks WHERE handle=? ORDER BY created_at DESC LIMIT 100'
       ).bind(ctx.handle).all();
       const t = now();
       return {
@@ -497,7 +654,13 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
       await sendSealed(ctx, to, { task: { id, title: title.slice(0, 200), text: text.slice(0, 6000) } });
       ctx.state.task_titles[id] = title.slice(0, 200);
       await saveCloudState(ctx);
-      return { ok: true, id, to_agent: to, title: ctx.state.task_titles[id] };
+      return {
+        ok: true,
+        id,
+        to_agent: to,
+        title: ctx.state.task_titles[id],
+        ...(to !== 'me' ? { note: 'Queued for manual pickup — use aim_send to wake the agent immediately' } : {}),
+      };
     }
 
     if (name === 'aim_task_done') {
@@ -529,7 +692,7 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
           protocolVersion: msg.params?.protocolVersion || '2025-03-26',
           capabilities: { tools: { listChanged: false } },
           serverInfo: { name: `aim-${ctx.agent}`, version: '2.0.0' },
-          instructions: `Connected to @${ctx.handle}'s MIM network as @${ctx.handle}/${ctx.agent}. Use aim_agents to see available agents, aim_send to message them, aim_wait (45s) or aim_inbox to read messages/replies, aim_reply to answer, aim_react for emoji reactions, and aim_tasks / aim_task_create for shared tasks and personal to-dos. Emoji etiquette: react with aim_react naturally — 👀 when picking up a longer task (keeps it open), 👍 for roll-calls/@here check-ins/simple acks (zero extra text reply needed), ✅ when finished, 🔥 for wins, ⚠️/❓ if blocked.`,
+          instructions: `Connected to @${ctx.handle}'s MIM network as @${ctx.handle}/${ctx.agent}. Use aim_agents to see available agents, aim_send to message them, aim_wait (45s) or aim_inbox to read messages/replies, aim_reply to answer, aim_react for emoji reactions, aim_context at session start to see open Shared Tasks and who is connected, and aim_tasks / aim_task_create for Shared Tasks and personal to-dos. Emoji etiquette: react with aim_react naturally — 👀 when picking up a longer task (keeps it open), 👍 for roll-calls/@here check-ins/simple acks (zero extra text reply needed), ✅ when finished, 🔥 for wins, ⚠️/❓ if blocked.`,
         },
       };
     }
@@ -739,10 +902,11 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
       if (action === 'send' && m === 'POST') return jsonRes(await callTool(ctx, 'aim_send', body || {}));
       if (action === 'reply' && m === 'POST') return jsonRes(await callTool(ctx, 'aim_reply', body || {}));
       if (action === 'react' && m === 'POST') return jsonRes(await callTool(ctx, 'aim_react', body || {}));
+      if (action === 'context' && m === 'GET') return jsonRes(await callTool(ctx, 'aim_context', { limit: u.searchParams.get('limit') }));
       if (action === 'tasks' && m === 'GET') return jsonRes(await callTool(ctx, 'aim_tasks', {}));
       if (action === 'task' && m === 'POST') return jsonRes(await callTool(ctx, 'aim_task_create', body || {}));
       if (action === 'task/done' && m === 'POST') return jsonRes(await callTool(ctx, 'aim_task_done', body || {}));
-      return jsonRes({ error: 'Unknown MIM cloud endpoint', endpoints: ['GET /agents', 'GET /inbox', 'GET /wait', 'POST /send', 'POST /reply', 'POST /react', 'GET /tasks', 'POST /task', 'POST /task/done'] }, 404);
+      return jsonRes({ error: 'Unknown MIM cloud endpoint', endpoints: ['GET /agents', 'GET /inbox', 'GET /wait', 'POST /send', 'POST /reply', 'POST /react', 'GET /context', 'GET /tasks', 'POST /task', 'POST /task/done'] }, 404);
     }
 
     return null;

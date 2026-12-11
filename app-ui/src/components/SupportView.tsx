@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, ReactElement } from 'react';
 import { Send } from 'lucide-react';
 import { Button } from '@/components/kit/button';
-import { ago, api, apiFailed, supportLabel } from '../types';
+import { ago, api, apiFailed, supportLabel, token } from '../types';
 import type { St } from '../types';
 import { SelectMenu } from './SelectMenu';
 
@@ -23,7 +23,16 @@ export function SupportView({ s, setMsg }: { s: St; setMsg: (m: string) => void 
     const r = await api<SupportState>('/api/support');
     if (r.http === 200 && !r.error) setData(r as unknown as SupportState);
   }
-  useEffect(() => { load(); const t = setInterval(load, 5000); return () => clearInterval(t); }, []);
+  useEffect(() => {
+    void load();
+    const t = setInterval(() => void load(), 30000);
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource('/api/stream?t=' + encodeURIComponent(token));
+      es.addEventListener('chat', () => void load());
+    } catch {}
+    return () => { clearInterval(t); es?.close(); };
+  }, []);
   useEffect(() => { const b = box.current; if (b) b.scrollTop = b.scrollHeight; }, [data?.messages?.length]);
 
   const me = '@' + s.handle + '/me';

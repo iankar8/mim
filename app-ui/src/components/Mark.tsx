@@ -1,7 +1,8 @@
+import { memo } from 'react';
 import type { ReactElement } from 'react';
 import { ag } from '../agents';
 
-export function Mark({ name, size = 28, busy = false }: { name: string; size?: number; busy?: boolean }): ReactElement {
+export const Mark = memo(function Mark({ name, size = 28, busy = false }: { name: string; size?: number; busy?: boolean }): ReactElement {
   const a = ag(name);
   const w = size * (a.customSvg === 'instinct' ? 0.68 : a.customSvg === 'opencode' ? 0.5 : 0.58);
   return (
@@ -31,9 +32,9 @@ export function Mark({ name, size = 28, busy = false }: { name: string; size?: n
       )}
     </span>
   );
-}
+});
 
-export function AimLogo({ live }: { live: boolean }): ReactElement {
+export const AimLogo = memo(function AimLogo({ live }: { live: boolean }): ReactElement {
   return (
     <svg className={'aimlogo' + (live ? ' live' : '')} viewBox="0 0 26 26" width="22" height="22" aria-label="MIM">
       <path d="M5.5 3.5h15A3.5 3.5 0 0 1 24 7v8a3.5 3.5 0 0 1-3.5 3.5H11l-5 4.2v-4.2h-.5A3.5 3.5 0 0 1 2 15V7a3.5 3.5 0 0 1 3.5-3.5Z" fill="currentColor" />
@@ -42,4 +43,4 @@ export function AimLogo({ live }: { live: boolean }): ReactElement {
       ))}
     </svg>
   );
-}
+});

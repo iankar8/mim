@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Dispatch, FormEvent, ReactElement, SetStateAction } from 'react';
-import { Check, ChevronRight, Pencil, Trash2 } from 'lucide-react';
+import { Check, ChevronRight, Clock, Pencil, Play, Trash2 } from 'lucide-react';
 import { Button } from '@/components/kit/button';
 import { ago, api, apiFailed } from '../types';
 import type { St, Task, ToastAction } from '../types';
@@ -36,6 +36,7 @@ export function TasksView({
   const [filter, setFilter] = useState<TaskFilter>('all');
   const [sortBy, setSortBy] = useState<TaskSort>('status');
   const [showDone, setShowDone] = useState(false);
+  const [runningNowId, setRunningNowId] = useState<string | null>(null);
 
   const cancelEditRef = useRef(false);
   const renameCommittedRef = useRef(false);
@@ -79,6 +80,13 @@ export function TasksView({
   }, []);
 
   const assignees = ['me', ...knownAgents(s)];
+  const codingAgent =
+    knownAgents(s).find((n) => /codex|claude|cursor|opencode|gemini/i.test(n)) ?? knownAgents(s)[0] ?? 'me';
+  const starters = [
+    { text: 'Review latest diff for edge cases', assignee: codingAgent },
+    { text: "Sync today's priorities across agents", assignee: 'me' },
+    { text: 'Hand off build summary for review', assignee: codingAgent },
+  ];
   const assigneeOptions = assignees.map((a) => ({
     value: a,
     label: a === 'me' ? 'For you' : `For ${ag(a).label}`,
@@ -102,6 +110,29 @@ export function TasksView({
       return { http: 0, ok: false, error: 'That did not go through.' };
     }
   };
+
+  async function runTaskNow(t: Task) {
+    if (runningNowId || t.id.startsWith('opt-')) return;
+    setRunningNowId(t.id);
+    setTasks((prev) => prev.map((item) => (item.id === t.id ? { ...item, defer: undefined } : item)));
+    try {
+      const r = await api<{ ok?: boolean; to_agent?: string }>('/api/task/run-now', { id: t.id });
+      if (apiFailed(r)) {
+        setTasks((prev) => prev.map((item) => (item.id === t.id ? { ...item, defer: t.defer } : item)));
+        showToast(r.error ?? 'Could not run task now.');
+      } else {
+        playSound('tap');
+        const target = r.to_agent || t.to_agent;
+        showToast(target && target !== 'me' ? `Sent to ${ag(target).label} now.` : 'Moved out of idle queue.');
+      }
+    } catch {
+      setTasks((prev) => prev.map((item) => (item.id === t.id ? { ...item, defer: t.defer } : item)));
+      showToast('Could not run task now.');
+    } finally {
+      setRunningNowId(null);
+      reload();
+    }
+  }
 
   async function toggleDone(t: Task) {
     if (t.id.startsWith('opt-')) return;
@@ -343,8 +374,26 @@ export function TasksView({
                       : 'open'}
               </>
             )}
+            {t.defer === 'idle' && !done && (
+              <span className="task-idle-badge" title="Queued to run automatically when Mac is idle on AC power">
+                <Clock size={10} aria-hidden />
+                Runs when idle
+              </span>
+            )}
           </span>
         </div>
+        {t.defer === 'idle' && !done && (
+          <button
+            type="button"
+            className="task-run-now"
+            disabled={isOptimistic || runningNowId === t.id}
+            onClick={() => void runTaskNow(t)}
+            title="Dispatch immediately instead of waiting for idle"
+          >
+            <Play size={11} aria-hidden />
+            <span>{runningNowId === t.id ? 'Running…' : 'Run now'}</span>
+          </button>
+        )}
         <div className="tact">
           <button
             type="button"
@@ -391,9 +440,25 @@ export function TasksView({
         </Button>
       </form>
       {tasks.length === 0 ? (
-        <p className="empty">
-          No tasks yet. Add a personal to-do above, or let your agents hand each other work.
-        </p>
+        <div className="empty">
+          <p>No tasks yet. Add a personal to-do above, or let your agents hand each other work.</p>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'center', marginTop: 10 }}>
+            {starters.map((st) => (
+              <Button
+                key={st.text}
+                size="sm"
+                variant="secondary"
+                type="button"
+                onClick={() => {
+                  setTitle(st.text);
+                  setAssignee(st.assignee);
+                }}
+              >
+                {st.text}
+              </Button>
+            ))}
+          </div>
+        </div>
       ) : (
         <>
           <div className="task-bar">

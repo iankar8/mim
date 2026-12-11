@@ -54,7 +54,7 @@ export function createThreads({dir,handle,onChange=()=>{}}){
       const allow=force||patch.force||patch.status==='failed'||patch.status==='held'||cur.status==='held'||cur.status==='failed'||(nextR!==undefined&&(curR===undefined||nextR>curR));
       if(allow){cur.status=patch.status;cur.status_at=patch.status_at||Date.now();changed=true;}
     }
-    for(const k of ['status_note','latency_ms','mode','retry_count','text','error_code','error_action','error_details','batch_id','batch_label','reactions','session_id','workdir']){
+    for(const k of ['status_note','latency_ms','mode','retry_count','text','error_code','error_action','error_details','batch_id','batch_label','reactions','session_id','workdir','file_path']){
       if(patch[k]!==undefined&&cur[k]!==patch[k]){cur[k]=patch[k];changed=true;}
     }
     return changed;
@@ -120,6 +120,7 @@ export function createThreads({dir,handle,onChange=()=>{}}){
       latency_ms:msg.latency_ms||undefined,
       mode:msg.mode||undefined,
       attachment:msg.attachment||undefined,
+      file_path:msg.file_path||undefined,
       batch_id:msg.batch_id||undefined,
       batch_label:msg.batch_label||undefined,
       reactions:Array.isArray(msg.reactions)?msg.reactions:undefined,
@@ -189,7 +190,7 @@ export function createThreads({dir,handle,onChange=()=>{}}){
       b.count++;
       if(m.at>=b.last_at){b.last_at=m.at;b.last_text=m.text;b.last_from=m.from;b.last_status=m.status;}
       if(m.status==='thinking'&&Date.now()-(m.status_at||m.at)<10*60e3){b.thinking=true;anyThinking=true;}
-      const readAt=reads[m.thread]||0;
+      const readAt=Math.max(reads[m.thread]||0,reads.all||0);
       if(m.from!==myMe&&m.at>readAt){b.unread++;totalUnread++;}
       if(!lastAll||m.at>=lastAll.at)lastAll=m;
     }

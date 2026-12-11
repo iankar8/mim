@@ -78,7 +78,20 @@ export interface Binding {
 export interface RecentSession {
   id: string;
   label: string;
+  folder?: string;
   updated_at: number;
+  workdir?: string;
+}
+
+export interface Suggestion {
+  id: string;
+  kind: 'send' | 'task' | 'task_idle' | 'retry' | 'nudge' | 'open_main' | 'rotate_codex' | 'open_session' | 'sync_pair' | 'collision';
+  title: string;
+  subtitle?: string;
+  agent?: string;
+  badge?: string;
+  source?: 'agent' | 'metadata';
+  priority?: number;
 }
 
 export interface Friend {
@@ -105,12 +118,6 @@ export interface ThreadSummary {
   last_text: string;
   last_from: string;
   last_status?: string;
-}
-
-export interface ThreadsState {
-  total_unread: number;
-  all: ThreadSummary;
-  threads: ThreadSummary[];
 }
 
 export interface ChatMsg {
@@ -146,6 +153,106 @@ export interface CloudAgent {
   prompt: string;
 }
 
+export interface ProjectArtifact {
+  name: string;
+  path: string;
+  size: number;
+  updated_at: string;
+}
+
+export interface ProjectCommit {
+  sha: string;
+  short_sha: string;
+  date: string;
+  author: string;
+  message: string;
+}
+
+export interface DynamicProjectSummary {
+  slug: string;
+  parent: string | null;
+  title: string;
+  emblem_shape?: string;
+  emblem_color?: string;
+  worktree_mode?: 'isolated' | 'direct' | string;
+  rules?: string[];
+  worker_sessions?: Record<string, string>;
+  ongoing: boolean;
+  decay_days: number | null;
+  target_date: string | null;
+  status: 'active' | 'paused' | 'archived' | string;
+  privacy: 'shared' | 'local_only';
+  agents: string[];
+  repos: string[];
+  updated_at: string;
+  bytes: number;
+  summary: string;
+  artifacts_count: number;
+  children_count: number;
+  last_synced_at: number | null;
+  last_synced_agents: string[];
+  last_commit: string | null;
+  stale: boolean;
+  stale_sources: string[];
+}
+
+export interface HarnessRunSummary {
+  id: string;
+  project_slug: string | null;
+  goal: string;
+  status: string;
+  builder: string | null;
+  reviewer: string | null;
+  recipe: string | null;
+  review_mode: string;
+  summary_note?: string | null;
+  session_id?: string | null;
+  updated_at: number;
+}
+
+export interface DynamicProjectDetail {
+  slug: string;
+  parent: string | null;
+  meta: {
+    slug: string;
+    parent?: string;
+    title: string;
+    emblem_shape?: string;
+    emblem_color?: string;
+    worktree_mode?: string;
+    ongoing?: boolean;
+    decay_days?: number;
+    target_date?: string;
+    status: string;
+    privacy: 'shared' | 'local_only';
+    agents: string[];
+    repos: string[];
+    updated_at: string;
+  };
+  markdown: string;
+  body: string;
+  rules?: string[];
+  worker_sessions?: Record<string, string>;
+  bytes: number;
+  parent_meta?: DynamicProjectDetail['meta'];
+  parent_markdown?: string;
+  children_summary?: {
+    slug: string;
+    title: string;
+    target_date: string | null;
+    updated_at: string;
+    summary: string;
+    agents: string[];
+  }[];
+  artifacts: ProjectArtifact[];
+  stale: boolean;
+  stale_sources: string[];
+  last_synced_at: number | null;
+  last_synced_agents: string[];
+  last_commit: string | null;
+  recent_commits?: ProjectCommit[];
+}
+
 export interface ExecPolicy {
   owner: 'full' | 'read_only';
   agents: 'full' | 'read_only';
@@ -171,8 +278,10 @@ export interface St {
   bindings?: Record<string, Binding | null>;
   thread_stats?: Record<string, ThreadStat | null>;
   mcp?: Record<string, boolean>;
+  playbook?: { enabled?: boolean; files?: Record<string, boolean> };
   cloud?: Record<string, CloudAgent>;
   unread_total?: number;
+  unread_by_thread?: Record<string, number>;
   working: { agent: string; task: string | null }[];
   recent: { t: string; id?: string; from?: string; to?: string; agent?: string; with?: string; outcome: string }[];
   can_manage_friends?: boolean;
@@ -216,6 +325,7 @@ export interface Task {
   done_at: number | null;
   title: string | null;
   lease_expired?: boolean;
+  defer?: 'idle';
 }
 
 export interface ToastAction {
@@ -313,6 +423,10 @@ export const OUTCOME_WORDS: Record<string, string> = {
   cloud_connected: 'Cloud agent connected',
   cloud_revoked: 'Cloud agent disconnected',
   exec_policy_updated: 'Agent permissions updated',
+  council_sent: 'Council sent',
+  council_tiebreak_sent: 'Council tiebreak sent',
+  task_run_now: 'Task dispatched now',
+  collision_sync_sent: 'Agents synced on shared repo',
 };
 
 export const TEST_AGENT_RE = /^(probe|odtest|outagetest|gtest)$/i;

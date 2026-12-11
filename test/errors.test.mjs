@@ -11,7 +11,7 @@ case "$FAKE_MODE" in
   ok) echo '{"is_error":false,"result":"hello","usage":{}}';;
 esac`);chmodSync(path.join(T,'bin','claude'),0o755);
 process.env.PATH=path.join(T,'bin')+':'+process.env.PATH;process.env.AIM_HOME_DIR=path.join(T,'home');process.env.AIM_AGENTS='claude';
-const {adapters,classifyAgentError,redactDetails,buildSigninCommand}=await import('../home/adapters.mjs');
+const {adapters,classifyAgentError,parseResetTime,redactDetails,buildSigninCommand,canaryInfo,markCanaryAlive}=await import('../home/adapters.mjs');
 const msg={own:true,from:{handle:'austin',agent:'codex'},text:'hi'};
 async function failWith(mode){process.env.FAKE_MODE=mode;try{await adapters.claude.run(msg);}catch(e){return e;}assert.fail('expected an error');}
 
@@ -28,9 +28,17 @@ test('Austin\'s not-signed-in output: plain copy, sign-in steps, no retry, no ra
 test('out of usage is not retried and offers Codex',async()=>{
   const c=classifyAgentError('claude',await failWith('usage'));
   assert.equal(c.code,'out_of_usage');assert.equal(c.retryable,false);assert.equal(c.action.label,'Use Codex instead');
-  for(const msg of ["You've reached your 5-hour limit","You're out of extra usage","Weekly limit reached","insufficient_quota"]){
+  for(const msg of ["You've reached your 5-hour limit","You're out of extra usage","Weekly limit reached","insufficient_quota","exit 1 You've hit your Fable limit · resets 2am (America/Chicago)","You've hit your Fable limit · resets 2am (America/Chicago). Switch to another model."]){
     assert.equal(classifyAgentError('claude',new Error(msg)).code,'out_of_usage',msg);
   }
+  markCanaryAlive('claude');
+  assert.ok(canaryInfo('claude')?.at>0,'markCanaryAlive refreshes cached canary timestamp');
+  // parseResetTime handles epoch, relative duration, and wall-clock reset times with IANA timezone
+  const now=Date.UTC(2026,11,1,6,0,0); // midnight America/Chicago (UTC-6)
+  const at2am=parseResetTime("You've hit your Fable limit · resets 2am (America/Chicago)",now);
+  assert.equal(at2am,now+2*3600e3);
+  assert.equal(parseResetTime('resets in 1h 30m',now),now+90*60e3);
+  assert.equal(parseResetTime('Claude AI usage limit reached|1895800000',now),1895800000*1000);
 });
 test('other classes',()=>{
   assert.equal(classifyAgentError('claude',new Error('{"is_error":true,"result":"Failed to authenticate: OAuth token revoked. Please run /login."}'.replace('Please run /login.','Refresh needed.'))).code,'not_signed_in');

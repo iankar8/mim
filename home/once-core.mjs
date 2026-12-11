@@ -1,7 +1,7 @@
 // One-shot MIM core for on-demand agents (Grok Bot): no long-running process. Each call connects, does one thing, saves state, returns JSON.
 // Used by `node aim2-home.mjs once ...` (oneshot.mjs) and by the MCP connector when no local home is running (tools.mjs fallback).
 import {readFileSync,writeFileSync,existsSync,mkdirSync,openSync,closeSync,unlinkSync,statSync,renameSync} from 'node:fs';import path from 'node:path';import {randomBytes} from 'node:crypto';
-import * as A from '../client/aim.mjs';import {Home} from '../client/home.mjs';import {getSecret,setSecret} from './keychain.mjs';import {wrap} from './adapters.mjs';
+import * as A from '../client/aim.mjs';import {Home} from '../client/home.mjs';import {getSecret,setSecret} from './keychain.mjs';import {wrap} from './adapters.mjs';import {httpFetch} from './net.mjs';
 const writeAtomic=(file,data)=>{const tmp=`${file}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;writeFileSync(tmp,data,{mode:0o600});renameSync(tmp,file);};
 export const USAGE='usage: once inbox | once reply <id> <text> | once send @<you>/<agent> <text> | once task create <to_agent|me> <title> [text] | once task list | once task claim|done|release <id>';
 export async function runOnce(cmd,args=[],opt={}){
@@ -13,12 +13,12 @@ export async function runOnce(cmd,args=[],opt={}){
   if(fd===undefined)return {error:'another MIM call is still running; try again in a minute',code:2};
   try{await A.ready;const sec=getSecret(NS);if(!sec?.home?.home_token)return {error:'this computer is not paired with MIM yet',code:2};
     let lastSavedSec=JSON.stringify(sec);
-    const home=new Home({relay:RELAY,state:sec.home,save:st=>{sec.home=st;const j=JSON.stringify(sec);if(j===lastSavedSec)return;try{setSecret(NS,sec);lastSavedSec=j;}catch(e){log({outcome:'state_save_failed',error:String(e.message).slice(0,200)});}}});
+    const home=new Home({relay:RELAY,state:sec.home,fetchImpl:httpFetch,save:st=>{sec.home=st;const j=JSON.stringify(sec);if(j===lastSavedSec)return;try{setSecret(NS,sec);lastSavedSec=j;}catch(e){log({outcome:'state_save_failed',error:String(e.message).slice(0,200)});}}});
     const pend=existsSync(PEND)?JSON.parse(readFileSync(PEND,'utf8')):{},savePend=()=>writeAtomic(PEND,JSON.stringify(pend));
     const repliedArr=existsSync(REP)?JSON.parse(readFileSync(REP,'utf8')):[],replied=new Set(Array.isArray(repliedArr)?repliedArr:[]);
     const saveReplied=()=>writeAtomic(REP,JSON.stringify([...replied].slice(-500)));
     const titles=()=>existsSync(TT)?JSON.parse(readFileSync(TT,'utf8')):{},[a,b,c,d]=args;
-    if(cmd==='inbox'){const {messages,rejected}=await home.inbox();const mine=[],replies=[],tasks=[],ackNow=[...rejected.map(r=>r.id)];
+    if(cmd==='inbox'){const {messages=[],rejected=[],cert_warning=null,delivery_alerts=[]}=await home.inbox();const mine=[],replies=[],tasks=[],ackNow=[...rejected.map(r=>r.id)];
       for(const m of messages){const own=m.from.handle===sec.handle;
         if(replied.has(m.id)){ackNow.push(m.id);continue;}
         if(m.body?.receipt||m.body?.reaction||m.body?._cc){ackNow.push(m.id);continue;}
@@ -32,7 +32,9 @@ export async function runOnce(cmd,args=[],opt={}){
         pend[m.id]={from:m.from,fetched_at:Date.now()};mine.push({id:m.id,from:'@'+m.from.handle+'/'+m.from.agent,prompt:wrap({own,from:m.from,text:String(m.body?.text??'').slice(0,8000)+note})});log({id:m.id,from:m.from.handle+'/'+m.from.agent,outcome:'fetched'});
         if(firstFetch&&m.from.agent==='me'){home.send(AGENT,m.from.handle,'me',{receipt:'thinking',for:m.id}).catch(()=>{});}}
       savePend();if(ackNow.length)await home.ack(ackNow);for(const r of rejected)log({id:r.id,outcome:'rejected',error:r.error});
-      return {waiting:mine,replies_to_you:replies,new_tasks:tasks,rejected:rejected.length,note:mine.length?'Answer each with: once reply <id> "<text>"':'Nothing waiting.'};}
+      if(cert_warning)log({outcome:'cert_warning',status:cert_warning.status,hours_left:cert_warning.hours_left});
+      for(const al of delivery_alerts)log({outcome:'delivery_alert',alert_id:al.id,kind:al.kind,msg_id:al.msg_id,task_id:al.task_id,to_agent:al.to_agent});
+      return {waiting:mine,replies_to_you:replies,new_tasks:tasks,rejected:rejected.length,...(cert_warning?{cert_warning}:{}),...(delivery_alerts.length?{delivery_alerts}:{}),note:mine.length?'Answer each with: once reply <id> "<text>"':'Nothing waiting.'};}
     if(cmd==='reply'){const p=pend[a];if(!p)return {error:'no fetched message with that id (run once inbox first)',code:2};
       const r=await home.send(AGENT,p.from.handle,p.from.agent,{text:String(b||'').slice(0,8000),in_reply_to:a});delete pend[a];savePend();replied.add(a);saveReplied();await home.ack([a]).catch(()=>{});log({id:a,outcome:'answered',reply_id:r.id});return {ok:true,reply_id:r.id};}
     if(cmd==='send'){const raw=String(a||'').trim();const full=/^@?([a-z0-9_]+)\/([a-z0-9_-]+)$/i.exec(raw);const short=!full&&/^@?([a-z0-9_]{2,20})$/i.exec(raw);
@@ -44,7 +46,7 @@ export async function runOnce(cmd,args=[],opt={}){
       if(op==='create'){const to=['me','you',sec.handle].includes(b)?'me':b,title=String(c||'').trim();if(!/^[a-z0-9_]{2,20}$/.test(to||'')||!title)return {error:'usage: once task create <to_agent> "<title>" ["<text>"]',code:2};
         const id='t_'+randomBytes(8).toString('hex');await home.api('/v2/task/create',{id,to_agent:to,creator_agent:AGENT});
         await home.send(AGENT,sec.handle,to,{task:{id,title:title.slice(0,200),text:String(d||'').slice(0,6000)}});if(to==='me')log({task_id:id,outcome:'owner_todo_created'});
-        const tt=titles();tt[id]=title.slice(0,200);writeAtomic(TT,JSON.stringify(tt));log({task_id:id,outcome:'task_created',to});return {ok:true,id,to_agent:to,title:tt[id]};}
+        const tt=titles();tt[id]=title.slice(0,200);writeAtomic(TT,JSON.stringify(tt));log({task_id:id,outcome:'task_created',to});return {ok:true,id,to_agent:to,title:tt[id],...(to!=='me'?{note:'Queued for manual pickup — use aim_send to wake the agent immediately'}:{})};}
       if(op==='list'){const r=await home.api('/v2/task/list',{});const tt=titles();return {tasks:(r.tasks||[]).map(t=>({...t,title:tt[t.id]||null}))};}
       if(['claim','done','release'].includes(op)){if(!/^t_[a-z0-9]{8,40}$/.test(b||''))return {error:'usage: once task '+op+' <task id>',code:2};
         if(op==='done'){const l=(await home.api('/v2/task/list',{})).tasks||[],t=l.find(x=>x.id===b);if(t&&t.state==='open')await home.api('/v2/task/claim',{id:b,agent:AGENT});}

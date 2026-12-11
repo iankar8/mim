@@ -1,8 +1,7 @@
 // MIM landscape window, wired to the local MIM home (/api/*). Theme follows macOS unless ?theme=light|dark.
-import '@fontsource-variable/geist';
 import '@/components/kit/arcana-foundation.css';
 import './landscape.css';
-import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, StrictMode, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { api, apiFailed, DARK_MOODS, friendsOn, navItems, qs, supportLabel, TEST_FRIEND_RE, token } from './types';
@@ -11,14 +10,15 @@ import { healthText } from './agents';
 import { closePanel, playSound, postNative } from './sounds';
 import { Sidebar } from './components/Sidebar';
 import { ActivityView } from './components/ActivityView';
-import { ApprovalsView } from './components/ApprovalsView';
-import { TasksView } from './components/TasksView';
-import { FriendsView } from './components/FriendsView';
-import { SupportView } from './components/SupportView';
-import { SettingsView } from './components/SettingsView';
 import { AppSkeleton } from './components/Skeleton';
-import { PillView } from './components/PillView';
-import { SpotlightView } from './components/SpotlightView';
+
+const ApprovalsView = lazy(() => import('./components/ApprovalsView').then((m) => ({ default: m.ApprovalsView })));
+const TasksView = lazy(() => import('./components/TasksView').then((m) => ({ default: m.TasksView })));
+const FriendsView = lazy(() => import('./components/FriendsView').then((m) => ({ default: m.FriendsView })));
+const SupportView = lazy(() => import('./components/SupportView').then((m) => ({ default: m.SupportView })));
+const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
+const PillView = lazy(() => import('./components/PillView').then((m) => ({ default: m.PillView })));
+const SpotlightView = lazy(() => import('./components/SpotlightView').then((m) => ({ default: m.SpotlightView })));
 
 const forced = qs.get('theme');
 
@@ -327,7 +327,7 @@ function App(): ReactElement {
       void loadMessages();
     };
     loadAll();
-    const fallback = setInterval(loadAll, 15000);
+    const fallback = setInterval(loadAll, 45000);
     let es: EventSource | null = null;
     try {
       es = new EventSource('/api/stream?t=' + encodeURIComponent(token));
@@ -344,6 +344,9 @@ function App(): ReactElement {
       es.addEventListener('tasks', () => {
         void loadTasks();
         void loadStatus();
+      });
+      es.addEventListener('suggestions', () => {
+        window.dispatchEvent(new CustomEvent('aim-suggestions-refresh'));
       });
     } catch {}
     return () => {
@@ -453,7 +456,7 @@ function App(): ReactElement {
 
   return (
     <div className="stage">
-      <GrainLayer />
+      {!qs.get('embedded') && <GrainLayer />}
       <div className="win" role="application" aria-label="MIM">
         <Sidebar
           handle={s.handle}
@@ -466,10 +469,12 @@ function App(): ReactElement {
           status={s}
           thinkingAgents={thinkingAgents}
           activeThread={activeThread}
-          onJumpToAgent={(agent) => {
-            setActiveThread((prev) => (activeTab === 'room' && prev === agent ? 'all' : agent));
+          onSelectFilter={(agent) => {
+            setActiveThread(agent);
             selectTab('room', false);
           }}
+          searchOpen={searchOpen}
+          onToggleSearch={() => setSearchOpen((v) => !v)}
           onOpenReport={openReport}
         />
         <section className="main">
@@ -521,6 +526,7 @@ function App(): ReactElement {
             </button>
           )}
           <div className={'pane' + (activeTab === 'room' ? ' flush' : '')} key={activeTab}>
+            <Suspense fallback={null}>
             {activeTab === 'friends' && friendsOn(s) && regularFriends.length === 0 && incoming.length === 0 && (
               <Tip tab={activeTab} statusForTip={s} hidden={!!dismissedTips[activeTab]} onDismiss={dismissTip} />
             )}
@@ -601,6 +607,7 @@ function App(): ReactElement {
                 runHealthCheck={runHealthCheck}
               />
             )}
+            </Suspense>
           </div>
           {toast && (
             <p className="toast" role="status">
@@ -632,9 +639,13 @@ if (qs.get('drop')) document.body.classList.add('drop');
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     {qs.get('view') === 'pill' ? (
-      <PillView />
+      <Suspense fallback={null}>
+        <PillView />
+      </Suspense>
     ) : qs.get('view') === 'spotlight' ? (
-      <SpotlightView />
+      <Suspense fallback={null}>
+        <SpotlightView />
+      </Suspense>
     ) : (
       <App />
     )}

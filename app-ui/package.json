@@ -1,10 +1,11 @@
 {
+  "type": "module",
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",
     "lucide-react": "^1.79.0",
+    "preact": "^11.2.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "simple-icons": "^16.38.1"
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^6.3.0",

@@ -1,0 +1,15 @@
+.cu-btn{--cu-h:2rem;position:relative;display:inline-flex;flex:none;align-items:center;justify-content:center;gap:.4375rem;height:var(--cu-h);padding:0 .75rem;border:0;border-radius:var(--ak-radius-control);background:transparent;color:var(--ak-ink);font:500 var(--ak-text)/1 inherit;letter-spacing:var(--ak-tracking);white-space:nowrap;cursor:pointer;transition:background-color var(--t),color var(--t),box-shadow var(--t),transform var(--t)}
+.cu-btn svg{flex:none}
+.cu-btn[data-size=sm]{--cu-h:1.75rem;padding:0 .625rem;font-size:var(--ak-text-small)}
+.cu-btn[data-variant=primary]{background:var(--ak-action);color:var(--ak-action-on);box-shadow:0 1px 2px oklch(var(--ak-shade)/.22)}
+.cu-btn[data-variant=secondary],.cu-btn[data-variant=danger]{background:var(--ak-panel);box-shadow:var(--ak-elev-control)}
+.cu-btn[data-variant=danger]{color:var(--ak-st-failed)}
+.cu-btn[data-variant=ghost]{color:var(--ak-ink-2)}
+.cu-btn:active{transform:translateY(1px)}
+.cu-btn[data-variant=primary]:active{box-shadow:none}
+.cu-btn:disabled{cursor:not-allowed;transform:none;opacity:.45}
+@media (hover:hover) and (pointer:fine){
+  .cu-btn[data-variant=primary]:hover:not(:disabled){background:color-mix(in oklab,var(--ak-action) 86%,var(--ak-panel))}
+  .cu-btn[data-variant=secondary]:hover:not(:disabled),.cu-btn[data-variant=danger]:hover:not(:disabled){background:var(--ak-sunken)}
+  .cu-btn[data-variant=ghost]:hover:not(:disabled){background:color-mix(in oklab,var(--ak-ink) 7%,transparent);color:var(--ak-ink)}
+}

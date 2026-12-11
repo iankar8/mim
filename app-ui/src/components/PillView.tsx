@@ -4,7 +4,7 @@ import { Check, Send, X } from 'lucide-react';
 import { Button } from '@/components/kit/button';
 import { StatusPill } from '@/components/kit/status-pill';
 import { DigitRoller } from '@/components/kit/digit-roller';
-import { api, apiFailed } from '../types';
+import { api, apiFailed, token } from '../types';
 import type { St } from '../types';
 import { ag } from '../agents';
 import { playSound } from '../sounds';
@@ -16,21 +16,32 @@ export function PillView(): ReactElement {
 
   useEffect(() => {
     const load = () =>
-      api<St>('/api/status')
+      api<St>('/api/tray')
         .then((v) => {
           if (v.http === 200) setS(v);
         })
         .catch(() => {});
     load();
-    const t = setInterval(load, 2000);
-    return () => clearInterval(t);
+    const t = setInterval(load, 20000);
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource('/api/stream?t=' + encodeURIComponent(token));
+      es.addEventListener('status', load);
+      es.addEventListener('held', load);
+    } catch {}
+    return () => {
+      clearInterval(t);
+      es?.close();
+    };
   }, []);
 
   if (!s) {
     return (
-      <div className="pill">
-        <span className="dot" />
-        <span className="ak-meta">MIM is starting…</span>
+      <div className="pill loading">
+        <div className="pl">
+          <span className="dot" />
+          <span className="ak-meta">MIM is starting…</span>
+        </div>
       </div>
     );
   }
@@ -71,7 +82,7 @@ export function PillView(): ReactElement {
   return (
     <div className={'pill' + (h ? ' has' : '')}>
       <div className="pl">
-        <span className={'dot' + (s.connected ? ' live' : '')} />
+        <span className={'dot' + (s.connected ? ' live' : ' off')} />
         <b>
           <DigitRoller value={remainingHeld.length} silent />
         </b>{' '}
@@ -83,7 +94,7 @@ export function PillView(): ReactElement {
         working
       </div>
       {h ? (
-        <div className="pi" key={h.id}>
+        <div className={'pi' + (h.flagged ? ' flag' : '')} key={h.id}>
           <div className="pt">
             {h.flagged && <StatusPill status="failed" label="Flagged" />}
             <strong>{out ? `Send to @${h.to}` : `@${h.from}`}</strong>

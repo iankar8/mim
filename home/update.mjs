@@ -7,13 +7,16 @@
 //    - fallback if staged >= 24h (e.g. Mac slept through the night) once user is idle >= 30 min and no agents are working
 //    - or immediately when the user clicks "Restart to update MIM"
 import {createPublicKey,verify,createHash} from 'node:crypto';
-import {writeFileSync,readFileSync,existsSync,mkdtempSync,mkdirSync,rmSync,renameSync,accessSync,constants} from 'node:fs';
+import {writeFileSync,readFileSync,existsSync,mkdirSync,rmSync,renameSync,accessSync,constants} from 'node:fs';
+import * as fsp from 'node:fs/promises';
 import {execFile,execFileSync} from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
 
 export const VERSION=process.env.AIM_BUILD||'dev';
 const PUB=createPublicKey({key:Buffer.from('MCowBQYDK2VwAyEAPtgz4G4WYInQRhxEtlYfhkditSnRP5oxpHTTBZIPYL0=','base64'),format:'der',type:'spki'});
+const execFileAsync=(cmd,args)=>new Promise((ok,no)=>execFile(cmd,args,(e,out)=>e?no(e):ok(out)));
+const readJsonSafe=f=>{try{return JSON.parse(readFileSync(f,'utf8'));}catch{return null;}};
 
 export function verifyManifest(m){const {sig,...rest}=m;const body=JSON.stringify(rest);return !!sig&&verify(null,Buffer.from(body),PUB,Buffer.from(sig,'base64'));}
 function isWritableDir(dir){try{accessSync(dir,constants.W_OK);return true;}catch{return false;}}
@@ -30,16 +33,13 @@ export function sanitizeAnnouncement(raw){
 }
 
 function loadAnnState(dataDir){
-  const f=path.join(dataDir,'seen-announcements.json');
-  if(!existsSync(f))return {seen:[],dismissed:[],active:null};
-  try{
-    const j=JSON.parse(readFileSync(f,'utf8'));
-    return {
-      seen:Array.isArray(j?.seen)?j.seen.filter(x=>typeof x==='string').slice(-50):[],
-      dismissed:Array.isArray(j?.dismissed)?j.dismissed.filter(x=>typeof x==='string').slice(-50):[],
-      active:sanitizeAnnouncement(j?.active),
-    };
-  }catch{return {seen:[],dismissed:[],active:null};}
+  const j=readJsonSafe(path.join(dataDir,'seen-announcements.json'));
+  if(!j)return {seen:[],dismissed:[],active:null};
+  return {
+    seen:Array.isArray(j.seen)?j.seen.filter(x=>typeof x==='string').slice(-50):[],
+    dismissed:Array.isArray(j.dismissed)?j.dismissed.filter(x=>typeof x==='string').slice(-50):[],
+    active:sanitizeAnnouncement(j.active),
+  };
 }
 
 function saveAnnState(dataDir,st){
@@ -89,15 +89,6 @@ export function dismissAnnouncement({id,dataDir,log=()=>{}}={}){
   return {ok:true,dismissed:target};
 }
 
-export function getSystemIdleSeconds(){
-  if(process.platform!=='darwin')return null;
-  try{
-    const out=execFileSync('/usr/sbin/ioreg',['-c','IOHIDSystem'],{encoding:'utf8',timeout:3000,stdio:['ignore','pipe','ignore']});
-    const m=/"HIDIdleTime"\s*=\s*(\d+)/.exec(out);
-    return m?Math.floor(Number(m[1])/1e9):null;
-  }catch{return null;}
-}
-
 export function getSystemIdleSecondsAsync(){
   if(process.platform!=='darwin')return Promise.resolve(null);
   return new Promise(res=>{
@@ -107,11 +98,6 @@ export function getSystemIdleSecondsAsync(){
       res(m?Math.floor(Number(m[1])/1e9):null);
     });
   });
-}
-
-export function isAppRunning(){
-  if(process.platform!=='darwin')return false;
-  try{execFileSync('pgrep',['-x','AIM'],{stdio:'ignore',timeout:2000});return true;}catch{return false;}
 }
 
 export function isAppRunningAsync(){
@@ -157,16 +143,12 @@ export function shouldAutoApply({
 
 export function getPendingUpdate(appDir,{currentVersion=VERSION}={}){
   const stagedRoot=path.join(appDir,'staged');
-  const metaPath=path.join(stagedRoot,'pending.json');
-  if(!existsSync(metaPath))return null;
-  try{
-    const meta=JSON.parse(readFileSync(metaPath,'utf8'));
-    if(!meta?.version)return null;
-    const payloadDir=path.join(stagedRoot,String(meta.version));
-    if(!existsSync(path.join(payloadDir,'aim2-home.mjs'))){rmSync(stagedRoot,{recursive:true,force:true});return null;}
-    if(currentVersion!=='dev'&&meta.version<=currentVersion){rmSync(stagedRoot,{recursive:true,force:true});return null;}
-    return {version:String(meta.version),note:String(meta.note||''),sha256:String(meta.sha256||''),staged_at:Number(meta.staged_at)||0};
-  }catch{return null;}
+  const meta=readJsonSafe(path.join(stagedRoot,'pending.json'));
+  if(!meta?.version)return null;
+  const payloadDir=path.join(stagedRoot,String(meta.version));
+  if(!existsSync(path.join(payloadDir,'aim2-home.mjs'))){rmSync(stagedRoot,{recursive:true,force:true});return null;}
+  if(currentVersion!=='dev'&&meta.version<=currentVersion){rmSync(stagedRoot,{recursive:true,force:true});return null;}
+  return {version:String(meta.version),note:String(meta.note||''),sha256:String(meta.sha256||''),staged_at:Number(meta.staged_at)||0};
 }
 
 export function installAppBundle(extractedDir,{targetPath,relaunch=process.env.AIM_NO_RELAUNCH!=='1',background=true,log=()=>{}}={}){
@@ -244,26 +226,26 @@ export async function stageUpdate({relay,appDir,log=()=>{},ready=()=>true,fetchI
   if(!res.ok){log({outcome:'update_download_failed',version:m.version,status:res.status});return {bad:true,announcement};}
   const buf=Buffer.from(await res.arrayBuffer());
   if(createHash('sha256').update(buf).digest('hex')!==m.sha256){log({outcome:'update_bad_checksum',version:m.version});return {bad:true,announcement};}
-  const t=mkdtempSync(path.join(os.tmpdir(),'aimu-')),f=path.join(t,'p.tgz');
+  const t=await fsp.mkdtemp(path.join(os.tmpdir(),'aimu-')),f=path.join(t,'p.tgz');
   try{
-    writeFileSync(f,buf);
-    const x=path.join(t,'x');mkdirSync(x);
-    execFileSync('tar',['-xzf',f,'-C',x]);
+    await fsp.writeFile(f,buf);
+    const x=path.join(t,'x');await fsp.mkdir(x);
+    await execFileAsync('tar',['-xzf',f,'-C',x]);
     const stagedRoot=path.join(appDir,'staged');
     const dstDir=path.join(stagedRoot,m.version);
     const tmpDir=path.join(stagedRoot,`.tmp.${m.version}.${process.pid}`);
-    mkdirSync(stagedRoot,{recursive:true});
-    rmSync(tmpDir,{recursive:true,force:true});
-    rmSync(dstDir,{recursive:true,force:true});
-    execFileSync('ditto',[x,tmpDir]);
-    renameSync(tmpDir,dstDir);
+    await fsp.mkdir(stagedRoot,{recursive:true});
+    await fsp.rm(tmpDir,{recursive:true,force:true});
+    await fsp.rm(dstDir,{recursive:true,force:true});
+    await execFileAsync('ditto',[x,tmpDir]);
+    await fsp.rename(tmpDir,dstDir);
     const pending={version:m.version,note:String(m.note||''),sha256:m.sha256,staged_at:Date.now()};
     const tmpMeta=path.join(stagedRoot,`pending.json.tmp.${process.pid}`);
-    writeFileSync(tmpMeta,JSON.stringify(pending,null,1),{mode:0o600});
-    renameSync(tmpMeta,path.join(stagedRoot,'pending.json'));
+    await fsp.writeFile(tmpMeta,JSON.stringify(pending,null,1),{mode:0o600});
+    await fsp.rename(tmpMeta,path.join(stagedRoot,'pending.json'));
     log({outcome:'update_staged',from:currentVersion,to:m.version});
     return {staged:m.version,pending,announcement};
-  }finally{rmSync(t,{recursive:true,force:true});}
+  }finally{await fsp.rm(t,{recursive:true,force:true}).catch(()=>{});}
 }
 
 export async function checkUpdate(opts){return stageUpdate(opts);}

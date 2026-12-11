@@ -117,56 +117,14 @@ export function resetHotkey(): void {
 }
 
 /** Map DOM KeyboardEvent.code (US ANSI) to macOS Carbon kVK_* virtual keyCode. */
-export const CODE_TO_VK: Record<string, [number, string]> = {
-  KeyA: [0x00, 'A'],
-  KeyS: [0x01, 'S'],
-  KeyD: [0x02, 'D'],
-  KeyF: [0x03, 'F'],
-  KeyH: [0x04, 'H'],
-  KeyG: [0x05, 'G'],
-  KeyZ: [0x06, 'Z'],
-  KeyX: [0x07, 'X'],
-  KeyC: [0x08, 'C'],
-  KeyV: [0x09, 'V'],
-  KeyB: [0x0b, 'B'],
-  KeyQ: [0x0c, 'Q'],
-  KeyW: [0x0d, 'W'],
-  KeyE: [0x0e, 'E'],
-  KeyR: [0x0f, 'R'],
-  KeyY: [0x10, 'Y'],
-  KeyT: [0x11, 'T'],
-  Digit1: [0x12, '1'],
-  Digit2: [0x13, '2'],
-  Digit3: [0x14, '3'],
-  Digit4: [0x15, '4'],
-  Digit6: [0x16, '6'],
-  Digit5: [0x17, '5'],
-  Equal: [0x18, '='],
-  Digit9: [0x19, '9'],
-  Digit7: [0x1a, '7'],
-  Minus: [0x1b, '-'],
-  Digit8: [0x1c, '8'],
-  Digit0: [0x1d, '0'],
-  BracketRight: [0x1e, ']'],
-  KeyO: [0x1f, 'O'],
-  KeyU: [0x20, 'U'],
-  BracketLeft: [0x21, '['],
-  KeyI: [0x22, 'I'],
-  KeyP: [0x23, 'P'],
-  KeyL: [0x25, 'L'],
-  KeyJ: [0x26, 'J'],
-  Quote: [0x27, "'"],
-  KeyK: [0x28, 'K'],
-  Semicolon: [0x29, ';'],
-  Backslash: [0x2a, '\\'],
-  Comma: [0x2b, ','],
-  Slash: [0x2c, '/'],
-  KeyN: [0x2d, 'N'],
-  KeyM: [0x2e, 'M'],
-  Period: [0x2f, '.'],
-  Backquote: [0x32, '`'],
-  Space: [0x31, 'Space'],
-};
+export const CODE_TO_VK: Record<string, [number, string]> = Object.fromEntries(
+  'KeyA:0:A,KeyS:1:S,KeyD:2:D,KeyF:3:F,KeyH:4:H,KeyG:5:G,KeyZ:6:Z,KeyX:7:X,KeyC:8:C,KeyV:9:V,KeyB:11:B,KeyQ:12:Q,KeyW:13:W,KeyE:14:E,KeyR:15:R,KeyY:16:Y,KeyT:17:T,Digit1:18:1,Digit2:19:2,Digit3:20:3,Digit4:21:4,Digit6:22:6,Digit5:23:5,Equal:24:=,Digit9:25:9,Digit7:26:7,Minus:27:-,Digit8:28:8,Digit0:29:0,BracketRight:30:],KeyO:31:O,KeyU:32:U,BracketLeft:33:[,KeyI:34:I,KeyP:35:P,KeyL:37:L,KeyJ:38:J,Quote:39:\',KeyK:40:K,Semicolon:41:;,Backslash:42:\\,Comma:43:,,Slash:44:/,KeyN:45:N,KeyM:46:M,Period:47:.,Backquote:50:`,Space:49:Space'
+    .split(/,(?=[A-Z])/)
+    .map((e) => {
+      const i = e.indexOf(':'), j = e.indexOf(':', i + 1);
+      return [e.slice(0, i), [+e.slice(i + 1, j), e.slice(j + 1)]];
+    }),
+);
 
 /** Convert a keydown event into a HotkeySpec. Requires at least one primary modifier (⌘/⌃/⌥) + non-modifier key. */
 export function hotkeyFromKeyboardEvent(e: KeyboardEvent): HotkeySpec | null {

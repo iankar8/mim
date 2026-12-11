@@ -45,7 +45,18 @@ function App() {
   const [s, setS] = useState<Status | null>(null);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
-  useEffect(() => { const load = () => api('/api/status').then(v => { setS(v); setErr(''); }).catch(() => setErr('MIM home is not running.')); load(); const t = setInterval(load, 2500); return () => clearInterval(t); }, []);
+  useEffect(() => {
+    const load = () => api('/api/status').then(v => { setS(v); setErr(''); }).catch(() => setErr('MIM home is not running.'));
+    load();
+    const t = setInterval(load, 30000);
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource('/api/stream?t=' + encodeURIComponent(token));
+      es.addEventListener('status', load);
+      es.addEventListener('held', load);
+    } catch {}
+    return () => { clearInterval(t); es?.close(); };
+  }, []);
   async function decide(id: string, verdict: 'approve' | 'decline') { setBusy(id + verdict); await api('/api/decide', { id, verdict }); setBusy(null); }
   if (err) return <main><Card raised><CardHeader label="MIM" title="Not running" /><CardRow><p>{err} Start it with <code>aim2 start</code>.</p></CardRow></Card></main>;
   if (!s) return <main><p className="ak-meta">Loading…</p></main>;

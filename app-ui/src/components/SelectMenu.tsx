@@ -5,6 +5,7 @@ import { Check, ChevronDown } from 'lucide-react';
 export interface SelectOption<T extends string = string> {
   value: T;
   label: string;
+  sublabel?: string;
   icon?: ReactNode;
 }
 
@@ -161,7 +162,10 @@ export function SelectMenu<T extends string = string>({
               onClick={() => selectIndex(i)}
             >
               {opt.icon}
-              <span>{opt.label}</span>
+              <span className="select-opt-text">
+                <span className="select-opt-label">{opt.label}</span>
+                {opt.sublabel && <span className="select-opt-sub">{opt.sublabel}</span>}
+              </span>
               {opt.value === value && <Check size={12} className="select-check" aria-hidden />}
             </button>
           ))}

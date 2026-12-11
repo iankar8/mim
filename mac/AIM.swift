@@ -1,4 +1,5 @@
 import Cocoa
+import CoreImage
 import WebKit
 import UserNotifications
 import Carbon
@@ -50,13 +51,29 @@ final class VibrancyContainerView: NSVisualEffectView {
 // Native Apple Liquid Glass surface on macOS 26+ (Tahoe) with crisp continuous-curve hudWindow vibrancy fallback on older macOS.
 func makeGlassSurface(frame: NSRect, cornerRadius: CGFloat, fallbackMaterial: NSVisualEffectView.Material = .hudWindow) -> (host: NSView, content: NSView) {
   if #available(macOS 26.0, *) {
-    let glass = NSGlassEffectView(frame: frame)
+    // Wrap NSGlassEffectView inside a transparent container and clip its contentView layer so
+    // borderless NSPanels + WKWebView never render a square black backdrop box on macOS 26 Tahoe.
+    let root = NSView(frame: frame)
+    root.wantsLayer = true
+    root.layer?.backgroundColor = NSColor.clear.cgColor
+    let glass = NSGlassEffectView(frame: root.bounds)
+    glass.autoresizingMask = [.width, .height]
     glass.style = .regular
     glass.cornerRadius = cornerRadius
+    glass.wantsLayer = true
+    glass.layer?.cornerRadius = cornerRadius
+    glass.layer?.cornerCurve = .continuous
+    glass.layer?.masksToBounds = true
     let inner = NSView(frame: glass.bounds)
     inner.autoresizingMask = [.width, .height]
+    inner.wantsLayer = true
+    inner.layer?.cornerRadius = cornerRadius
+    inner.layer?.cornerCurve = .continuous
+    inner.layer?.masksToBounds = true
+    inner.layer?.backgroundColor = NSColor.clear.cgColor
     glass.contentView = inner
-    return (glass, inner)
+    root.addSubview(glass)
+    return (root, inner)
   }
   let fx = VibrancyContainerView(frame: frame, material: fallbackMaterial, cornerRadius: cornerRadius)
   return (fx, fx)
@@ -64,11 +81,16 @@ func makeGlassSurface(frame: NSRect, cornerRadius: CGFloat, fallbackMaterial: NS
 
 func updateGlassCornerRadius(_ host: NSView?, to radius: CGFloat) {
   guard let host else { return }
-  if #available(macOS 26.0, *), let glass = host as? NSGlassEffectView {
-    glass.cornerRadius = radius
-  } else {
-    host.layer?.cornerRadius = radius
+  if #available(macOS 26.0, *) {
+    let glass = (host as? NSGlassEffectView) ?? host.subviews.compactMap({ $0 as? NSGlassEffectView }).first
+    if let glass {
+      glass.cornerRadius = radius
+      glass.layer?.cornerRadius = radius
+      glass.contentView?.layer?.cornerRadius = radius
+      return
+    }
   }
+  host.layer?.cornerRadius = radius
 }
 
 final class WeakScriptHandler: NSObject, WKScriptMessageHandler {
@@ -140,17 +162,29 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
 
   private let formView = NSView()
   private let chipsStack = NSStackView()
+  private let handleHintLabel = NSTextField(labelWithString: "your name on MIM")
   private let handleField = NSTextField()
   private let handlePreviewLabel = NSTextField(labelWithString: "")
+  private let inviteHeader = NSTextField(labelWithString: "Invite code")
   private let inviteField = NSTextField()
+  private let mcpConsentCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+  private let mcpConsentLabel = NSTextField(wrappingLabelWithString: "")
+  private let playbookConsentCheck = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+  private let playbookConsentLabel = NSTextField(wrappingLabelWithString: "Auto-collaborate: let agents silently review diffs & share one to-do list (adds removable rule to CLAUDE.md / AGENTS.md)")
   private let bannerBox = NSView()
   private let bannerLabel = NSTextField(wrappingLabelWithString: "")
   private let submitBtn = NSButton(title: "Set up MIM", target: nil, action: nil)
+  private let modeToggleBtn = NSButton(title: "Already have a MIM account? Pair this Mac", target: nil, action: nil)
 
   private let progressView = NSView()
   private let progressSpinner = NSProgressIndicator()
   private let progressTitle = NSTextField(labelWithString: "")
-  private let progressSub = NSTextField(labelWithString: "This takes a few seconds.")
+  private let progressSub = NSTextField(wrappingLabelWithString: "This takes a few seconds.")
+  private let pairCodeLabel = NSTextField(labelWithString: "")
+  private let pairActionsStack = NSStackView()
+  private let pairCopyBtn = NSButton(title: "Copy code", target: nil, action: nil)
+  private let pairOpenWebBtn = NSButton(title: "Open MIM Cloud", target: nil, action: nil)
+  private let pairCancelBtn = NSButton(title: "Back", target: nil, action: nil)
 
   private var activePane: NSView?
   private var agents: [String] = []
@@ -158,6 +192,9 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
   private var didTrackFoundAfterInstall = false
   private var isSubmitting = false
   private var isProbing = false
+  private var pairMode = false
+  private var cancelPairing = false
+  private var activePairCode = ""
 
   init(app: App, preview: Bool, onSuccess: @escaping () -> Void, onQuit: @escaping () -> Void) {
     self.app = app
@@ -165,7 +202,7 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
     self.onSuccess = onSuccess
     self.onQuit = onQuit
 
-    let rect = NSRect(x: 0, y: 0, width: 440, height: 470)
+    let rect = NSRect(x: 0, y: 0, width: 440, height: 564)
     self.window = SetupWindow(contentRect: rect, styleMask: [.borderless], backing: .buffered, defer: false)
     self.container = VibrancyContainerView(frame: rect, material: .hudWindow, cornerRadius: 16)
     super.init()
@@ -400,11 +437,10 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
     handleHeader.font = .systemFont(ofSize: 12, weight: .medium)
     handleHeader.textColor = .labelColor
 
-    let handleHint = NSTextField(labelWithString: "your name on MIM")
-    handleHint.translatesAutoresizingMaskIntoConstraints = false
-    handleHint.font = .systemFont(ofSize: 11)
-    handleHint.textColor = .secondaryLabelColor
-    handleHint.alignment = .right
+    handleHintLabel.translatesAutoresizingMaskIntoConstraints = false
+    handleHintLabel.font = .systemFont(ofSize: 11)
+    handleHintLabel.textColor = .secondaryLabelColor
+    handleHintLabel.alignment = .right
 
     handleField.translatesAutoresizingMaskIntoConstraints = false
     handleField.placeholderString = "ian"
@@ -419,7 +455,6 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
     handlePreviewLabel.textColor = .tertiaryLabelColor
     handlePreviewLabel.lineBreakMode = .byTruncatingTail
 
-    let inviteHeader = NSTextField(labelWithString: "Invite code")
     inviteHeader.translatesAutoresizingMaskIntoConstraints = false
     inviteHeader.font = .systemFont(ofSize: 12, weight: .medium)
     inviteHeader.textColor = .labelColor
@@ -431,6 +466,11 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
     inviteField.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
     inviteField.usesSingleLineMode = true
     inviteField.delegate = self
+
+    configureConsent(mcpConsentCheck, label: mcpConsentLabel, state: .on)
+    configureConsent(playbookConsentCheck, label: playbookConsentLabel, state: .off)
+    mcpConsentLabel.stringValue = mcpConsentTitle(for: agents)
+    mcpConsentCheck.setAccessibilityLabel(mcpConsentLabel.stringValue)
 
     bannerBox.translatesAutoresizingMaskIntoConstraints = false
     bannerBox.wantsLayer = true
@@ -452,20 +492,31 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
     submitBtn.target = self
     submitBtn.action = #selector(submitPressed)
 
-    handleField.nextKeyView = inviteField
-    inviteField.nextKeyView = submitBtn
+    modeToggleBtn.translatesAutoresizingMaskIntoConstraints = false
+    modeToggleBtn.isBordered = false
+    modeToggleBtn.font = .systemFont(ofSize: 11.5, weight: .medium)
+    modeToggleBtn.contentTintColor = .secondaryLabelColor
+    modeToggleBtn.target = self
+    modeToggleBtn.action = #selector(togglePairMode)
+
+    handleField.nextKeyView = mcpConsentCheck
+    mcpConsentCheck.nextKeyView = playbookConsentCheck
+    playbookConsentCheck.nextKeyView = submitBtn
     submitBtn.nextKeyView = handleField
 
     formView.addSubview(detectedHeader)
     formView.addSubview(chipsStack)
     formView.addSubview(handleHeader)
-    formView.addSubview(handleHint)
+    formView.addSubview(handleHintLabel)
     formView.addSubview(handleField)
     formView.addSubview(handlePreviewLabel)
-    formView.addSubview(inviteHeader)
-    formView.addSubview(inviteField)
+    formView.addSubview(mcpConsentCheck)
+    formView.addSubview(mcpConsentLabel)
+    formView.addSubview(playbookConsentCheck)
+    formView.addSubview(playbookConsentLabel)
     formView.addSubview(bannerBox)
     formView.addSubview(submitBtn)
+    formView.addSubview(modeToggleBtn)
 
     NSLayoutConstraint.activate([
       detectedHeader.topAnchor.constraint(equalTo: formView.topAnchor),
@@ -477,8 +528,8 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
 
       handleHeader.topAnchor.constraint(equalTo: chipsStack.bottomAnchor, constant: 16),
       handleHeader.leadingAnchor.constraint(equalTo: formView.leadingAnchor),
-      handleHint.centerYAnchor.constraint(equalTo: handleHeader.centerYAnchor),
-      handleHint.trailingAnchor.constraint(equalTo: formView.trailingAnchor),
+      handleHintLabel.centerYAnchor.constraint(equalTo: handleHeader.centerYAnchor),
+      handleHintLabel.trailingAnchor.constraint(equalTo: formView.trailingAnchor),
 
       handleField.topAnchor.constraint(equalTo: handleHeader.bottomAnchor, constant: 5),
       handleField.leadingAnchor.constraint(equalTo: formView.leadingAnchor),
@@ -488,14 +539,20 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
       handlePreviewLabel.leadingAnchor.constraint(equalTo: formView.leadingAnchor, constant: 2),
       handlePreviewLabel.trailingAnchor.constraint(equalTo: formView.trailingAnchor),
 
-      inviteHeader.topAnchor.constraint(equalTo: handlePreviewLabel.bottomAnchor, constant: 12),
-      inviteHeader.leadingAnchor.constraint(equalTo: formView.leadingAnchor),
+      mcpConsentCheck.topAnchor.constraint(equalTo: handlePreviewLabel.bottomAnchor, constant: 14),
+      mcpConsentCheck.leadingAnchor.constraint(equalTo: formView.leadingAnchor),
+      mcpConsentLabel.topAnchor.constraint(equalTo: mcpConsentCheck.topAnchor, constant: 1),
+      mcpConsentLabel.leadingAnchor.constraint(equalTo: mcpConsentCheck.trailingAnchor, constant: 4),
+      mcpConsentLabel.trailingAnchor.constraint(equalTo: formView.trailingAnchor),
 
-      inviteField.topAnchor.constraint(equalTo: inviteHeader.bottomAnchor, constant: 5),
-      inviteField.leadingAnchor.constraint(equalTo: formView.leadingAnchor),
-      inviteField.trailingAnchor.constraint(equalTo: formView.trailingAnchor),
+      playbookConsentCheck.topAnchor.constraint(equalTo: mcpConsentLabel.bottomAnchor, constant: 8),
+      playbookConsentCheck.leadingAnchor.constraint(equalTo: formView.leadingAnchor),
+      playbookConsentLabel.topAnchor.constraint(equalTo: playbookConsentCheck.topAnchor, constant: 1),
+      playbookConsentLabel.leadingAnchor.constraint(equalTo: playbookConsentCheck.trailingAnchor, constant: 4),
+      playbookConsentLabel.trailingAnchor.constraint(equalTo: formView.trailingAnchor),
+      playbookConsentLabel.bottomAnchor.constraint(lessThanOrEqualTo: submitBtn.topAnchor, constant: -10),
 
-      bannerBox.topAnchor.constraint(equalTo: inviteField.bottomAnchor, constant: 12),
+      bannerBox.topAnchor.constraint(equalTo: playbookConsentLabel.bottomAnchor, constant: 10),
       bannerBox.leadingAnchor.constraint(equalTo: formView.leadingAnchor),
       bannerBox.trailingAnchor.constraint(equalTo: formView.trailingAnchor),
       bannerBox.bottomAnchor.constraint(lessThanOrEqualTo: submitBtn.topAnchor, constant: -10),
@@ -505,9 +562,12 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
       bannerLabel.leadingAnchor.constraint(equalTo: bannerBox.leadingAnchor, constant: 10),
       bannerLabel.trailingAnchor.constraint(equalTo: bannerBox.trailingAnchor, constant: -10),
 
-      submitBtn.bottomAnchor.constraint(equalTo: formView.bottomAnchor),
+      submitBtn.bottomAnchor.constraint(equalTo: modeToggleBtn.topAnchor, constant: -8),
       submitBtn.leadingAnchor.constraint(equalTo: formView.leadingAnchor),
-      submitBtn.trailingAnchor.constraint(equalTo: formView.trailingAnchor)
+      submitBtn.trailingAnchor.constraint(equalTo: formView.trailingAnchor),
+
+      modeToggleBtn.bottomAnchor.constraint(equalTo: formView.bottomAnchor),
+      modeToggleBtn.centerXAnchor.constraint(equalTo: formView.centerXAnchor)
     ])
 
     updateHandlePreview()
@@ -527,22 +587,64 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
     progressSub.font = .systemFont(ofSize: 12)
     progressSub.textColor = .secondaryLabelColor
     progressSub.alignment = .center
+    progressSub.maximumNumberOfLines = 3
+    progressSub.preferredMaxLayoutWidth = 360
+
+    pairCodeLabel.translatesAutoresizingMaskIntoConstraints = false
+    pairCodeLabel.font = .monospacedSystemFont(ofSize: 22, weight: .semibold)
+    pairCodeLabel.textColor = .labelColor
+    pairCodeLabel.alignment = .center
+    pairCodeLabel.isSelectable = true
+    pairCodeLabel.isHidden = true
+
+    pairCopyBtn.bezelStyle = .rounded
+    pairCopyBtn.controlSize = .regular
+    pairCopyBtn.target = self
+    pairCopyBtn.action = #selector(copyPairCodePressed)
+
+    pairOpenWebBtn.bezelStyle = .rounded
+    pairOpenWebBtn.controlSize = .regular
+    pairOpenWebBtn.target = self
+    pairOpenWebBtn.action = #selector(openCloudPressed)
+
+    pairCancelBtn.bezelStyle = .rounded
+    pairCancelBtn.controlSize = .regular
+    pairCancelBtn.target = self
+    pairCancelBtn.action = #selector(cancelPairPressed)
+
+    pairActionsStack.translatesAutoresizingMaskIntoConstraints = false
+    pairActionsStack.orientation = .horizontal
+    pairActionsStack.spacing = 8
+    pairActionsStack.alignment = .centerY
+    pairActionsStack.addArrangedSubview(pairCopyBtn)
+    pairActionsStack.addArrangedSubview(pairOpenWebBtn)
+    pairActionsStack.addArrangedSubview(pairCancelBtn)
+    pairActionsStack.isHidden = true
 
     progressView.addSubview(progressSpinner)
     progressView.addSubview(progressTitle)
     progressView.addSubview(progressSub)
+    progressView.addSubview(pairCodeLabel)
+    progressView.addSubview(pairActionsStack)
 
     NSLayoutConstraint.activate([
       progressSpinner.centerXAnchor.constraint(equalTo: progressView.centerXAnchor),
-      progressSpinner.centerYAnchor.constraint(equalTo: progressView.centerYAnchor, constant: -24),
+      progressSpinner.centerYAnchor.constraint(equalTo: progressView.centerYAnchor, constant: -52),
 
       progressTitle.topAnchor.constraint(equalTo: progressSpinner.bottomAnchor, constant: 14),
       progressTitle.leadingAnchor.constraint(equalTo: progressView.leadingAnchor),
       progressTitle.trailingAnchor.constraint(equalTo: progressView.trailingAnchor),
 
-      progressSub.topAnchor.constraint(equalTo: progressTitle.bottomAnchor, constant: 4),
+      progressSub.topAnchor.constraint(equalTo: progressTitle.bottomAnchor, constant: 6),
       progressSub.leadingAnchor.constraint(equalTo: progressView.leadingAnchor),
-      progressSub.trailingAnchor.constraint(equalTo: progressView.trailingAnchor)
+      progressSub.trailingAnchor.constraint(equalTo: progressView.trailingAnchor),
+
+      pairCodeLabel.topAnchor.constraint(equalTo: progressSub.bottomAnchor, constant: 14),
+      pairCodeLabel.leadingAnchor.constraint(equalTo: progressView.leadingAnchor),
+      pairCodeLabel.trailingAnchor.constraint(equalTo: progressView.trailingAnchor),
+
+      pairActionsStack.topAnchor.constraint(equalTo: pairCodeLabel.bottomAnchor, constant: 14),
+      pairActionsStack.centerXAnchor.constraint(equalTo: progressView.centerXAnchor)
     ])
   }
 
@@ -556,7 +658,49 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
     }
   }
 
+  private func configureConsent(_ check: NSButton, label: NSTextField, state: NSControl.StateValue) {
+    check.translatesAutoresizingMaskIntoConstraints = false
+    check.setButtonType(.switch)
+    check.controlSize = .small
+    check.state = state
+    check.setContentHuggingPriority(.required, for: .horizontal)
+    check.setContentCompressionResistancePriority(.required, for: .horizontal)
+    check.setAccessibilityLabel(label.stringValue)
+    label.translatesAutoresizingMaskIntoConstraints = false
+    label.font = .systemFont(ofSize: 11)
+    label.textColor = .secondaryLabelColor
+    label.preferredMaxLayoutWidth = 360
+    label.setContentCompressionResistancePriority(.required, for: .vertical)
+    label.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: check === mcpConsentCheck ? #selector(mcpConsentLabelClicked) : #selector(playbookConsentLabelClicked)))
+  }
+
+  @objc private func mcpConsentLabelClicked() {
+    guard mcpConsentCheck.isEnabled else { return }
+    mcpConsentCheck.state = mcpConsentCheck.state == .on ? .off : .on
+  }
+
+  @objc private func playbookConsentLabelClicked() {
+    guard playbookConsentCheck.isEnabled else { return }
+    playbookConsentCheck.state = playbookConsentCheck.state == .on ? .off : .on
+  }
+
+  // Lists the exact MCP config files MIM will add its "aim" entry to, for the agents detected on this Mac.
+  private func mcpConsentTitle(for agents: [String]) -> String {
+    let paths: [String: String] = [
+      "codex": "~/.codex/config.toml",
+      "claude": "~/.claude.json",
+      "opencode": "~/.config/opencode/opencode.json",
+      "agy": "~/.gemini/config/mcp_config.json"
+    ]
+    var files: [String] = []
+    for agent in agents { if let f = paths[agent], !files.contains(f) { files.append(f) } }
+    if files.isEmpty { return "Connect detected AI apps (adds an aim entry to their MCP config files)" }
+    return "Connect detected AI apps (writes aim entry to \(files.joined(separator: ", ")))"
+  }
+
   private func rebuildChips() {
+    mcpConsentLabel.stringValue = mcpConsentTitle(for: agents)
+    mcpConsentCheck.setAccessibilityLabel(mcpConsentLabel.stringValue)
     for v in chipsStack.arrangedSubviews {
       chipsStack.removeArrangedSubview(v)
       v.removeFromSuperview()
@@ -801,30 +945,72 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
     }
   }
 
+  @objc private func togglePairMode() {
+    pairMode.toggle()
+    inviteHeader.isHidden = pairMode
+    inviteField.isHidden = pairMode
+    handleHintLabel.stringValue = pairMode ? "your existing MIM handle" : "your name on MIM"
+    submitBtn.title = pairMode ? "Pair this Mac" : "Set up MIM"
+    modeToggleBtn.title = pairMode ? "New to MIM? Create an account" : "Already have a MIM account? Pair this Mac"
+    showBanner(nil)
+    window.makeFirstResponder(handleField)
+  }
+
+  @objc private func copyPairCodePressed() {
+    guard !activePairCode.isEmpty else { return }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(activePairCode, forType: .string)
+    pairCopyBtn.title = "Copied ✓"
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.pairCopyBtn.title = "Copy code" }
+  }
+
+  @objc private func openCloudPressed() {
+    guard let app, let url = URL(string: app.relay + "/app") else { return }
+    NSWorkspace.shared.open(url)
+  }
+
+  @objc private func cancelPairPressed() {
+    cancelPairing = true
+  }
+
+  private func extractCleanDaemonError(_ raw: String) -> String {
+    let redacted = raw.replacingOccurrences(of: "/Users/[^/\\s\"']+", with: "~", options: .regularExpression)
+    let lines = redacted.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    let skip = { (l: String) -> Bool in
+      l.hasPrefix("at ") || l.hasPrefix("Node.js v") || l.hasPrefix("file://") || l.hasPrefix("throw ") || l.hasPrefix("^")
+    }
+    if let hit = lines.first(where: { !skip($0) && ($0.contains("Error:") || $0.lowercased().contains("signup failed") || $0.lowercased().contains("no such handle") || $0.lowercased().contains("invite") || $0.lowercased().contains("taken") || $0.lowercased().contains("keychain")) }) {
+      return hit.replacingOccurrences(of: "^Error:\\s*", with: "", options: .regularExpression)
+    }
+    return lines.first(where: { !skip($0) }) ?? (lines.first ?? "")
+  }
+
   @objc private func submitPressed() {
     guard !isSubmitting, let app else { return }
     let handle = normalizedHandle(handleField.stringValue)
     let invite = inviteField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    let isPair = pairMode
     if handle.range(of: "^[a-z0-9_]{3,30}$", options: .regularExpression) == nil {
       showBanner("Handles are 3 to 30 lowercase letters, numbers or underscores.")
       window.makeFirstResponder(handleField)
       return
     }
-    let placeholderHandles: Set<String> = ["yourname", "username", "yourhandle", "handle", "example", "your_name", "myhandle", "placeholder"]
-    if placeholderHandles.contains(handle) {
-      showBanner("Pick your own handle — \"\(handle)\" is just an example.")
-      window.makeFirstResponder(handleField)
-      return
-    }
-    if invite.range(of: "^AIM-[A-Z0-9]{4}-[A-Z0-9]{4}$", options: .regularExpression) == nil {
-      showBanner("Invite codes look like AIM-XXXX-XXXX.")
-      window.makeFirstResponder(inviteField)
-      return
+    if !isPair {
+      let placeholderHandles: Set<String> = ["yourname", "username", "yourhandle", "handle", "example", "your_name", "myhandle", "placeholder"]
+      if placeholderHandles.contains(handle) {
+        showBanner("Pick your own handle — \"\(handle)\" is just an example.")
+        window.makeFirstResponder(handleField)
+        return
+      }
     }
 
     isSubmitting = true
+    cancelPairing = false
+    activePairCode = ""
+    pairCodeLabel.isHidden = true
+    pairActionsStack.isHidden = true
     showBanner(nil)
-    progressTitle.stringValue = "Creating @\(handle) and starting MIM…"
+    progressTitle.stringValue = isPair ? "Requesting pairing code for @\(handle)…" : "Creating @\(handle) and starting MIM…"
     progressSub.stringValue = "This takes a few seconds."
     progressSpinner.startAnimation(nil)
     showPane(progressView)
@@ -833,73 +1019,126 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
       DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) {
         self.isSubmitting = false
         self.progressSpinner.stopAnimation(nil)
-        self.showBanner("Preview mode — simulated setup for @\(handle) without saving.", error: false)
+        self.showBanner("Preview mode — simulated \(isPair ? "pairing" : "setup") for @\(handle) without saving.", error: false)
         self.showPane(self.formView)
       }
       return
     }
 
     let selectedAgents = agents
+    let autoMcp = mcpConsentCheck.state == .on
+    let autoPlaybook = playbookConsentCheck.state == .on
     DispatchQueue.global(qos: .userInitiated).async {
       app.track("setup_submitted")
       app.installPayload()
       try? app.fm.createDirectory(atPath: app.dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
       try? app.fm.removeItem(atPath: app.dataDir + "/api.json")
       try? app.fm.removeItem(atPath: app.dataDir + "/daemon.err")
-      let path = app.writeServicePlist(agents: selectedAgents, handle: handle, invite: invite)
+      try? app.fm.removeItem(atPath: app.dataDir + "/pairing-code.txt")
+      let path = app.writeServicePlist(agents: selectedAgents, handle: handle, invite: (isPair || invite.isEmpty) ? nil : invite, pairOnly: isPair, autoMcp: autoMcp, autoPlaybook: autoPlaybook)
       let uid = getuid()
+      let svcLabel = app.serviceLabel
       let nodeExists = app.fm.isExecutableFile(atPath: app.appDir + "/node")
-      _ = app.runToolOut("/bin/launchctl", ["bootout", "gui/\(uid)/com.aim2.home"])
+      _ = app.runToolOut("/bin/launchctl", ["bootout", "gui/\(uid)/\(svcLabel)"])
       _ = app.runToolOut("/bin/launchctl", ["bootout", "gui/\(uid)", path])
       Thread.sleep(forTimeInterval: 0.4)
-      _ = app.runToolOut("/bin/launchctl", ["enable", "gui/\(uid)/com.aim2.home"])
+      _ = app.runToolOut("/bin/launchctl", ["enable", "gui/\(uid)/\(svcLabel)"])
       var boot = app.runToolOut("/bin/launchctl", ["bootstrap", "gui/\(uid)", path])
       if boot.status != 0 {
         Thread.sleep(forTimeInterval: 0.8)
-        _ = app.runToolOut("/bin/launchctl", ["bootout", "gui/\(uid)/com.aim2.home"])
+        _ = app.runToolOut("/bin/launchctl", ["bootout", "gui/\(uid)/\(svcLabel)"])
         Thread.sleep(forTimeInterval: 0.4)
         boot = app.runToolOut("/bin/launchctl", ["bootstrap", "gui/\(uid)", path])
       }
-      _ = app.runToolOut("/bin/launchctl", ["kickstart", "-k", "gui/\(uid)/com.aim2.home"])
+      let kick = app.runToolOut("/bin/launchctl", ["kickstart", "-k", "gui/\(uid)/\(svcLabel)"])
       var ok = false
-      let deadline = Date().addingTimeInterval(40)
+      var shownPairCode = false
+      let deadline = Date().addingTimeInterval(isPair ? 300 : 40)
       while Date() < deadline {
+        if self.cancelPairing { break }
         if app.fm.fileExists(atPath: app.dataDir + "/api.json") { ok = true; break }
+        if isPair && !shownPairCode,
+           let rawCode = try? String(contentsOfFile: app.dataDir + "/pairing-code.txt", encoding: .utf8) {
+          let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
+          if !code.isEmpty {
+            shownPairCode = true
+            DispatchQueue.main.async {
+              self.activePairCode = code
+              self.progressTitle.stringValue = "Approve this code for @\(handle)"
+              self.progressSub.stringValue = "Open MIM Cloud (/app) → step 3, paste this code, and click Approve pairing."
+              self.pairCodeLabel.stringValue = code
+              self.pairCodeLabel.isHidden = false
+              self.pairActionsStack.isHidden = false
+            }
+          }
+        }
+        if isPair && !shownPairCode && Date().timeIntervalSince(deadline.addingTimeInterval(-300)) > 15 {
+          let rawErr = (try? String(contentsOfFile: app.dataDir + "/daemon.err", encoding: .utf8)) ?? ""
+          if !rawErr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { break }
+        }
         Thread.sleep(forTimeInterval: 0.25)
       }
       if ok {
-        _ = app.writeServicePlist(agents: selectedAgents)
+        _ = app.writeServicePlist(agents: selectedAgents, autoMcp: autoMcp, autoPlaybook: autoPlaybook)
+        try? app.fm.removeItem(atPath: app.dataDir + "/pairing-code.txt")
         app.fm.createFile(atPath: app.dataDir + "/secrets-installed", contents: nil)
-        app.write("setup done for @\(handle)")
+        app.write("setup done for @\(handle) (pair=\(isPair))")
         app.track("setup_done")
         DispatchQueue.main.async {
           self.isSubmitting = false
+          self.pairCodeLabel.isHidden = true
+          self.pairActionsStack.isHidden = true
           self.close()
           self.onSuccess()
         }
       } else {
-        let daemonErr = (try? String(contentsOfFile: app.dataDir + "/daemon.err", encoding: .utf8))?.split(separator: "\n").suffix(3).joined(separator: " ") ?? ""
+        let rawErr = (try? String(contentsOfFile: app.dataDir + "/daemon.err", encoding: .utf8)) ?? ""
+        let daemonErr = self.extractCleanDaemonError(rawErr)
         let diag: String
-        if !daemonErr.isEmpty {
+        if self.cancelPairing {
+          diag = ""
+        } else if !daemonErr.isEmpty {
           diag = daemonErr
         } else if !nodeExists {
           diag = "bundled node missing in ~/.aim2-app"
         } else if boot.status != 0 {
           let bOut = boot.out.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
           diag = "launchctl bootstrap exit \(boot.status)\(bOut.isEmpty ? "" : ": " + bOut)"
+        } else if kick.status != 0 {
+          let kOut = kick.out.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
+          diag = "launchctl kickstart exit \(kick.status)\(kOut.isEmpty ? "" : ": " + kOut)"
         } else {
-          diag = "did not start (no daemon.err after 40s)"
+          let pr = app.runToolOut("/bin/launchctl", ["print", "gui/\(uid)/\(svcLabel)"])
+          let summary = pr.out.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.hasPrefix("state =") || $0.hasPrefix("last exit code =") || $0.hasPrefix("runs =") }
+            .prefix(3).joined(separator: "; ")
+          diag = summary.isEmpty ? "did not start (no daemon.err after \(isPair ? "pair timeout" : "40s"))" : "did not start (\(summary))"
         }
-        _ = app.runToolOut("/bin/launchctl", ["bootout", "gui/\(uid)/com.aim2.home"])
+        _ = app.runToolOut("/bin/launchctl", ["bootout", "gui/\(uid)/\(svcLabel)"])
         try? app.fm.removeItem(atPath: path)
-        app.track("setup_failed", err: String(diag.suffix(120)))
-        let hint = (boot.status == 125 || boot.status == 5) ? " Check System Settings → Login Items & Extensions to allow MIM in the background." : ""
-        let note = "That didn't work: " + String(diag.prefix(200)) + hint
-        DispatchQueue.main.async {
-          self.isSubmitting = false
-          self.progressSpinner.stopAnimation(nil)
-          self.showBanner(note, error: true)
-          self.showPane(self.formView)
+        try? app.fm.removeItem(atPath: app.dataDir + "/pairing-code.txt")
+        if !self.cancelPairing {
+          let safeDiag = diag.replacingOccurrences(of: "/Users/[^/\\s\"']+", with: "~", options: .regularExpression)
+          app.track("setup_failed", err: String(safeDiag.prefix(120)))
+          let hint = (boot.status == 125 || boot.status == 5) ? " Check System Settings → Login Items & Extensions to allow MIM in the background." : ""
+          let note = "That didn't work: " + String(safeDiag.prefix(200)) + hint
+          DispatchQueue.main.async {
+            self.isSubmitting = false
+            self.progressSpinner.stopAnimation(nil)
+            self.pairCodeLabel.isHidden = true
+            self.pairActionsStack.isHidden = true
+            self.showBanner(note, error: true)
+            self.showPane(self.formView)
+          }
+        } else {
+          DispatchQueue.main.async {
+            self.isSubmitting = false
+            self.progressSpinner.stopAnimation(nil)
+            self.pairCodeLabel.isHidden = true
+            self.pairActionsStack.isHidden = true
+            self.showBanner(nil)
+            self.showPane(self.formView)
+          }
         }
       }
     }
@@ -911,10 +1150,48 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
   }
 }
 
+enum ToastSwipeTarget: Equatable {
+  case wholePanel
+  case topCard
+  case stackItem(Int)
+}
+
+enum ToastSwipeAxis: Equatable {
+  case undecided
+  case horizontal
+  case verticalUp
+}
+
 final class MicroToastView: NSView {
+  override var isFlipped: Bool { true }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
   var onClick: (() -> Void)?
+  var onClickPoint: ((NSPoint) -> Void)?
   var onHoverChange: ((Bool) -> Void)?
+  var resolveSwipeTarget: ((NSPoint) -> ToastSwipeTarget)?
+  var onSwipeBegan: ((ToastSwipeTarget) -> Void)?
+  var onSwipeChanged: ((ToastSwipeTarget, ToastSwipeAxis, CGFloat, Bool) -> Void)?
+  var onSwipeEnded: ((ToastSwipeTarget, ToastSwipeAxis, CGFloat, CGFloat, Bool) -> Void)?
+
   private var trackingArea: NSTrackingArea?
+  private var isHovering = false
+  private var pendingExit: DispatchWorkItem?
+
+  // Unified swipe/drag state for trackpad two-finger swipe + mouse click-drag.
+  private(set) var isSwiping = false
+  private var trackpadActive = false
+  private var mouseDownPending = false
+  private var mouseDragActive = false
+  private var mouseDownScreen: NSPoint = .zero
+  private var mouseDownLocal: NSPoint = .zero
+  private var swipeTarget: ToastSwipeTarget = .wholePanel
+  private var swipeAxis: ToastSwipeAxis = .undecided
+  private var accumX: CGFloat = 0
+  private var accumY: CGFloat = 0
+  private var currentOffset: CGFloat = 0
+  private var velocitySamples: [(t: TimeInterval, offset: CGFloat)] = []
+  private var trackpadWatchdog: DispatchWorkItem?
 
   override func updateTrackingAreas() {
     super.updateTrackingAreas()
@@ -923,13 +1200,293 @@ final class MicroToastView: NSView {
     addTrackingArea(ta)
     trackingArea = ta
   }
-  override func mouseEntered(with event: NSEvent) { NSCursor.pointingHand.set(); onHoverChange?(true) }
-  override func mouseExited(with event: NSEvent) { NSCursor.arrow.set(); onHoverChange?(false) }
-  override func mouseUp(with event: NSEvent) { onClick?() }
+
+  func seedHovering() {
+    isHovering = true
+    NSCursor.pointingHand.set()
+    scheduleExitCheck()
+  }
+
+  func resumeHoverCheck() {
+    if isHovering { scheduleExitCheck() }
+  }
+
+  override func mouseEntered(with event: NSEvent) {
+    pendingExit?.cancel()
+    pendingExit = nil
+    if !isSwiping { NSCursor.pointingHand.set() }
+    if !isHovering {
+      isHovering = true
+      onHoverChange?(true)
+    }
+  }
+
+  // Debounced exit: a panel resizing or sliding under the cursor can emit a false mouseExited.
+  override func mouseExited(with event: NSEvent) {
+    guard !isSwiping else { return }
+    scheduleExitCheck()
+  }
+
+  private func scheduleExitCheck() {
+    pendingExit?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.pendingExit = nil
+      guard self.isHovering, !self.isSwiping else { return }
+      if let w = self.window, w.isVisible, NSMouseInRect(NSEvent.mouseLocation, w.frame.insetBy(dx: -8, dy: -8), false) {
+        self.scheduleExitCheck()
+        return
+      }
+      NSCursor.arrow.set()
+      self.isHovering = false
+      self.onHoverChange?(false)
+    }
+    pendingExit = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
+  }
+
+  private func isInsideButton(_ pt: NSPoint) -> Bool {
+    guard let hit = hitTest(pt) else { return false }
+    var v: NSView? = hit
+    while let cur = v, cur !== self {
+      if cur is NSButton { return true }
+      v = cur.superview
+    }
+    return false
+  }
+
+  private func rubberBand(_ distance: CGFloat, limit: CGFloat) -> CGFloat {
+    guard distance > 0, limit > 0 else { return 0 }
+    return limit * (1.0 - exp(-distance / (limit * 2.4)))
+  }
+
+  private func recordVelocitySample(_ offset: CGFloat, at now: TimeInterval) {
+    velocitySamples.append((now, offset))
+    let cutoff = now - 0.085
+    if velocitySamples.count > 2 {
+      velocitySamples.removeAll { $0.t < cutoff }
+    }
+  }
+
+  private func computeVelocity() -> CGFloat {
+    guard let first = velocitySamples.first, let last = velocitySamples.last else { return 0 }
+    let dt = last.t - first.t
+    guard dt > 0.004 else { return 0 }
+    return (last.offset - first.offset) / CGFloat(dt)
+  }
+
+  private func beginSwipe(at localPoint: NSPoint) {
+    pendingExit?.cancel()
+    pendingExit = nil
+    isSwiping = true
+    swipeAxis = .undecided
+    accumX = 0
+    accumY = 0
+    currentOffset = 0
+    velocitySamples.removeAll()
+    swipeTarget = resolveSwipeTarget?(localPoint) ?? .wholePanel
+    onSwipeBegan?(swipeTarget)
+  }
+
+  private func updateSwipe(rawX: CGFloat, rawYUp: CGFloat, now: TimeInterval) {
+    if swipeAxis == .undecided {
+      let mag = hypot(rawX, rawYUp)
+      guard mag >= 8 else { return }
+      if rawYUp > abs(rawX) * 1.15 && rawYUp > 0 {
+        swipeAxis = .verticalUp
+        if swipeTarget != .wholePanel {
+          // Vertical tuck always moves the entire stack cleanly into the menu bar.
+          swipeTarget = .wholePanel
+          onSwipeBegan?(.wholePanel)
+        }
+      } else if rawYUp < -abs(rawX) * 1.25 {
+        // Gentle downward pull on a collapsed pill peeks/expands the stack instead of dismissing.
+        if !isHovering {
+          isHovering = true
+          onHoverChange?(true)
+        }
+        swipeAxis = .verticalUp
+        if swipeTarget != .wholePanel {
+          swipeTarget = .wholePanel
+          onSwipeBegan?(.wholePanel)
+        }
+      } else {
+        swipeAxis = .horizontal
+      }
+    }
+
+    let offset: CGFloat
+    let pastThreshold: Bool
+    switch swipeAxis {
+    case .horizontal:
+      offset = rawX >= 0 ? rawX : -rubberBand(-rawX, limit: 24)
+      pastThreshold = offset >= 72
+    case .verticalUp:
+      offset = rawYUp >= 0 ? min(82, rawYUp * 0.88) : -rubberBand(-rawYUp, limit: 16)
+      pastThreshold = offset >= 24
+    case .undecided:
+      return
+    }
+    currentOffset = offset
+    recordVelocitySample(offset, at: now)
+    onSwipeChanged?(swipeTarget, swipeAxis, offset, pastThreshold)
+  }
+
+  private func finishSwipe(cancelled: Bool) {
+    trackpadWatchdog?.cancel()
+    trackpadWatchdog = nil
+    guard isSwiping else { return }
+    isSwiping = false
+    let axis = swipeAxis
+    let target = swipeTarget
+    let offset = currentOffset
+    let velocity = computeVelocity()
+    let shouldCommit: Bool
+    if cancelled {
+      shouldCommit = false
+    } else if axis == .horizontal {
+      shouldCommit = offset >= 72 || (offset >= 22 && velocity >= 360)
+    } else if axis == .verticalUp {
+      shouldCommit = offset >= 24 || (offset >= 10 && velocity >= 300)
+    } else {
+      shouldCommit = false
+    }
+    velocitySamples.removeAll()
+    onSwipeEnded?(target, axis, offset, velocity, shouldCommit)
+  }
+
+  // Trackpad two-finger swipe (hover + push right or push up — no click required).
+  override func scrollWheel(with event: NSEvent) {
+    guard event.hasPreciseScrollingDeltas else {
+      super.scrollWheel(with: event)
+      return
+    }
+    // Ignore trailing inertia events once we already committed or snapped back.
+    if event.phase == [] && event.momentumPhase != [] {
+      return
+    }
+    let now = event.timestamp
+    if event.phase == .began || (!trackpadActive && event.phase == .changed) {
+      let pt = convert(event.locationInWindow, from: nil)
+      trackpadActive = true
+      beginSwipe(at: pt)
+    }
+    guard trackpadActive else { return }
+
+    if event.phase == .began || event.phase == .changed {
+      // Match physical finger push direction (left->right = +X, down->up = +Y) regardless of Natural Scrolling.
+      let fingerDX = event.isDirectionInvertedFromDevice ? -event.scrollingDeltaX : event.scrollingDeltaX
+      let fingerDYUp = event.isDirectionInvertedFromDevice ? -event.scrollingDeltaY : event.scrollingDeltaY
+      accumX += fingerDX
+      accumY += fingerDYUp
+      updateSwipe(rawX: accumX, rawYUp: accumY, now: now)
+
+      // Safety watchdog in case the trackpad stream drops without a terminal .ended event.
+      trackpadWatchdog?.cancel()
+      let wd = DispatchWorkItem { [weak self] in
+        guard let self, self.trackpadActive else { return }
+        self.trackpadActive = false
+        self.finishSwipe(cancelled: false)
+      }
+      trackpadWatchdog = wd
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: wd)
+    } else if event.phase == .ended || event.phase == .cancelled {
+      trackpadActive = false
+      finishSwipe(cancelled: event.phase == .cancelled)
+    }
+  }
+
+  // Mouse / trackpad click-and-drag with 6pt click-vs-drag disambiguation.
+  override func mouseDown(with event: NSEvent) {
+    let pt = convert(event.locationInWindow, from: nil)
+    if isInsideButton(pt) {
+      super.mouseDown(with: event)
+      return
+    }
+    mouseDownPending = true
+    mouseDragActive = false
+    mouseDownScreen = NSEvent.mouseLocation
+    mouseDownLocal = pt
+  }
+
+  override func mouseDragged(with event: NSEvent) {
+    guard mouseDownPending else { return }
+    let cur = NSEvent.mouseLocation
+    let dx = cur.x - mouseDownScreen.x
+    let dyUp = cur.y - mouseDownScreen.y
+    if !mouseDragActive {
+      guard hypot(dx, dyUp) >= 6 else { return }
+      mouseDragActive = true
+      NSCursor.closedHand.set()
+      beginSwipe(at: mouseDownLocal)
+    }
+    updateSwipe(rawX: dx, rawYUp: dyUp, now: event.timestamp)
+  }
+
+  override func mouseUp(with event: NSEvent) {
+    if mouseDragActive {
+      mouseDragActive = false
+      mouseDownPending = false
+      NSCursor.pointingHand.set()
+      finishSwipe(cancelled: false)
+      return
+    }
+    mouseDownPending = false
+    let pt = convert(event.locationInWindow, from: nil)
+    if isInsideButton(pt) { return }
+    if let onClickPoint {
+      onClickPoint(pt)
+    } else {
+      onClick?()
+    }
+  }
+}
+
+// Plain top-left-origin container used by the menu-bar toast.
+final class ToastStageView: NSView {
+  override var isFlipped: Bool { true }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+// Decorative 1px semantic "cue rim" drawn over the toast pill; never intercepts clicks.
+final class ToastRimView: NSView {
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+// One recent menu-bar notice, kept so the Sonner depth stack can show what came before.
+struct ToastRecord {
+  let noticeId: String?
+  let title: String
+  let body: String
+  let agent: String
+  let isAlert: Bool
+  let isSuggestion: Bool
+  let timeLabel: String
+  let at: Date
+  let action: [String: Any]?
+}
+
+// Refs + geometry for the active agent-disc toast so hover and swipes morph it cleanly.
+fileprivate struct DiscToastLayout {
+  let restWidth: CGFloat
+  let expandedWidth: CGFloat
+  let restCardHeight: CGFloat
+  let expandedCardHeight: CGFloat
+  weak var stage: MicroToastView?
+  weak var card: NSView?
+  weak var rim: NSView?
+  let stack: [NSView]        // glass pills, index 0 = most recent previous notice
+  let stackLabels: [NSView]
+  let expandedOnly: [NSView] // body, footer metadata, × dismiss
 }
 
 final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate, NSSoundDelegate {
   var onb: NSWindow?
+  var pairWin: NSWindow?
+  var pairURL: String = ""
+  var pairQrView: NSImageView?
+  var pairLinkField: NSTextField?
+  var pairCopyBtn: NSButton?
   var item: NSStatusItem!
   var win: NSWindow?
   var pill: NSPanel?
@@ -937,9 +1494,26 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
   var microToast: NSPanel?
   var microToastTimer: Timer?
   var microToastHovered = false
+  var microToastSwiping = false
+  var microToastAction: (() -> Void)?
   var microToastBurstAt: Double = 0
   var microToastBurstEmoji: String? = nil
   var microToastBurstSenders: [String] = []
+  var recentToasts: [ToastRecord] = []   // newest first, max 3, pruned after 30 min
+  var microToastExpanded = false
+  var activeToastTopY: CGFloat = 0           // locked top edge (r.minY - 8): expanding only grows downward
+  var activeToastAnchorMidX: CGFloat = 0
+  var activeToastScreenVF: NSRect = .zero
+  fileprivate var discToast: DiscToastLayout?
+  // Smart swipe session snapshot + adaptive focus-backoff state.
+  private var swipeBasePanelFrame: NSRect = .zero
+  private var swipeBaseCardFrame: NSRect = .zero
+  private var swipeBaseStackFrames: [NSRect] = []
+  private var swipeHasRunway = false
+  private var swipeWasPastThreshold = false
+  private var activeToastShownAt: Date = .distantPast
+  private var rapidDismissTimestamps: [Date] = []
+  private var toastFocusQuietUntil: Date = .distantPast
   var outside: Any?
   var setupCtrl: SetupWindowController?
   var isPreviewSetup = false
@@ -957,7 +1531,26 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
   var pendingUpdateVersion: String? = nil
   var notified = Set<String>()
   let started = Date().timeIntervalSince1970 - 5
-  let base = "http://127.0.0.1:47811"
+  let port: Int = {
+    if let e = ProcessInfo.processInfo.environment["AIM_PORT"], let v = Int(e), v > 0 { return v }
+    if let v = Bundle.main.infoDictionary?["MIMPort"] as? Int, v > 0 { return v }
+    if let s = Bundle.main.infoDictionary?["MIMPort"] as? String, let v = Int(s), v > 0 { return v }
+    return 47811
+  }()
+  let keyNs: String = {
+    if let e = ProcessInfo.processInfo.environment["AIM_KEY_NS"], !e.isEmpty { return e }
+    if let s = Bundle.main.infoDictionary?["MIMKeyNamespace"] as? String, !s.isEmpty { return s }
+    return "mac"
+  }()
+  let isStaging: Bool = {
+    if ProcessInfo.processInfo.environment["AIM_STAGING"] == "1" { return true }
+    if (Bundle.main.infoDictionary?["MIMStaging"] as? Bool) == true { return true }
+    if let bid = Bundle.main.bundleIdentifier, bid.hasSuffix(".staging") { return true }
+    return false
+  }()
+  var base: String { "http://127.0.0.1:\(port)" }
+  var serviceLabel: String { isStaging ? "com.aim2.home.staging" : "com.aim2.home" }
+  var appLabel: String { isStaging ? "MIM Staging" : "MIM" }
 
   static let vkToMenuKey: [Int: String] = [
     0x00: "a", 0x01: "s", 0x02: "d", 0x03: "f", 0x04: "h", 0x05: "g", 0x06: "z", 0x07: "x",
@@ -970,14 +1563,29 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
 
   // --- Standalone install (DMG): the app carries node + the MIM home and sets itself up. ---
   let home = NSHomeDirectory()
-  var appDir: String { home + "/.aim2-app" }
-  var dataDir: String { home + "/.aim2" }
+  var appDir: String {
+    if let e = ProcessInfo.processInfo.environment["AIM_APP_DIR"], !e.isEmpty { return e }
+    if let s = Bundle.main.infoDictionary?["MIMAppDir"] as? String, !s.isEmpty {
+      return s.hasPrefix("~/") ? home + String(s.dropFirst()) : s
+    }
+    return home + (isStaging ? "/.aim2-app-staging" : "/.aim2-app")
+  }
+  var dataDir: String {
+    if let e = ProcessInfo.processInfo.environment["AIM_HOME_DIR"], !e.isEmpty { return e }
+    if let s = Bundle.main.infoDictionary?["MIMHomeDir"] as? String, !s.isEmpty {
+      return s.hasPrefix("~/") ? home + String(s.dropFirst()) : s
+    }
+    return home + (isStaging ? "/.aim2-staging" : "/.aim2")
+  }
   var payload: String? { let p = (Bundle.main.resourcePath ?? "") + "/aim"; return FileManager.default.fileExists(atPath: p + "/aim2-home.mjs") ? p : nil }
-  let relay = "https://aim2-relay-stage.ian-208.workers.dev"
+  let relay = ProcessInfo.processInfo.environment["AIM_RELAY"] ?? "https://aim2-relay-stage.ian-208.workers.dev"
   let fm = FileManager.default
 
   func hasService() -> Bool {
-    fm.fileExists(atPath: home + "/Library/LaunchAgents/com.aim2.home.plist") || fm.fileExists(atPath: home + "/Library/LaunchAgents/com.iankar.aim2-home.plist")
+    if isStaging {
+      return fm.fileExists(atPath: home + "/Library/LaunchAgents/\(serviceLabel).plist") || fm.fileExists(atPath: dataDir + "/api.json")
+    }
+    return fm.fileExists(atPath: home + "/Library/LaunchAgents/com.aim2.home.plist") || fm.fileExists(atPath: home + "/Library/LaunchAgents/com.iankar.aim2-home.plist")
   }
 
   func isNewerVersion(_ bundled: String, than current: String) -> Bool {
@@ -998,10 +1606,12 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         let dst = appDir + "/" + f; if fm.fileExists(atPath: dst) { try? fm.removeItem(atPath: dst) }
         try? fm.copyItem(atPath: p + "/" + f, toPath: dst)
       }
-      // Strip macOS download quarantine xattrs so launchd can execute ~/.aim2-app/node cleanly.
+      write("payload installed \(bundled) (was \(current))")
+    }
+    // Always strip macOS download quarantine xattrs & ensure executable bit so launchd can run ~/.aim2-app/node cleanly on retries too.
+    if fm.fileExists(atPath: appDir + "/node") {
       _ = runTool("/usr/bin/xattr", ["-cr", appDir])
       try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: appDir + "/node")
-      write("payload installed \(bundled) (was \(current))")
     }
   }
 
@@ -1147,15 +1757,22 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     return found
   }
 
-  func writeServicePlist(agents: [String], handle: String? = nil, invite: String? = nil) -> String {
+  func writeServicePlist(agents: [String], handle: String? = nil, invite: String? = nil, pairOnly: Bool = false, autoMcp: Bool = true, autoPlaybook: Bool = false) -> String {
     var env: [String: String] = ["PATH": ([appDir] + agentDirs + [home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin"]).joined(separator: ":"), "HOME": home,
-      "AIM_AGENTS": agents.joined(separator: ","), "AIM_HOME_DIR": dataDir, "AIM_KEY_NS": "mac", "AIM_PORT": "47811", "AIM_RELAY": relay,
+      "AIM_AGENTS": agents.joined(separator: ","), "AIM_HOME_DIR": dataDir, "AIM_KEY_NS": keyNs, "AIM_PORT": String(port), "AIM_RELAY": relay,
       "AIM_UI_DIR": appDir + "/ui"]
     if let handle { env["AIM_HANDLE"] = handle }
     if let invite { env["AIM_INVITE"] = invite }
-    let plist: [String: Any] = ["Label": "com.aim2.home", "ProgramArguments": [appDir + "/node", appDir + "/aim2-home.mjs"], "WorkingDirectory": appDir,
+    if pairOnly { env["AIM_PAIR_ONLY"] = "1" }
+    if !autoMcp || isStaging { env["AIM_NO_MCP_AUTOCONFIG"] = "1" }
+    if autoPlaybook && !isStaging { env["AIM_AUTO_PLAYBOOK"] = "1" }
+    if isStaging {
+      env["AIM_NO_UPDATE"] = "1"
+      env["AIM_NO_TRACK"] = "1"
+    }
+    let plist: [String: Any] = ["Label": serviceLabel, "ProgramArguments": [appDir + "/node", appDir + "/aim2-home.mjs"], "WorkingDirectory": appDir,
       "EnvironmentVariables": env, "Umask": 63, "KeepAlive": true, "RunAtLoad": true, "StandardOutPath": dataDir + "/daemon.out", "StandardErrorPath": dataDir + "/daemon.err"]
-    let path = home + "/Library/LaunchAgents/com.aim2.home.plist"
+    let path = home + "/Library/LaunchAgents/\(serviceLabel).plist"
     try? fm.createDirectory(atPath: home + "/Library/LaunchAgents", withIntermediateDirectories: true)
     (plist as NSDictionary).write(toFile: path, atomically: true)
     return path
@@ -1163,6 +1780,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
 
   // Anonymous first-run checkpoints (event name, version, OS, short error only). Shares ~/.aim2/install-id with the MIM service.
   func track(_ ev: String, err: String? = nil) {
+    if isStaging || ProcessInfo.processInfo.environment["AIM_NO_TRACK"] == "1" { return }
     try? fm.createDirectory(atPath: dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     let f = dataDir + "/install-id"
     var id = (try? String(contentsOfFile: f, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1226,25 +1844,27 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     if btn.image == nil {
       btn.image = makeTrayIcon()
       btn.imagePosition = .imageLeading
-      btn.setAccessibilityLabel("MIM")
+      btn.setAccessibilityLabel(appLabel)
       btn.font = NSFont.monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .medium)
     }
     btn.alphaValue = connected ? 1.0 : 0.55
+    let prefix = isStaging ? " STG" : ""
     if !connected {
-      btn.title = heldCount > 0 ? " ⚠︎ \(heldCount)" : " ⚠︎"
+      btn.title = heldCount > 0 ? "\(prefix) ⚠︎ \(heldCount)" : "\(prefix) ⚠︎"
     } else if heldCount > 0 {
-      btn.title = " \(heldCount)"
+      btn.title = "\(prefix) \(heldCount)"
     } else {
-      btn.title = ""
+      btn.title = prefix
     }
+    let tipHead = isStaging ? "MIM Staging (:\(port))" : "MIM"
     if heldCount > 0 {
       btn.toolTip = connected
-        ? "MIM · \(heldCount) waiting for approval"
-        : "MIM · Reconnecting · \(heldCount) waiting for approval"
+        ? "\(tipHead) · \(heldCount) waiting for approval"
+        : "\(tipHead) · Reconnecting · \(heldCount) waiting for approval"
     } else if lastHandle.isEmpty {
-      btn.toolTip = connected ? "MIM · Connected" : "MIM · Reconnecting"
+      btn.toolTip = connected ? "\(tipHead) · Connected" : "\(tipHead) · Reconnecting"
     } else {
-      btn.toolTip = "MIM · @\(lastHandle) · \(connected ? "Connected" : "Reconnecting")"
+      btn.toolTip = "\(tipHead) · @\(lastHandle) · \(connected ? "Connected" : "Reconnecting")"
     }
   }
 
@@ -1315,16 +1935,24 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     let decline = UNNotificationAction(identifier: "decline", title: "Decline", options: [.destructive])
     center.setNotificationCategories([UNNotificationCategory(identifier: "held", actions: [approve, decline], intentIdentifiers: [])])
     center.requestAuthorization(options: [.alert, .sound]) { ok, err in self.write("notif_auth=\(ok) \(err?.localizedDescription ?? "")") }
-    Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in self.refresh() }
+    Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { _ in self.refresh() }
     Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in self.supervise() }
+    let wsnc = NSWorkspace.shared.notificationCenter
+    wsnc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+      self?.call("/api/host/sleep", ["awake": false]) { _ in }
+    }
+    wsnc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+      self?.call("/api/host/sleep", ["awake": true]) { _ in }
+    }
     refresh()
+    startTraySSE()
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.checkOnboarding() }
   }
 
   // --- Global Carbon Hotkey ---
   func loadHotkey() -> HotkeySpec? {
     guard let raw = UserDefaults.standard.object(forKey: hotkeyDefaultsKey) else {
-      return HotkeySpec.defaultSpec
+      return isStaging ? nil : HotkeySpec.defaultSpec
     }
     if let s = raw as? String, s == hotkeyDisabledSentinel {
       return nil
@@ -1402,8 +2030,9 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     }
     installHotkeyHandlerOnce()
     let hkID = EventHotKeyID(signature: hotKeySignature, id: 2)
-    // ⌘⇧M (virtual key 0x2e = 'm') opens the floating Spotlight quick-message bar.
-    let status = RegisterEventHotKey(UInt32(0x2e), UInt32(cmdKey | shiftKey), hkID, GetApplicationEventTarget(), 0, &spotlightHotKeyRef)
+    // Production uses ⌘⇧M; staging uses ⌃⌥⇧M so both apps can run side-by-side without stealing hotkeys.
+    let mods = isStaging ? UInt32(controlKey | optionKey | shiftKey) : UInt32(cmdKey | shiftKey)
+    let status = RegisterEventHotKey(UInt32(0x2e), mods, hkID, GetApplicationEventTarget(), 0, &spotlightHotKeyRef)
     if status != noErr { write("RegisterEventHotKey(spotlight) failed status=\(status)") }
   }
 
@@ -1578,7 +2207,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
   func isLocalAimURL(_ url: URL) -> Bool {
     guard let scheme = url.scheme?.lowercased() else { return false }
     if scheme == "about" { return true }
-    if scheme == "http", let host = url.host?.lowercased(), (host == "127.0.0.1" || host == "localhost"), url.port == 47811 {
+    if scheme == "http", let host = url.host?.lowercased(), (host == "127.0.0.1" || host == "localhost"), url.port == port {
       return true
     }
     return false
@@ -1631,7 +2260,8 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
   func slog(_ o: [String: Any]) {
     var d = o; d["t"] = ISO8601DateFormatter().string(from: Date())
     guard let j = try? JSONSerialization.data(withJSONObject: d), let s = String(data: j, encoding: .utf8) else { return }
-    let url = URL(fileURLWithPath: NSHomeDirectory() + "/.aim2/supervisor.log"), line = (s + "\n").data(using: .utf8)!
+    try? fm.createDirectory(atPath: dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let url = URL(fileURLWithPath: dataDir + "/supervisor.log"), line = (s + "\n").data(using: .utf8)!
     if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(line); try? h.close() } else { try? line.write(to: url) }
   }
 
@@ -1641,7 +2271,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
   }
 
   func supervise() {
-    var r = URLRequest(url: URL(string: base + "/api/status")!); r.timeoutInterval = 5; r.setValue(ensureToken(), forHTTPHeaderField: "x-aim-token")
+    var r = URLRequest(url: URL(string: base + "/api/tray")!); r.timeoutInterval = 5; r.setValue(ensureToken(), forHTTPHeaderField: "x-aim-token")
     URLSession.shared.dataTask(with: r) { d, _, _ in
       let j = d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
       var why = ""
@@ -1678,7 +2308,14 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
 
   func restartHome(_ why: String) {
     failStreak = 0; lastRestart = Date(); restartTimes.append(Date())
-    let labels = ["com.iankar.aim2-home", "com.aim2.home"]
+    if isStaging {
+      let stagingPlist = home + "/Library/LaunchAgents/\(serviceLabel).plist"
+      guard fm.fileExists(atPath: stagingPlist) else {
+        slog(["event": "staging_skip_restart", "why": why, "port": port])
+        return
+      }
+    }
+    let labels = isStaging ? [serviceLabel] : ["com.iankar.aim2-home", "com.aim2.home"]
     let label = labels.first { FileManager.default.fileExists(atPath: NSHomeDirectory() + "/Library/LaunchAgents/\($0).plist") } ?? labels[0]
     let target = "gui/\(getuid())/\(label)"
     slog(["event": "restarting", "why": why, "label": label])
@@ -1689,12 +2326,13 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
       var forced = false
       if let b = before, self.pidOf(target) == b { kill(pid_t(b), SIGKILL); forced = true }
       self.slog(["event": "restarted", "why": why, "old_pid": before ?? -1, "forced_kill": forced])
-      DispatchQueue.main.async { self.notify("MIM restarted its background service", why == "api_unreachable" ? "It had stopped responding." : "It had lost its connection and was not recovering.") }
+      DispatchQueue.main.async { self.notify("\(self.appLabel) restarted its background service", why == "api_unreachable" ? "It had stopped responding." : "It had lost its connection and was not recovering.") }
     }
   }
 
   func write(_ s: String) {
-    let url = URL(fileURLWithPath: NSHomeDirectory() + "/.aim2/app.log")
+    try? fm.createDirectory(atPath: dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let url = URL(fileURLWithPath: dataDir + "/app.log")
     let line = "\(Date()) \(s)\n"
     if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close() }
     else { try? line.write(to: url, atomically: true, encoding: .utf8) }
@@ -1702,7 +2340,12 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
   }
 
   func readToken() -> String {
-    let p = Process(); p.launchPath = "/usr/bin/security"; p.arguments = ["find-generic-password", "-s", "aim2", "-a", "mac", "-w"]
+    if let data = try? Data(contentsOf: URL(fileURLWithPath: dataDir + "/api.json")),
+       let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+       let tok = obj["token"] as? String, !tok.isEmpty {
+      return tok
+    }
+    let p = Process(); p.launchPath = "/usr/bin/security"; p.arguments = ["find-generic-password", "-s", "aim2", "-a", keyNs, "-w"]
     let pipe = Pipe(); p.standardOutput = pipe; try? p.run(); p.waitUntilExit()
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -1716,6 +2359,8 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     w.navigationDelegate = self
     w.uiDelegate = self
     w.setValue(false, forKey: "drawsBackground")
+    w.wantsLayer = true
+    w.layer?.backgroundColor = NSColor.clear.cgColor
     w.load(URLRequest(url: URL(string: "\(base)/landscape.html?\(q)#t=\(ensureToken())")!))
     return w
   }
@@ -1723,10 +2368,11 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
   @objc func clicked() {
     if NSApp.currentEvent?.type == .rightMouseUp {
       let m = NSMenu()
-      let statusTitle = lastHandle.isEmpty ? (lastConnected ? "Connected" : "Starting MIM…") : "@\(lastHandle) · " + (lastConnected ? "Connected" : "Reconnecting")
+      let stagePrefix = isStaging ? "STAGING (:\(port)) · " : ""
+      let statusTitle = stagePrefix + (lastHandle.isEmpty ? (lastConnected ? "Connected" : "Starting \(appLabel)…") : "@\(lastHandle) · " + (lastConnected ? "Connected" : "Reconnecting"))
       let hdr = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: ""); hdr.isEnabled = false; m.addItem(hdr)
       m.addItem(.separator())
-      let openItem = NSMenuItem(title: "Open MIM", action: #selector(toggleWindowFromMenu), keyEquivalent: "")
+      let openItem = NSMenuItem(title: "Open \(appLabel)", action: #selector(toggleWindowFromMenu), keyEquivalent: "")
       openItem.target = self
       if let hk = currentHotkey, let key = Self.vkToMenuKey[hk.keyCode] {
         openItem.keyEquivalent = key
@@ -1734,18 +2380,24 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
       }
       m.addItem(openItem)
       let spotItem = NSMenuItem(title: "Quick message…", action: #selector(toggleSpotlight), keyEquivalent: "m")
-      spotItem.keyEquivalentModifierMask = [.command, .shift]
+      spotItem.keyEquivalentModifierMask = isStaging ? [.control, .option, .shift] : [.command, .shift]
       spotItem.target = self
       m.addItem(spotItem)
       m.addItem(withTitle: "Quick view", action: #selector(togglePill), keyEquivalent: "").target = self
+      m.addItem(withTitle: "Pair iPhone…", action: #selector(openPairPhone), keyEquivalent: "").target = self
       m.addItem(withTitle: "Replay setup", action: #selector(replayOnboarding), keyEquivalent: "").target = self
-      if let pv = pendingUpdateVersion, !pv.isEmpty {
+      if !isStaging, let pv = pendingUpdateVersion, !pv.isEmpty {
         m.addItem(.separator())
         m.addItem(withTitle: "Restart to update MIM…", action: #selector(applyUpdateNow), keyEquivalent: "").target = self
       }
+      if isStaging {
+        m.addItem(.separator())
+        m.addItem(withTitle: "Preview Toast (Actionable · B3)", action: #selector(previewToastActionable), keyEquivalent: "").target = self
+        m.addItem(withTitle: "Preview Toast (Info · B2)", action: #selector(previewToastInfo), keyEquivalent: "").target = self
+      }
       m.addItem(.separator())
       m.addItem(withTitle: "Message Ian…", action: #selector(openReport), keyEquivalent: "").target = self
-      m.addItem(.separator()); m.addItem(withTitle: "Quit MIM", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+      m.addItem(.separator()); m.addItem(withTitle: "Quit \(appLabel)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
       hideDrop(); hidePill(); hideSpotlight()
       item.menu = m
       item.button?.performClick(nil)
@@ -1760,6 +2412,125 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
 
   @objc func openReport() {
     showWindow(query: "embedded=1&drop=1&tab=settings&report=1", triggerReport: true)
+  }
+
+  private func makeQRImage(_ text: String, size: CGFloat = 212) -> NSImage? {
+    guard let data = text.data(using: .utf8),
+          let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+    filter.setValue(data, forKey: "inputMessage")
+    filter.setValue("M", forKey: "inputCorrectionLevel")
+    guard let ci = filter.outputImage else { return nil }
+    let rep = NSCIImageRep(ciImage: ci)
+    let raw = NSImage(size: rep.size)
+    raw.addRepresentation(rep)
+    let out = NSImage(size: NSSize(width: size, height: size))
+    out.lockFocus()
+    NSGraphicsContext.current?.imageInterpolation = .none
+    raw.draw(in: NSRect(x: 0, y: 0, width: size, height: size), from: .zero, operation: .copy, fraction: 1)
+    out.unlockFocus()
+    return out
+  }
+
+  @objc func openPairPhone() {
+    hideDrop(); hidePill(); hideSpotlight()
+    if pairWin == nil {
+      let w = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 340, height: 430),
+        styleMask: [.titled, .closable, .fullSizeContentView],
+        backing: .buffered,
+        defer: false
+      )
+      w.title = "Pair iPhone"
+      w.titlebarAppearsTransparent = true
+      w.isReleasedWhenClosed = false
+      w.level = .floating
+      w.appearance = NSAppearance(named: .darkAqua)
+      w.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.07, blue: 0.09, alpha: 1)
+      let cv = NSView(frame: NSRect(x: 0, y: 0, width: 340, height: 430))
+      w.contentView = cv
+
+      let title = NSTextField(labelWithString: "Pair MIM on iPhone")
+      title.font = .systemFont(ofSize: 17, weight: .bold)
+      title.textColor = .white
+      title.alignment = .center
+      title.frame = NSRect(x: 20, y: 374, width: 300, height: 24)
+      cv.addSubview(title)
+
+      let sub = NSTextField(labelWithString: "Scan with MIM on your iPhone or tap Paste Pairing Link")
+      sub.font = .systemFont(ofSize: 11.5)
+      sub.textColor = NSColor.white.withAlphaComponent(0.65)
+      sub.alignment = .center
+      sub.frame = NSRect(x: 16, y: 350, width: 308, height: 18)
+      cv.addSubview(sub)
+
+      let card = NSView(frame: NSRect(x: 62, y: 126, width: 216, height: 216))
+      card.wantsLayer = true
+      card.layer?.backgroundColor = NSColor.white.cgColor
+      card.layer?.cornerRadius = 16
+      let qv = NSImageView(frame: NSRect(x: 10, y: 10, width: 196, height: 196))
+      qv.imageScaling = .scaleProportionallyUpOrDown
+      card.addSubview(qv)
+      cv.addSubview(card)
+      pairQrView = qv
+
+      let link = NSTextField(labelWithString: "Generating encrypted pairing link…")
+      link.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
+      link.textColor = NSColor.white.withAlphaComponent(0.72)
+      link.lineBreakMode = .byTruncatingMiddle
+      link.isSelectable = true
+      link.alignment = .center
+      link.frame = NSRect(x: 20, y: 84, width: 300, height: 30)
+      cv.addSubview(link)
+      pairLinkField = link
+
+      let copyBtn = NSButton(title: "Copy Pairing Link", target: self, action: #selector(copyPairLink))
+      copyBtn.bezelStyle = .rounded
+      copyBtn.frame = NSRect(x: 24, y: 34, width: 186, height: 34)
+      cv.addSubview(copyBtn)
+      pairCopyBtn = copyBtn
+
+      let newBtn = NSButton(title: "New Link", target: self, action: #selector(refreshPairPhone))
+      newBtn.bezelStyle = .rounded
+      newBtn.frame = NSRect(x: 218, y: 34, width: 98, height: 34)
+      cv.addSubview(newBtn)
+
+      pairWin = w
+    }
+    pairWin?.center()
+    pairWin?.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    refreshPairPhone()
+  }
+
+  @objc func refreshPairPhone() {
+    pairLinkField?.stringValue = "Generating encrypted pairing link…"
+    pairCopyBtn?.title = "Copy Pairing Link"
+    call("/api/phone/enroll", [:]) { [weak self] res in
+      DispatchQueue.main.async {
+        guard let self else { return }
+        if let u = res?["url"] as? String, !u.isEmpty {
+          self.pairURL = u
+          self.pairLinkField?.stringValue = u
+          self.pairQrView?.image = self.makeQRImage(u, size: 196)
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.setString(u, forType: .string)
+          self.pairCopyBtn?.title = "Copied to Clipboard ✓"
+        } else {
+          let err = (res?["error"] as? String) ?? "Could not create pairing link."
+          self.pairLinkField?.stringValue = err
+        }
+      }
+    }
+  }
+
+  @objc func copyPairLink() {
+    guard !pairURL.isEmpty else { return }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(pairURL, forType: .string)
+    pairCopyBtn?.title = "Copied ✓"
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+      self?.pairCopyBtn?.title = "Copy Pairing Link"
+    }
   }
 
   // Opening MIM again (Finder, Spotlight, Dock) while it runs: show setup if unfinished, else the window.
@@ -1867,132 +2638,1081 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     }
   }
 
-  func showMicroToast(title: String, body: String) {
-    let cleanTitle = title.replacingOccurrences(of: " replied", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-    let cleanBody = body.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-    let now = Date().timeIntervalSince1970
-    let emoji = isShortEmoji(cleanBody) ? cleanBody : nil
+  @objc private func microToastActionClicked() {
+    let act = microToastAction
+    microToastAction = nil
+    dismissMicroToast(immediate: true)
+    act?()
+  }
 
-    var leadText = cleanTitle.isEmpty ? "MIM" : cleanTitle
+  @objc private func microToastCloseClicked() {
+    let dismissed = recentToasts.isEmpty ? nil : recentToasts.removeFirst()
+    notifyToastDismissed(dismissed, explicitDismiss: true)
+    microToastAction = nil
+    dismissMicroToast(immediate: true)
+  }
+
+  private func normalizeToastTitle(_ raw: String) -> String {
+    var s = raw.replacingOccurrences(of: " replied", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !s.isEmpty else { return "MIM" }
+    let replacements: [(String, String)] = [
+      ("claude", "Claude"), ("codex", "Codex"), ("opencode", "OpenCode"),
+      ("agy", "Antigravity"), ("antigravity", "Antigravity"),
+      ("grok", "Grok Bot"), ("duet", "Claude Duet"), ("instinct", "Instinct"), ("muse", "Muse")
+    ]
+    let lower = s.lowercased()
+    for (k, pretty) in replacements {
+      if lower == k { return pretty }
+      if lower.hasPrefix(k + " ") {
+        return pretty + String(s.dropFirst(k.count))
+      }
+    }
+    if let first = s.first, first.isLowercase {
+      s = first.uppercased() + s.dropFirst()
+    }
+    return s
+  }
+
+  // MARK: Menu-bar toast — B2 + B3 circular agent-disc pill, cue rim, Sonner depth stack
+
+  private static let toastClock: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "HH:mm"
+    return f
+  }()
+
+  private func toastAgentName(for title: String) -> String {
+    let l = title.lowercased()
+    if l.contains("claude") { return "Claude" }
+    if l.contains("opencode") { return "OpenCode" }
+    if l.contains("codex") { return "Codex" }
+    if l.contains("antigravity") || l.hasPrefix("agy") { return "Antigravity" }
+    if l.contains("grok") { return "Grok" }
+    if l.contains("instinct") { return "Instinct" }
+    return "MIM"
+  }
+
+  // Coral = needs attention, blue = suggestion / actionable, emerald = done.
+  private func toastSeverityColor(isAlert: Bool, isSuggestion: Bool) -> NSColor {
+    if isAlert { return NSColor(srgbRed: 227 / 255, green: 97 / 255, blue: 56 / 255, alpha: 1) }   // #E36138
+    if isSuggestion { return NSColor(srgbRed: 47 / 255, green: 139 / 255, blue: 255 / 255, alpha: 1) } // #2F8BFF
+    return NSColor(srgbRed: 63 / 255, green: 180 / 255, blue: 124 / 255, alpha: 1)                 // #3FB47C
+  }
+
+  // Circular agent disc: glyph (nil = vector MIM mark), fill, glyph color, optional hairline.
+  private func toastBadgeSpec(forAgent agent: String) -> (glyph: String?, bg: NSColor, fg: NSColor, border: NSColor?) {
+    switch agent {
+    case "Claude": return ("C", NSColor(srgbRed: 193 / 255, green: 95 / 255, blue: 60 / 255, alpha: 1), .white, nil)                 // #C15F3C
+    case "Codex": return (">_", NSColor(srgbRed: 34 / 255, green: 39 / 255, blue: 50 / 255, alpha: 1), .white, NSColor.white.withAlphaComponent(0.18)) // #222732
+    case "Antigravity": return ("A", NSColor(srgbRed: 38 / 255, green: 59 / 255, blue: 110 / 255, alpha: 1), NSColor(srgbRed: 0.72, green: 0.84, blue: 1.0, alpha: 1), nil) // #263B6E
+    case "OpenCode": return ("OC", NSColor(srgbRed: 0.27, green: 0.31, blue: 0.38, alpha: 1), .white, NSColor.white.withAlphaComponent(0.16))
+    case "Grok": return ("X", NSColor(srgbRed: 0.07, green: 0.07, blue: 0.09, alpha: 1), .white, NSColor.white.withAlphaComponent(0.22))
+    case "Instinct": return ("I", NSColor(srgbRed: 0.15, green: 0.52, blue: 0.37, alpha: 1), .white, nil)
+    default: return (nil, NSColor.labelColor.withAlphaComponent(0.09), .labelColor, NSColor.labelColor.withAlphaComponent(0.14))
+    }
+  }
+
+  private func ensureMicroToastPanel() -> NSPanel {
+    if let existing = microToast { return existing }
+    let np = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 328, height: 40), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    np.isFloatingPanel = true
+    np.level = .statusBar
+    np.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+    np.hidesOnDeactivate = false
+    np.backgroundColor = .clear
+    np.isOpaque = false
+    np.hasShadow = true
+    np.isReleasedWhenClosed = false
+    microToast = np
+    return np
+  }
+
+  // Lock the anchor under the MIM icon: top edge 8pt below the menu bar, centered on the icon.
+  private func captureToastAnchor(fallbackWidth w: CGFloat) {
+    if let b = item.button, let bw = b.window {
+      let r = bw.convertToScreen(b.convert(b.bounds, to: nil))
+      activeToastTopY = round(r.minY - 8)
+      activeToastAnchorMidX = r.midX
+      activeToastScreenVF = bw.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+    } else {
+      let vf = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+      activeToastTopY = vf.maxY - 10
+      activeToastAnchorMidX = vf.maxX - 14 - w / 2
+      activeToastScreenVF = vf
+    }
+  }
+
+  private func toastPanelFrame(width w: CGFloat, height h: CGFloat) -> NSRect {
+    var x = round(activeToastAnchorMidX - w / 2)
+    let vf = activeToastScreenVF
+    if vf.width > 0 { x = max(vf.minX + 10, min(x, vf.maxX - w - 10)) }
+    return NSRect(x: x, y: activeToastTopY - h, width: w, height: h)
+  }
+
+  private func recordRecentToast(_ rec: ToastRecord, replaceBurst: Bool) {
+    let now = Date()
+    recentToasts.removeAll { now.timeIntervalSince($0.at) > 30 * 60 }
+    if replaceBurst, let first = recentToasts.first, isShortEmoji(String(first.title.split(separator: " ").first ?? "")) {
+      recentToasts.removeFirst()
+    }
+    recentToasts.insert(rec, at: 0)
+    if recentToasts.count > 3 { recentToasts.removeLast(recentToasts.count - 3) }
+  }
+
+  private func presentMicroToast(_ p: NSPanel, content: NSView, frame target: NSRect) {
+    let wasVisible = p.isVisible
+    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    // Size the panel before swapping content so autoresizing never distorts the fresh layout.
+    p.setFrame((wasVisible || reduceMotion) ? target : target.offsetBy(dx: 0, dy: 8), display: false)
+    p.contentView = content
+    if !wasVisible {
+      p.alphaValue = 0
+      p.orderFrontRegardless()
+      NSAnimationContext.runAnimationGroup({ c in
+        c.duration = reduceMotion ? 0.10 : 0.18
+        c.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+        p.animator().alphaValue = 1
+        if !reduceMotion { p.animator().setFrame(target, display: true) }
+      }, completionHandler: { p.invalidateShadow() })
+    } else {
+      p.alphaValue = 1
+      p.orderFrontRegardless()
+      p.invalidateShadow()
+    }
+  }
+
+  private enum ToastTransition {
+    case swapFrom(Int)
+    case popTop
+    case removeStack(Int)
+  }
+
+  private func smartToastDwellDelay(title: String, body: String, hasAction: Bool, isAlert: Bool, isEmoji: Bool) -> TimeInterval {
+    if isEmoji { return 2.4 }
+    let words = (title + " " + body).split { $0.isWhitespace }.count
+    var delay = min(7.0, max(3.6, 3.0 + Double(words) * 0.18))
+    if hasAction || isAlert { delay = min(8.2, delay + 1.4) }
+    return delay
+  }
+
+  private func notifyToastDismissed(_ rec: ToastRecord?, explicitDismiss: Bool) {
+    let now = Date()
+    // Adaptive focus backoff: 2 rapid swipes (<3s after arrival) on non-alert toasts in 2 min
+    // puts low-priority info popups into a 15m quiet breather (alerts & actions still appear).
+    let isAlert = rec?.isAlert ?? false
+    if !isAlert && now.timeIntervalSince(activeToastShownAt) < 3.0 {
+      rapidDismissTimestamps.append(now)
+      rapidDismissTimestamps.removeAll { now.timeIntervalSince($0) > 120 }
+      if rapidDismissTimestamps.count >= 2 {
+        toastFocusQuietUntil = now.addingTimeInterval(15 * 60)
+        rapidDismissTimestamps.removeAll()
+        write("microtoast_focus_backoff 15m")
+      }
+    }
+    guard explicitDismiss, let rec else { return }
+    // Sync explicit rightward swipe dismissal back to daemon proactive suggestions (4h cooldown).
+    if let endpoint = rec.action?["endpoint"] as? String {
+      if endpoint == "/api/suggestions/exec",
+         let payload = rec.action?["payload"] as? [String: Any],
+         let sugId = payload["id"] as? String, !sugId.isEmpty {
+        write("microtoast_swipe_dismiss_suggestion \(sugId)")
+        call("/api/suggestions/dismiss", ["id": sugId]) { _ in }
+        return
+      }
+      if endpoint == "/api/proactive/sync-pair", let nid = rec.noticeId, !nid.isEmpty {
+        write("microtoast_swipe_dismiss_collision \(nid)")
+        call("/api/suggestions/dismiss", ["id": nid]) { _ in }
+        return
+      }
+    }
+  }
+
+  private func configureToastAction(for action: [String: Any]?) -> String? {
+    let actionLabel = (action?["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let actionEndpoint = (action?["endpoint"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let actionPayload = action?["payload"] as? [String: Any]
+    let hasAction = (actionLabel?.isEmpty == false) && (actionEndpoint?.isEmpty == false)
+    if hasAction, let endpoint = actionEndpoint {
+      let payload = actionPayload ?? [:]
+      microToastAction = { [weak self] in
+        self?.toastFocusQuietUntil = .distantPast
+        self?.write("microtoast_action \(endpoint)")
+        // Local-only "preview:" endpoints never launch anything.
+        if endpoint.hasPrefix("preview:") { return }
+        self?.call(endpoint, payload) { _ in self?.refresh() }
+      }
+      return actionLabel
+    }
+    microToastAction = nil
+    return nil
+  }
+
+  private func restoreSwipeRunwayIfNeeded() {
+    guard swipeHasRunway, let p = microToast else { return }
+    swipeHasRunway = false
+    p.setFrame(swipeBasePanelFrame, display: false)
+    if let stage = discToast?.stage {
+      stage.frame = NSRect(origin: .zero, size: swipeBasePanelFrame.size)
+    }
+  }
+
+  private func attachToastSwipeHandlers(to view: MicroToastView, isBurst: Bool) {
+    view.resolveSwipeTarget = { [weak self] pt in
+      guard let self, !isBurst, self.microToastExpanded, let L = self.discToast else { return .wholePanel }
+      for (i, s) in L.stack.enumerated() {
+        if s.frame.contains(pt) { return .stackItem(i) }
+      }
+      if !L.stack.isEmpty, let c = L.card, c.frame.contains(pt) {
+        return .topCard
+      }
+      return .wholePanel
+    }
+
+    view.onSwipeBegan = { [weak self] target in
+      guard let self, let p = self.microToast else { return }
+      self.microToastTimer?.invalidate()
+      self.microToastSwiping = true
+      self.swipeWasPastThreshold = false
+      // If we switched target mid-gesture (e.g. locked verticalUp), collapse runway cleanly first.
+      self.restoreSwipeRunwayIfNeeded()
+      self.swipeBasePanelFrame = p.frame
+      if let L = self.discToast {
+        self.swipeBaseCardFrame = L.card?.frame ?? .zero
+        self.swipeBaseStackFrames = L.stack.map { $0.frame }
+        // Add invisible right-side runway so single cards slide off cleanly without panel clipping.
+        if target != .wholePanel {
+          let runway: CGFloat = 220
+          let expanded = NSRect(x: p.frame.origin.x, y: p.frame.origin.y, width: p.frame.width + runway, height: p.frame.height)
+          p.setFrame(expanded, display: false)
+          L.stage?.frame = NSRect(origin: .zero, size: expanded.size)
+          self.swipeHasRunway = true
+        }
+      }
+    }
+
+    view.onSwipeChanged = { [weak self] target, axis, offset, pastThreshold in
+      guard let self, let p = self.microToast else { return }
+      if pastThreshold != self.swipeWasPastThreshold {
+        self.swipeWasPastThreshold = pastThreshold
+        NSHapticFeedbackManager.defaultPerformer.perform(pastThreshold ? .alignment : .generic, performanceTime: .now)
+      }
+      switch (target, axis) {
+      case (.wholePanel, .horizontal):
+        p.setFrameOrigin(NSPoint(x: self.swipeBasePanelFrame.origin.x + offset, y: self.swipeBasePanelFrame.origin.y))
+        p.alphaValue = offset > 0 ? max(0.30, 1.0 - (offset / 170.0) * 0.70) : 1.0
+      case (.wholePanel, .verticalUp):
+        p.setFrameOrigin(NSPoint(x: self.swipeBasePanelFrame.origin.x, y: self.swipeBasePanelFrame.origin.y + offset))
+        p.alphaValue = offset > 0 ? max(0.28, 1.0 - (offset / 62.0) * 0.72) : 1.0
+      case (.topCard, .horizontal):
+        guard let L = self.discToast else { return }
+        let moved = self.swipeBaseCardFrame.offsetBy(dx: offset, dy: 0)
+        L.card?.frame = moved
+        L.rim?.frame = moved
+        let fade = offset > 0 ? max(0.26, 1.0 - (offset / 160.0) * 0.74) : 1.0
+        L.card?.alphaValue = fade
+        L.rim?.alphaValue = fade * (pastThreshold ? 0.65 : 0.32)
+        // Physical anticipation: as top card pulls right, the next card underneath peeks upward.
+        let peek = max(0, min(1, offset / 96.0))
+        if !L.stack.isEmpty && !self.swipeBaseStackFrames.isEmpty {
+          L.stack[0].frame = self.swipeBaseStackFrames[0].offsetBy(dx: 0, dy: -peek * 7.0)
+          L.stack[0].alphaValue = 0.96 + peek * 0.04
+        }
+        if L.stack.count > 1 && self.swipeBaseStackFrames.count > 1 {
+          L.stack[1].frame = self.swipeBaseStackFrames[1].offsetBy(dx: 0, dy: -peek * 4.0)
+        }
+      case (.stackItem(let idx), .horizontal):
+        guard let L = self.discToast, idx < L.stack.count, idx < self.swipeBaseStackFrames.count else { return }
+        L.stack[idx].frame = self.swipeBaseStackFrames[idx].offsetBy(dx: offset, dy: 0)
+        let baseAlpha: CGFloat = idx == 0 ? 0.96 : 0.85
+        L.stack[idx].alphaValue = offset > 0 ? max(0.22, baseAlpha * (1.0 - (offset / 150.0) * 0.78)) : baseAlpha
+        if idx == 0, L.stack.count > 1, self.swipeBaseStackFrames.count > 1 {
+          let peek = max(0, min(1, offset / 96.0))
+          L.stack[1].frame = self.swipeBaseStackFrames[1].offsetBy(dx: 0, dy: -peek * 5.0)
+        }
+      default:
+        break
+      }
+    }
+
+    view.onSwipeEnded = { [weak self] target, axis, offset, velocity, shouldCommit in
+      guard let self, let p = self.microToast else { return }
+      self.microToastSwiping = false
+      let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
+      if !shouldCommit {
+        // Spring back cleanly to rest.
+        NSAnimationContext.runAnimationGroup({ c in
+          c.duration = reduceMotion ? 0.10 : 0.24
+          c.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.22, 0.36, 1)
+          if target == .wholePanel {
+            p.animator().setFrameOrigin(self.swipeBasePanelFrame.origin)
+            p.animator().alphaValue = 1.0
+          } else if let L = self.discToast {
+            L.card?.animator().frame = self.swipeBaseCardFrame
+            L.card?.animator().alphaValue = 1.0
+            L.rim?.animator().frame = self.swipeBaseCardFrame
+            L.rim?.animator().alphaValue = 0.24
+            for (i, s) in L.stack.enumerated() where i < self.swipeBaseStackFrames.count {
+              s.animator().frame = self.swipeBaseStackFrames[i]
+              s.animator().alphaValue = i == 0 ? 0.96 : 0.85
+            }
+          }
+        }, completionHandler: { [weak self] in
+          guard let self, !self.microToastSwiping else { return }
+          self.restoreSwipeRunwayIfNeeded()
+          p.invalidateShadow()
+          view.resumeHoverCheck()
+          if !self.microToastHovered {
+            self.scheduleMicroToastDismiss(delay: 1.8)
+          }
+        })
+        return
+      }
+
+      // Commit with velocity-matched exit physics.
+      let v = max(460, abs(velocity))
+      switch (target, axis) {
+      case (.wholePanel, .verticalUp):
+        // Tuck whole stack cleanly into the menu bar (snooze/hide without destroying suggestions).
+        let remaining = max(24, 56 - offset)
+        let dur = reduceMotion ? 0.09 : max(0.11, min(0.20, Double(remaining / v)))
+        let dismissed = self.recentToasts.first
+        self.notifyToastDismissed(dismissed, explicitDismiss: false)
+        self.microToastExpanded = false
+        self.microToastHovered = false
+        self.microToastAction = nil
+        NSAnimationContext.runAnimationGroup({ c in
+          c.duration = dur
+          c.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+          p.animator().setFrameOrigin(NSPoint(x: self.swipeBasePanelFrame.origin.x, y: self.swipeBasePanelFrame.origin.y + max(34, offset + 24)))
+          p.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+          self?.restoreSwipeRunwayIfNeeded()
+          p.orderOut(nil)
+          p.alphaValue = 1
+        })
+
+      case (.wholePanel, .horizontal):
+        // Fling entire toast off the right edge + dismiss top item.
+        let targetX = self.swipeBasePanelFrame.origin.x + max(195, offset + 110)
+        let remaining = max(40, targetX - p.frame.origin.x)
+        let dur = reduceMotion ? 0.09 : max(0.11, min(0.21, Double(remaining / v)))
+        let dismissed = self.recentToasts.isEmpty ? nil : self.recentToasts.removeFirst()
+        self.notifyToastDismissed(dismissed, explicitDismiss: true)
+        self.microToastExpanded = false
+        self.microToastHovered = false
+        self.microToastAction = nil
+        NSAnimationContext.runAnimationGroup({ c in
+          c.duration = dur
+          c.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+          p.animator().setFrameOrigin(NSPoint(x: targetX, y: self.swipeBasePanelFrame.origin.y))
+          p.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+          self?.restoreSwipeRunwayIfNeeded()
+          p.orderOut(nil)
+          p.alphaValue = 1
+        })
+
+      case (.topCard, .horizontal):
+        guard let L = self.discToast else { return }
+        let exitX = max(210, offset + 120)
+        let dur = reduceMotion ? 0.09 : max(0.11, min(0.20, Double((exitX - offset) / v)))
+        let dismissed = self.recentToasts.isEmpty ? nil : self.recentToasts.removeFirst()
+        self.notifyToastDismissed(dismissed, explicitDismiss: true)
+        NSAnimationContext.runAnimationGroup({ c in
+          c.duration = dur
+          c.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+          let out = self.swipeBaseCardFrame.offsetBy(dx: exitX, dy: 0)
+          L.card?.animator().frame = out
+          L.card?.animator().alphaValue = 0
+          L.rim?.animator().frame = out
+          L.rim?.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+          guard let self else { return }
+          self.restoreSwipeRunwayIfNeeded()
+          guard let next = self.recentToasts.first, let panel = self.microToast else {
+            self.dismissMicroToast(immediate: true)
+            return
+          }
+          let actionLabel = self.configureToastAction(for: next.action)
+          let history = Array(self.recentToasts.dropFirst().prefix(2))
+          self.showDiscToast(
+            panel: panel,
+            title: next.title,
+            body: next.body,
+            agent: next.agent,
+            timeLabel: next.timeLabel,
+            actionLabel: actionLabel,
+            isAlert: next.isAlert,
+            isSuggestion: next.isSuggestion,
+            history: history,
+            startExpanded: true,
+            transition: .popTop
+          )
+        })
+
+      case (.stackItem(let idx), .horizontal):
+        guard let L = self.discToast, idx < L.stack.count, idx < self.swipeBaseStackFrames.count else { return }
+        let exitX = max(210, offset + 120)
+        let dur = reduceMotion ? 0.09 : max(0.11, min(0.20, Double((exitX - offset) / v)))
+        let recIdx = idx + 1
+        let dismissed = recIdx < self.recentToasts.count ? self.recentToasts.remove(at: recIdx) : nil
+        self.notifyToastDismissed(dismissed, explicitDismiss: true)
+        NSAnimationContext.runAnimationGroup({ c in
+          c.duration = dur
+          c.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+          L.stack[idx].animator().frame = self.swipeBaseStackFrames[idx].offsetBy(dx: exitX, dy: 0)
+          L.stack[idx].animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+          guard let self, let top = self.recentToasts.first, let panel = self.microToast else { return }
+          self.restoreSwipeRunwayIfNeeded()
+          let actionLabel = self.configureToastAction(for: top.action)
+          let history = Array(self.recentToasts.dropFirst().prefix(2))
+          self.showDiscToast(
+            panel: panel,
+            title: top.title,
+            body: top.body,
+            agent: top.agent,
+            timeLabel: top.timeLabel,
+            actionLabel: actionLabel,
+            isAlert: top.isAlert,
+            isSuggestion: top.isSuggestion,
+            history: history,
+            startExpanded: true,
+            transition: .removeStack(idx)
+          )
+        })
+
+      default:
+        self.restoreSwipeRunwayIfNeeded()
+      }
+    }
+  }
+
+  func showMicroToast(title: String, body: String, action: [String: Any]? = nil, noticeId: String? = nil, bypassFocusQuiet: Bool = false) {
+    let cleanTitle = normalizeToastTitle(title)
+    let cleanBody = body.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+    let now = Date()
+    let nowTs = now.timeIntervalSince1970
+    let actionLabel = (action?["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let actionEndpoint = (action?["endpoint"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let hasAction = (actionLabel?.isEmpty == false) && (actionEndpoint?.isEmpty == false)
+    let emoji = (!hasAction && isShortEmoji(cleanBody)) ? cleanBody : nil
+    let agent = toastAgentName(for: cleanTitle)
+
+    var leadText = cleanTitle
     var previewText = cleanBody
-    var badgeEmoji: String? = emoji
 
     // Coalesce rapid emoji reaction bursts (e.g. @here thumbs-up storm) into one ultra-clean pill.
     if let em = emoji {
-      if let prevEm = microToastBurstEmoji, prevEm == em, now - microToastBurstAt < 4.5 {
+      if let prevEm = microToastBurstEmoji, prevEm == em, nowTs - microToastBurstAt < 4.5 {
         if !microToastBurstSenders.contains(leadText) { microToastBurstSenders.append(leadText) }
       } else {
         microToastBurstEmoji = em
         microToastBurstSenders = [leadText]
       }
-      microToastBurstAt = now
+      microToastBurstAt = nowTs
       let count = microToastBurstSenders.count
       leadText = count > 1 ? "\(em) ×\(count)" : "\(em) \(leadText)"
       previewText = count > 1 ? microToastBurstSenders.joined(separator: ", ") : ""
-      badgeEmoji = nil
     } else {
       microToastBurstEmoji = nil
       microToastBurstSenders = []
     }
 
-    let isAlert = leadText.lowercased().contains("stopped") || leadText.lowercased().contains("failed") || leadText.lowercased().contains("quiet")
-    let h: CGFloat = 34
-    let leadFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
-    let bodyFont = NSFont.systemFont(ofSize: 12, weight: .regular)
-    let leadW = (leadText as NSString).size(withAttributes: [.font: leadFont]).width
-    let bodyW = previewText.isEmpty ? 0 : min(190, (previewText as NSString).size(withAttributes: [.font: bodyFont]).width + 10)
-    let w = min(340, max(128, ceil(leadW + bodyW + (badgeEmoji != nil ? 44 : 40))))
+    let lowerLead = leadText.lowercased()
+    let isAlert = lowerLead.contains("stopped") || lowerLead.contains("failed") || lowerLead.contains("quiet")
+    let isSuggestion = lowerLead.contains("suggested") || hasAction
 
-    let p: NSPanel
-    if let existing = microToast {
-      p = existing
-    } else {
-      let np = NSPanel(contentRect: NSRect(x: 0, y: 0, width: w, height: h), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-      np.isFloatingPanel = true
-      np.level = .statusBar
-      np.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-      np.hidesOnDeactivate = false
-      np.backgroundColor = .clear
-      np.isOpaque = false
-      np.hasShadow = true
-      np.isReleasedWhenClosed = false
-      microToast = np
-      p = np
+    // Always record into recentToasts so even quieted info notices appear in the depth stack.
+    recordRecentToast(
+      ToastRecord(noticeId: noticeId, title: emoji != nil ? leadText : cleanTitle, body: emoji != nil ? (emoji ?? "") : cleanBody, agent: agent,
+                  isAlert: isAlert, isSuggestion: isSuggestion, timeLabel: Self.toastClock.string(from: now), at: now,
+                  action: hasAction ? action : nil),
+      replaceBurst: emoji != nil && microToastBurstSenders.count > 1
+    )
+
+    // Respect adaptive focus backoff for low-priority info toasts (alerts, actions & previews always pop).
+    if !bypassFocusQuiet && !isAlert && !hasAction && now < toastFocusQuietUntil {
+      write("microtoast_quieted_focus \(cleanTitle)")
+      return
     }
 
-    let (glassHost, glassInner) = makeGlassSurface(frame: NSRect(x: 0, y: 0, width: w, height: h), cornerRadius: h / 2, fallbackMaterial: .hudWindow)
+    let p = ensureMicroToastPanel()
+    p.level = .statusBar
+    restoreSwipeRunwayIfNeeded()
+    microToastHovered = false
+    microToastSwiping = false
+    microToastExpanded = false
+    discToast = nil
+    activeToastShownAt = now
+    let resolvedActionLabel = configureToastAction(for: hasAction ? action : nil)
+
+    let history = Array(recentToasts.dropFirst().prefix(2))
+
+    if emoji != nil {
+      showBurstToast(panel: p, leadText: leadText, previewText: previewText)
+    } else {
+      showDiscToast(panel: p, title: leadText, body: previewText, agent: agent, timeLabel: Self.toastClock.string(from: now),
+                    actionLabel: resolvedActionLabel, isAlert: isAlert, isSuggestion: isSuggestion, history: history, startExpanded: false)
+    }
+    scheduleMicroToastDismiss(delay: smartToastDwellDelay(title: leadText, body: previewText, hasAction: hasAction, isAlert: isAlert, isEmoji: emoji != nil))
+  }
+
+  // Compact 38pt single-line capsule reserved strictly for emoji reaction bursts (e.g. "👍 ×3").
+  private func showBurstToast(panel p: NSPanel, leadText: String, previewText: String) {
+    let leadFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    let bodyFont = NSFont.systemFont(ofSize: 12, weight: .regular)
+    let leadW = (leadText as NSString).size(withAttributes: [.font: leadFont]).width
+    let subW = previewText.isEmpty ? 0 : min(160, (previewText as NSString).size(withAttributes: [.font: bodyFont]).width + 8)
+    let w = min(320, max(126, ceil(leadW + subW + 46)))
+    let h: CGFloat = 38
+
+    let (glassHost, glassInner) = makeGlassSurface(frame: NSRect(x: 0, y: 0, width: w, height: h), cornerRadius: 19, fallbackMaterial: .hudWindow)
     let hit = MicroToastView(frame: glassInner.bounds)
     hit.autoresizingMask = [.width, .height]
     hit.onClick = { [weak self] in
+      self?.toastFocusQuietUntil = .distantPast
+      self?.microToastAction = nil
       self?.dismissMicroToast(immediate: true)
       self?.showWindow()
     }
     hit.onHoverChange = { [weak self] hovering in
-      guard let self else { return }
+      guard let self, !self.microToastSwiping else { return }
       self.microToastHovered = hovering
-      if hovering {
-        self.microToastTimer?.invalidate()
-      } else {
-        self.scheduleMicroToastDismiss(delay: 1.4)
-      }
+      if hovering { self.microToastTimer?.invalidate() } else { self.scheduleMicroToastDismiss(delay: 1.4) }
     }
+    attachToastSwipeHandlers(to: hit, isBurst: true)
 
-    var cursorX: CGFloat = 13
-    let dot = NSView(frame: NSRect(x: cursorX, y: (h - 7) / 2, width: 7, height: 7))
+    let dot = NSView(frame: NSRect(x: 14, y: (h - 7) / 2, width: 7, height: 7))
     dot.wantsLayer = true
     dot.layer?.cornerRadius = 3.5
-    dot.layer?.backgroundColor = (isAlert ? NSColor(srgbRed: 0.89, green: 0.38, blue: 0.22, alpha: 1) : NSColor(srgbRed: 0.25, green: 0.71, blue: 0.49, alpha: 1)).cgColor
+    dot.layer?.backgroundColor = toastSeverityColor(isAlert: false, isSuggestion: false).cgColor
     hit.addSubview(dot)
-    cursorX += 14
 
+    let titleW = ceil(leadW) + 2
     let titleLbl = NSTextField(labelWithString: leadText)
     titleLbl.font = leadFont
     titleLbl.textColor = .labelColor
     titleLbl.lineBreakMode = .byTruncatingTail
-    let tw = min(ceil(leadW) + 2, w - cursorX - 14)
-    titleLbl.frame = NSRect(x: cursorX, y: (h - 16) / 2, width: tw, height: 16)
+    titleLbl.frame = NSRect(x: 28, y: (h - 17) / 2, width: min(titleW, w - 42), height: 17)
     hit.addSubview(titleLbl)
-    cursorX += tw + 6
 
-    if !previewText.isEmpty && cursorX < w - 24 {
-      let bodyLbl = NSTextField(labelWithString: previewText)
+    if !previewText.isEmpty {
+      let bx = 28 + titleLbl.frame.width + 6
+      if bx < w - 24 {
+        let bodyLbl = NSTextField(labelWithString: previewText)
+        bodyLbl.font = bodyFont
+        bodyLbl.textColor = .secondaryLabelColor
+        bodyLbl.lineBreakMode = .byTruncatingTail
+        bodyLbl.frame = NSRect(x: bx, y: (h - 15) / 2, width: max(0, w - bx - 14), height: 15)
+        hit.addSubview(bodyLbl)
+      }
+    }
+    glassInner.addSubview(hit)
+    captureToastAnchor(fallbackWidth: w)
+    presentMicroToast(p, content: glassHost, frame: toastPanelFrame(width: w, height: h))
+  }
+
+  private func stackLine(for rec: ToastRecord) -> NSAttributedString {
+    let color = toastSeverityColor(isAlert: rec.isAlert, isSuggestion: rec.isSuggestion)
+    var summary = rec.title
+    if rec.agent != "MIM", summary.lowercased().hasPrefix(rec.agent.lowercased()) {
+      summary = String(summary.dropFirst(rec.agent.count)).trimmingCharacters(in: .whitespaces)
+    }
+    if summary.isEmpty { summary = rec.body }
+    let s = NSMutableAttributedString(string: "● ", attributes: [.font: NSFont.systemFont(ofSize: 9, weight: .bold), .foregroundColor: color, .baselineOffset: 1])
+    s.append(NSAttributedString(string: rec.agent, attributes: [.font: NSFont.systemFont(ofSize: 11.5, weight: .semibold), .foregroundColor: NSColor.labelColor]))
+    let tail = (summary.isEmpty ? "" : " · " + summary) + " · " + rec.timeLabel
+    s.append(NSAttributedString(string: tail, attributes: [.font: NSFont.systemFont(ofSize: 11.5, weight: .regular), .foregroundColor: NSColor.secondaryLabelColor]))
+    let para = NSMutableParagraphStyle()
+    para.lineBreakMode = .byTruncatingTail
+    s.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: s.length))
+    return s
+  }
+
+  private func promoteStackedToast(atHistoryIndex idx: Int) {
+    let targetIdx = idx + 1
+    guard targetIdx < recentToasts.count, let p = microToast else { return }
+    let picked = recentToasts.remove(at: targetIdx)
+    recentToasts.insert(picked, at: 0)
+    playMicroSound("tap")
+    microToastTimer?.invalidate()
+
+    let actionLabel = configureToastAction(for: picked.action)
+    let history = Array(recentToasts.dropFirst().prefix(2))
+    showDiscToast(
+      panel: p,
+      title: picked.title,
+      body: picked.body,
+      agent: picked.agent,
+      timeLabel: picked.timeLabel,
+      actionLabel: actionLabel,
+      isAlert: picked.isAlert,
+      isSuggestion: picked.isSuggestion,
+      history: history,
+      startExpanded: true,
+      transition: .swapFrom(idx)
+    )
+  }
+
+  private func showDiscToast(panel p: NSPanel, title: String, body: String, agent: String, timeLabel: String,
+                             actionLabel: String?, isAlert: Bool, isSuggestion: Bool, history: [ToastRecord],
+                             startExpanded: Bool = false, transition: ToastTransition? = nil) {
+    let hasAction = actionLabel?.isEmpty == false
+    let severity = toastSeverityColor(isAlert: isAlert, isSuggestion: isSuggestion)
+    let restW: CGFloat = hasAction ? 368 : 328
+    let expW: CGFloat = hasAction ? 368 : 356
+    let restH: CGFloat = 40
+    let textX: CGFloat = 42
+
+    let titleFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    let bodyFont = NSFont.systemFont(ofSize: 12, weight: .regular)
+    let actionFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+    let countFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+
+    // Expanded drawer: whole-word 2-line body, then a 26pt footer row.
+    let bodyWExpanded = expW - textX - 14
+    let fitted = fitToastBody(body, font: bodyFont, width: bodyWExpanded - 4, maxLines: 2)
+    let bodyY: CGFloat = 38
+    let footerY: CGFloat = fitted.height > 0 ? bodyY + fitted.height + 6 : bodyY
+    let expH = ceil(footerY + 26 + 6)
+
+    // Surfaces (back to front): older stack pill, newer stack pill, top card, cue rim.
+    let stage = MicroToastView(frame: NSRect(x: 0, y: 0, width: restW, height: restH))
+    var stack: [NSView] = []
+    var stackLabels: [NSView] = []
+    for rec in history {
+      let (host, inner) = makeGlassSurface(frame: NSRect(x: 0, y: 0, width: restW, height: 30), cornerRadius: 15, fallbackMaterial: .hudWindow)
+      host.autoresizingMask = []
+      let lbl = NSTextField(labelWithAttributedString: stackLine(for: rec))
+      lbl.lineBreakMode = .byTruncatingTail
+      lbl.frame = NSRect(x: 12, y: 7, width: restW - 36, height: 16)
+      lbl.autoresizingMask = [.width]
+      lbl.alphaValue = 0 // never let clipped letters peek out at rest
+      inner.addSubview(lbl)
+      let chev = NSTextField(labelWithString: "›")
+      chev.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+      chev.textColor = .tertiaryLabelColor
+      chev.alignment = .right
+      chev.frame = NSRect(x: restW - 22, y: 6, width: 12, height: 16)
+      chev.autoresizingMask = [.minXMargin]
+      chev.alphaValue = 0
+      inner.addSubview(chev)
+      stack.append(host)
+      stackLabels.append(lbl)
+      stackLabels.append(chev)
+    }
+    for host in stack.reversed() { stage.addSubview(host) }
+
+    let (card, cardInner) = makeGlassSurface(frame: NSRect(x: 0, y: 0, width: restW, height: restH), cornerRadius: 20, fallbackMaterial: .hudWindow)
+    card.autoresizingMask = []
+    stage.addSubview(card)
+
+    let content = ToastStageView(frame: cardInner.bounds)
+    content.autoresizingMask = [.width, .height]
+    content.wantsLayer = true
+    content.layer?.masksToBounds = true
+    cardInner.addSubview(content)
+
+    // Left: 24pt circular agent disc with an 8pt severity dot at its bottom-right.
+    let spec = toastBadgeSpec(forAgent: agent)
+    let disc = ToastStageView(frame: NSRect(x: 8, y: 8, width: 24, height: 24))
+    disc.wantsLayer = true
+    disc.layer?.cornerRadius = 12
+    disc.layer?.backgroundColor = spec.bg.cgColor
+    if let border = spec.border {
+      disc.layer?.borderWidth = 0.75
+      disc.layer?.borderColor = border.cgColor
+    }
+    if let glyph = spec.glyph {
+      let gf = NSFont.monospacedSystemFont(ofSize: glyph.count > 1 ? 9.5 : 11.5, weight: .bold)
+      let lh = ceil(gf.ascender - gf.descender) + 1
+      let gl = NSTextField(labelWithString: glyph)
+      gl.font = gf
+      gl.textColor = spec.fg
+      gl.alignment = .center
+      gl.frame = NSRect(x: 0, y: (24 - lh) / 2, width: 24, height: lh)
+      disc.addSubview(gl)
+    } else {
+      disc.addSubview(AimMarkView(frame: NSRect(x: 5, y: 5, width: 14, height: 14)))
+    }
+    content.addSubview(disc)
+
+    let dot = NSView(frame: NSRect(x: 25, y: 25, width: 8, height: 8))
+    dot.wantsLayer = true
+    dot.layer?.cornerRadius = 4
+    dot.layer?.backgroundColor = severity.cgColor
+    dot.layer?.borderWidth = 1.5
+    dot.layer?.borderColor = NSColor.windowBackgroundColor.withAlphaComponent(0.9).cgColor
+    content.addSubview(dot)
+
+    // Right cap: B3 nested action pill (clickable at rest) or B2 "+N" history count.
+    var titleRight = restW - 14
+    if hasAction, let label = actionLabel {
+      let capW = min(170, ceil((label as NSString).size(withAttributes: [.font: actionFont]).width) + 24)
+      let btn = NSButton(frame: NSRect(x: restW - 6 - capW, y: 6, width: capW, height: 28))
+      btn.isBordered = false
+      btn.bezelStyle = .regularSquare
+      btn.wantsLayer = true
+      btn.layer?.cornerRadius = 14
+      btn.layer?.cornerCurve = .continuous
+      btn.layer?.backgroundColor = severity.cgColor
+      let para = NSMutableParagraphStyle()
+      para.alignment = .center
+      para.lineBreakMode = .byTruncatingTail
+      btn.attributedTitle = NSAttributedString(string: label, attributes: [.font: actionFont, .foregroundColor: NSColor.white, .paragraphStyle: para])
+      btn.setAccessibilityLabel(label)
+      btn.target = self
+      btn.action = #selector(microToastActionClicked)
+      btn.autoresizingMask = [.minXMargin]
+      content.addSubview(btn)
+      titleRight = btn.frame.minX - 8
+    } else if !history.isEmpty {
+      let countText = "+\(history.count)"
+      let pillW = max(28, ceil((countText as NSString).size(withAttributes: [.font: countFont]).width) + 14)
+      let pill = ToastStageView(frame: NSRect(x: restW - 9 - pillW, y: 9, width: pillW, height: 22))
+      pill.wantsLayer = true
+      pill.layer?.cornerRadius = 11
+      pill.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+      pill.autoresizingMask = [.minXMargin]
+      let cl = NSTextField(labelWithString: countText)
+      cl.font = countFont
+      cl.textColor = .secondaryLabelColor
+      cl.alignment = .center
+      cl.frame = NSRect(x: 0, y: 3, width: pillW, height: 16)
+      pill.addSubview(cl)
+      pill.setAccessibilityLabel("\(history.count) earlier notices")
+      content.addSubview(pill)
+      titleRight = pill.frame.minX - 8
+    }
+
+    let titleLbl = NSTextField(labelWithString: title)
+    titleLbl.font = titleFont
+    titleLbl.textColor = .labelColor
+    titleLbl.lineBreakMode = .byTruncatingTail
+    titleLbl.frame = NSRect(x: textX, y: 11, width: max(40, titleRight - textX), height: 18)
+    titleLbl.autoresizingMask = [.width]
+    content.addSubview(titleLbl)
+
+    // Expanded-only drawer content, laid out at rest width and stretched by autoresizing.
+    var expandedOnly: [NSView] = []
+    if fitted.height > 0 {
+      let bodyLbl = NSTextField(wrappingLabelWithString: fitted.text)
       bodyLbl.font = bodyFont
       bodyLbl.textColor = .secondaryLabelColor
-      bodyLbl.lineBreakMode = .byTruncatingTail
-      bodyLbl.frame = NSRect(x: cursorX, y: (h - 15) / 2, width: max(0, w - cursorX - 13), height: 15)
-      hit.addSubview(bodyLbl)
+      bodyLbl.maximumNumberOfLines = 2
+      bodyLbl.lineBreakMode = .byWordWrapping
+      bodyLbl.frame = NSRect(x: textX, y: bodyY, width: bodyWExpanded - (expW - restW), height: fitted.height + 2)
+      bodyLbl.autoresizingMask = [.width]
+      content.addSubview(bodyLbl)
+      expandedOnly.append(bodyLbl)
     }
 
-    glassInner.addSubview(hit)
-    p.contentView = glassHost
+    let meta = NSTextField(labelWithString: "\(agent) · \(timeLabel)")
+    meta.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+    meta.textColor = .tertiaryLabelColor
+    meta.lineBreakMode = .byTruncatingTail
+    meta.frame = NSRect(x: textX, y: footerY + 6, width: restW - textX - 44, height: 14)
+    meta.autoresizingMask = [.width]
+    content.addSubview(meta)
+    expandedOnly.append(meta)
 
-    let screen = NSScreen.main ?? NSScreen.screens.first
-    let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-    let targetOrigin = NSPoint(x: vf.maxX - w - 14, y: vf.maxY - h - 10)
-    let wasVisible = p.isVisible
-    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-
-    p.setFrame(NSRect(origin: wasVisible ? targetOrigin : NSPoint(x: targetOrigin.x, y: targetOrigin.y + (reduceMotion ? 0 : 6)), size: NSSize(width: w, height: h)), display: true)
-    if !wasVisible {
-      p.alphaValue = 0
-      p.orderFrontRegardless()
-      NSAnimationContext.runAnimationGroup { c in
-        c.duration = reduceMotion ? 0.10 : 0.16
-        c.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
-        p.animator().alphaValue = 1
-        if !reduceMotion { p.animator().setFrameOrigin(targetOrigin) }
-      }
+    let closeBtn = NSButton(frame: NSRect(x: restW - 8 - 24, y: footerY + 1, width: 24, height: 24))
+    closeBtn.isBordered = false
+    closeBtn.bezelStyle = .regularSquare
+    closeBtn.imagePosition = .imageOnly
+    closeBtn.wantsLayer = true
+    closeBtn.layer?.cornerRadius = 12
+    closeBtn.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.07).cgColor
+    if let xImg = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Dismiss") {
+      closeBtn.image = xImg.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold))
     } else {
-      p.alphaValue = 1
-      p.orderFrontRegardless()
+      closeBtn.title = "×"
     }
-    scheduleMicroToastDismiss(delay: 2.2)
+    closeBtn.contentTintColor = .secondaryLabelColor
+    closeBtn.setAccessibilityLabel("Dismiss")
+    closeBtn.target = self
+    closeBtn.action = #selector(microToastCloseClicked)
+    closeBtn.autoresizingMask = [.minXMargin]
+    content.addSubview(closeBtn)
+    expandedOnly.append(closeBtn)
+
+    for v in expandedOnly {
+      v.alphaValue = 0
+      v.isHidden = true
+    }
+
+    // Cue rim: 1px severity border; two slow breaths on arrival, then rests quietly.
+    let rim = ToastRimView(frame: card.frame)
+    rim.wantsLayer = true
+    rim.layer?.borderWidth = 1
+    rim.layer?.borderColor = severity.cgColor
+    rim.layer?.cornerRadius = 20
+    rim.layer?.cornerCurve = .continuous
+    stage.addSubview(rim)
+    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    if reduceMotion {
+      rim.alphaValue = 0.38
+    } else {
+      rim.alphaValue = 0.22
+      let breath = CAKeyframeAnimation(keyPath: "opacity")
+      breath.values = [0.55, 0.18, 0.55, 0.18, 0.22]
+      breath.keyTimes = [0, 0.25, 0.5, 0.75, 1]
+      breath.duration = 1.8 * 4
+      breath.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 4)
+      rim.layer?.add(breath, forKey: "cueBreath")
+    }
+
+    stage.onClickPoint = { [weak self] pt in
+      guard let self else { return }
+      if self.microToastExpanded, let L = self.discToast {
+        for (i, s) in L.stack.enumerated() {
+          if s.frame.contains(pt) {
+            self.promoteStackedToast(atHistoryIndex: i)
+            return
+          }
+        }
+      }
+      self.toastFocusQuietUntil = .distantPast
+      self.microToastAction = nil
+      self.dismissMicroToast(immediate: true)
+      self.showWindow()
+    }
+    stage.onHoverChange = { [weak self] hovering in
+      guard let self, !self.microToastSwiping else { return }
+      self.microToastHovered = hovering
+      if hovering {
+        self.microToastTimer?.invalidate()
+        self.setMicroToastExpanded(true, animated: true)
+      } else {
+        self.setMicroToastExpanded(false, animated: true)
+        self.scheduleMicroToastDismiss(delay: self.microToastAction != nil ? 2.0 : 1.4)
+      }
+    }
+    attachToastSwipeHandlers(to: stage, isBurst: false)
+
+    let layout = DiscToastLayout(
+      restWidth: restW, expandedWidth: expW, restCardHeight: restH, expandedCardHeight: expH,
+      stage: stage, card: card, rim: rim, stack: stack, stackLabels: stackLabels, expandedOnly: expandedOnly
+    )
+    discToast = layout
+    microToastExpanded = startExpanded
+    if startExpanded {
+      microToastHovered = true
+      expandedOnly.forEach { $0.isHidden = false }
+      stage.seedHovering()
+    }
+    let g = discToastGeometry(layout, expanded: startExpanded)
+    applyDiscToastGeometry(layout, g, expanded: startExpanded, animated: false, panel: nil)
+    stage.frame = NSRect(origin: .zero, size: g.size)
+    if !startExpanded { captureToastAnchor(fallbackWidth: restW) }
+    let targetFrame = toastPanelFrame(width: g.size.width, height: g.size.height)
+
+    // Spatial continuity transitions:
+    // - swapFrom(idx): clicked pill rises UP into top card while displaced top glides DOWN into stack[0].
+    // - popTop: swiped top card is gone; previous stack[0] rises UP into top card, remaining stack shifts UP.
+    // - removeStack(idx): swiped stacked pill is gone; top card stays anchored while lower stack glides UP.
+    if let tr = transition, p.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      switch tr {
+      case .swapFrom(let fromIdx):
+        let riseY: CGFloat = fromIdx == 0 ? 44 : 76
+        let startCardFrame = NSRect(x: 8, y: riseY, width: max(120, g.card.width - 16), height: g.card.height)
+        card.frame = startCardFrame
+        card.alphaValue = 0.25
+        rim.frame = startCardFrame
+        rim.alphaValue = 0.85
+        if !stack.isEmpty {
+          let oldTopStart = NSRect(x: 4, y: 12, width: max(120, g.stack[0].frame.width - 8), height: g.stack[0].frame.height)
+          stack[0].frame = oldTopStart
+          stack[0].alphaValue = 0.35
+        }
+        if fromIdx == 1, stack.count > 1 {
+          let shiftStart = NSRect(x: g.stack[1].frame.origin.x, y: max(18, g.stack[1].frame.origin.y - 28), width: g.stack[1].frame.width, height: g.stack[1].frame.height)
+          stack[1].frame = shiftStart
+          stack[1].alphaValue = 0.35
+        }
+      case .popTop:
+        let startCardFrame = NSRect(x: 4, y: 42, width: max(120, g.card.width - 8), height: g.card.height)
+        card.frame = startCardFrame
+        card.alphaValue = 0.35
+        rim.frame = startCardFrame
+        rim.alphaValue = 0.72
+        if !stack.isEmpty {
+          stack[0].frame = g.stack[0].frame.offsetBy(dx: 0, dy: 34)
+          stack[0].alphaValue = 0.55
+        }
+      case .removeStack(let removedIdx):
+        if removedIdx == 0, !stack.isEmpty {
+          stack[0].frame = g.stack[0].frame.offsetBy(dx: 0, dy: 34)
+          stack[0].alphaValue = 0.75
+        }
+      }
+
+      p.contentView = stage
+      p.orderFrontRegardless()
+      NSAnimationContext.runAnimationGroup({ c in
+        c.duration = transitionDuration(for: tr)
+        c.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+        p.animator().setFrame(targetFrame, display: true)
+        card.animator().frame = g.card
+        card.animator().alphaValue = 1.0
+        rim.animator().frame = g.card
+        rim.animator().alphaValue = 0.24
+        for (i, s) in stack.enumerated() {
+          s.animator().frame = g.stack[i].frame
+          s.animator().alphaValue = g.stack[i].alpha
+        }
+      }, completionHandler: {
+        p.invalidateShadow()
+      })
+    } else {
+      presentMicroToast(p, content: stage, frame: targetFrame)
+    }
+  }
+
+  private func transitionDuration(for tr: ToastTransition) -> TimeInterval {
+    switch tr {
+    case .swapFrom: return 0.30
+    case .popTop: return 0.26
+    case .removeStack: return 0.22
+    }
+  }
+
+  private struct DiscToastGeometry {
+    let size: NSSize
+    let card: NSRect
+    let stack: [(frame: NSRect, alpha: CGFloat, radius: CGFloat)]
+  }
+
+  // Rest: stack pills tuck 7pt / 13pt under the card. Hover: card grows down, pills fan out below it.
+  private func discToastGeometry(_ L: DiscToastLayout, expanded: Bool) -> DiscToastGeometry {
+    let w = expanded ? L.expandedWidth : L.restWidth
+    let cardH = expanded ? L.expandedCardHeight : L.restCardHeight
+    var stack: [(frame: NSRect, alpha: CGFloat, radius: CGFloat)] = []
+    for i in 0..<L.stack.count {
+      if expanded {
+        stack.append(i == 0
+          ? (NSRect(x: 0, y: cardH + 7, width: w, height: 30), 0.96, 14)
+          : (NSRect(x: 5, y: cardH + 43, width: w - 10, height: 30), 0.85, 14))
+      } else {
+        stack.append(i == 0
+          ? (NSRect(x: 11, y: cardH - 23, width: w - 22, height: 30), 0.72, 15)
+          : (NSRect(x: 22, y: cardH - 17, width: w - 44, height: 30), 0.45, 15))
+      }
+    }
+    let h = max(cardH, stack.map { $0.frame.maxY }.max() ?? 0)
+    return DiscToastGeometry(size: NSSize(width: w, height: ceil(h)), card: NSRect(x: 0, y: 0, width: w, height: cardH), stack: stack)
+  }
+
+  private func applyDiscToastGeometry(_ L: DiscToastLayout, _ g: DiscToastGeometry, expanded: Bool, animated: Bool, panel: NSPanel?) {
+    let radius: CGFloat = expanded ? 18 : 20
+    updateGlassCornerRadius(L.card, to: radius)
+    L.rim?.layer?.cornerRadius = radius
+    for (i, s) in L.stack.enumerated() { updateGlassCornerRadius(s, to: g.stack[i].radius) }
+    func set(_ v: NSView?, frame: NSRect) { if animated { v?.animator().frame = frame } else { v?.frame = frame } }
+    func fade(_ v: NSView, _ a: CGFloat) { if animated { v.animator().alphaValue = a } else { v.alphaValue = a } }
+    if let p = panel {
+      let target = toastPanelFrame(width: g.size.width, height: g.size.height)
+      if animated { p.animator().setFrame(target, display: true) } else { p.setFrame(target, display: true) }
+    }
+    set(L.card, frame: g.card)
+    set(L.rim, frame: g.card)
+    for (i, s) in L.stack.enumerated() {
+      set(s, frame: g.stack[i].frame)
+      fade(s, g.stack[i].alpha)
+    }
+    L.stackLabels.forEach { fade($0, expanded ? 1 : 0) }
+    L.expandedOnly.forEach { fade($0, expanded ? 1 : 0) }
+  }
+
+  // Hover morph: the top edge stays locked under the menu bar; everything grows strictly downward.
+  private func setMicroToastExpanded(_ expanded: Bool, animated: Bool) {
+    guard let p = microToast, p.isVisible, let L = discToast, expanded != microToastExpanded else { return }
+    microToastExpanded = expanded
+    let g = discToastGeometry(L, expanded: expanded)
+    if expanded { L.expandedOnly.forEach { $0.isHidden = false } }
+    if !animated || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      applyDiscToastGeometry(L, g, expanded: expanded, animated: false, panel: p)
+      if !expanded { L.expandedOnly.forEach { $0.isHidden = true } }
+      p.invalidateShadow()
+      return
+    }
+    NSAnimationContext.runAnimationGroup({ c in
+      c.duration = expanded ? 0.24 : 0.18
+      c.timingFunction = CAMediaTimingFunction(controlPoints: 0.23, 1, 0.32, 1)
+      self.applyDiscToastGeometry(L, g, expanded: expanded, animated: true, panel: p)
+    }, completionHandler: { [weak self] in
+      p.invalidateShadow()
+      guard let self, self.microToastExpanded == expanded, !expanded else { return }
+      L.expandedOnly.forEach { $0.isHidden = true }
+    })
+  }
+
+  // MARK: Staging preview helpers
+
+  private func seedPreviewToastHistory() {
+    let now = Date()
+    let claudeAt = now.addingTimeInterval(-3 * 60)
+    let agyAt = now.addingTimeInterval(-6 * 60)
+    recentToasts = [
+      ToastRecord(noticeId: "preview_claude", title: "Claude suggested diff review", body: "3 modified files in aim2 ready for a quick second opinion.", agent: "Claude", isAlert: false, isSuggestion: true, timeLabel: Self.toastClock.string(from: claudeAt), at: claudeAt,
+                  action: ["label": "Review ↗", "endpoint": "preview:review", "payload": [String: Any]()]),
+      ToastRecord(noticeId: "preview_agy", title: "Antigravity verified E2E keys", body: "All 3 local homes checked in with zero errors.", agent: "Antigravity", isAlert: false, isSuggestion: false, timeLabel: Self.toastClock.string(from: agyAt), at: agyAt, action: nil),
+    ]
+  }
+
+  @objc func previewToastActionable() {
+    seedPreviewToastHistory()
+    showMicroToast(
+      title: "Codex finished in aim2",
+      body: "Completed in 42s · bound session ready to inspect.",
+      action: ["label": "Open Terminal ↗", "endpoint": "preview:terminal", "payload": [String: Any]()],
+      noticeId: "preview_codex",
+      bypassFocusQuiet: true
+    )
+  }
+
+  @objc func previewToastInfo() {
+    seedPreviewToastHistory()
+    showMicroToast(
+      title: "Claude quota reset",
+      body: "5h limit cleared · all agents answering normally.",
+      action: nil,
+      noticeId: "preview_quota",
+      bypassFocusQuiet: true
+    )
+  }
+
+  // Fit text into `maxLines` by dropping whole words (never a mid-word ellipsis).
+  private func fitToastBody(_ text: String, font: NSFont, width: CGFloat, maxLines: Int) -> (text: String, height: CGFloat) {
+    guard !text.isEmpty else { return ("", 0) }
+    let lineH = ceil(font.ascender - font.descender + font.leading)
+    let maxH = lineH * CGFloat(maxLines) + 1
+    func measure(_ s: String) -> CGFloat {
+      ceil((s as NSString).boundingRect(
+        with: NSSize(width: width, height: .greatestFiniteMagnitude),
+        options: [.usesLineFragmentOrigin, .usesFontLeading],
+        attributes: [.font: font]
+      ).height)
+    }
+    let full = measure(text)
+    if full <= maxH { return (text, full) }
+    var words = text.split(separator: " ").map(String.init)
+    while words.count > 1 {
+      words.removeLast()
+      let base = words.joined(separator: " ").trimmingCharacters(in: CharacterSet(charactersIn: " ,;:.-–—"))
+      let candidate = base + "…"
+      let h = measure(candidate)
+      if h <= maxH { return (candidate, h) }
+    }
+    return (text, maxH)
   }
 
   private func scheduleMicroToastDismiss(delay: TimeInterval) {
     microToastTimer?.invalidate()
     microToastTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-      guard let self, !self.microToastHovered else { return }
+      guard let self, !self.microToastHovered, !self.microToastSwiping else { return }
       self.dismissMicroToast(immediate: false)
     }
   }
@@ -2000,42 +3720,51 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
   func dismissMicroToast(immediate: Bool) {
     microToastTimer?.invalidate()
     microToastTimer = nil
+    microToastExpanded = false
+    microToastSwiping = false
+    restoreSwipeRunwayIfNeeded()
     guard let p = microToast, p.isVisible else { return }
     if immediate || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
       p.orderOut(nil)
+      p.alphaValue = 1
       return
     }
-    let up = NSPoint(x: p.frame.origin.x, y: p.frame.origin.y + 5)
+    let up = NSPoint(x: p.frame.origin.x, y: p.frame.origin.y + 6)
     NSAnimationContext.runAnimationGroup({ c in
       c.duration = 0.18
       c.timingFunction = CAMediaTimingFunction(controlPoints: 0.4, 0, 1, 1)
       p.animator().alphaValue = 0
       p.animator().setFrameOrigin(up)
     }, completionHandler: {
-      if p.alphaValue < 0.05 { p.orderOut(nil) }
+      if p.alphaValue < 0.05 {
+        p.orderOut(nil)
+        p.alphaValue = 1
+      }
     })
   }
 
   func showWindow(query: String = "embedded=1&drop=1", triggerReport: Bool = false, animated: Bool = true) {
+    toastFocusQuietUntil = .distantPast
     hidePill()
     let created = (win == nil)
+    let winW: CGFloat = 740, winH: CGFloat = 512
     if win == nil {
-      let w = DropPanel(contentRect: NSRect(x: 0, y: 0, width: 780, height: 500), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+      let w = DropPanel(contentRect: NSRect(x: 0, y: 0, width: winW, height: winH), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
       w.isFloatingPanel = true; w.level = .statusBar; w.backgroundColor = .clear; w.isOpaque = false; w.hasShadow = true; w.isReleasedWhenClosed = false
       w.onCancel = { [weak self] in self?.hideDrop() }
-      let fx = VibrancyContainerView(frame: NSRect(x: 0, y: 0, width: 780, height: 500), material: .popover, cornerRadius: 15)
-      let v = web(query, fx.bounds); v.autoresizingMask = [.width, .height]; fx.addSubview(v)
-      w.contentView = fx; win = w
+      let (host, inner) = makeGlassSurface(frame: NSRect(x: 0, y: 0, width: winW, height: winH), cornerRadius: 22, fallbackMaterial: .hudWindow)
+      let v = web(query, inner.bounds); v.autoresizingMask = [.width, .height]; inner.addSubview(v)
+      w.contentView = host; w.invalidateShadow(); win = w
     }
     guard let w = win else { return }
-    if triggerReport && !created, let v = w.contentView?.subviews.first(where: { $0 is WKWebView }) as? WKWebView {
+    if triggerReport && !created, let v = webViewIn(w) {
       v.evaluateJavaScript("window.dispatchEvent(new CustomEvent('aim-open-report'))", completionHandler: nil)
     }
     if w.isVisible { w.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); return }
     guard let b = item.button, let bw = b.window else { return }
     let r = bw.convertToScreen(b.convert(b.bounds, to: nil)), vf = bw.screen?.visibleFrame ?? .zero
-    let targetX = max(vf.minX + 8, min(r.midX - 390, vf.maxX - 788))
-    let targetY = r.minY - 506
+    let targetX = max(vf.minX + 8, min(r.midX - winW / 2, vf.maxX - winW - 8))
+    let targetY = r.minY - winH - 8
     if !animated {
       w.setFrameOrigin(NSPoint(x: targetX, y: targetY))
       w.alphaValue = 1
@@ -2059,7 +3788,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
   func applicationShouldTerminate(_ s: NSApplication) -> NSApplication.TerminateReply {
     if let o = outside { NSEvent.removeMonitor(o); outside = nil }
     win?.orderOut(nil); pill?.orderOut(nil); spotlight?.orderOut(nil)
-    if isPreviewSetup { return .terminateNow }
+    if isPreviewSetup || isStaging { return .terminateNow }
     if pendingUpdateVersion != nil || fm.fileExists(atPath: appDir + "/staged/pending.json") {
       var r = URLRequest(url: URL(string: base + "/api/update/apply")!)
       r.httpMethod = "POST"; r.timeoutInterval = 4
@@ -2090,9 +3819,9 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     if pill == nil {
       let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 420, height: 112), styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
       p.isFloatingPanel = true; p.level = .statusBar; p.backgroundColor = .clear; p.isOpaque = false; p.hasShadow = true
-      let fx = VibrancyContainerView(frame: NSRect(x: 0, y: 0, width: 420, height: 112), material: .popover, cornerRadius: 16)
-      let v = web("view=pill", fx.bounds); v.autoresizingMask = [.width, .height]; fx.addSubview(v)
-      p.contentView = fx; pill = p
+      let (host, inner) = makeGlassSurface(frame: NSRect(x: 0, y: 0, width: 420, height: 112), cornerRadius: 20, fallbackMaterial: .hudWindow)
+      let v = web("view=pill", inner.bounds); v.autoresizingMask = [.width, .height]; inner.addSubview(v)
+      p.contentView = host; pill = p
     }
     guard let p = pill, let b = item.button, let bw = b.window else { return }
     let r = bw.convertToScreen(b.convert(b.bounds, to: nil))
@@ -2119,8 +3848,17 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     URLSession.shared.dataTask(with: r) { d, _, _ in done(d.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }) }.resume()
   }
 
+  var sseClient: TraySSEClient?
+  func startTraySSE() {
+    let client = TraySSEClient(baseURL: base, tokenProvider: { [weak self] in self?.ensureToken() ?? "" }) { [weak self] in
+      self?.refresh()
+    }
+    sseClient = client
+    client.start()
+  }
+
   func refresh() {
-    call("/api/status") { s in DispatchQueue.main.async {
+    call("/api/tray") { s in DispatchQueue.main.async {
       guard let s else { self.lastConnected = false; self.updateTrayButton(connected: false, heldCount: 0); return }
       let held = s["held"] as? [[String: Any]] ?? []
       let connected = s["connected"] as? Bool ?? false
@@ -2149,8 +3887,9 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         if (n["at"] as? Double ?? 0) / 1000 < self.started { continue }
         let title = n["title"] as? String ?? "MIM"
         let body = n["body"] as? String ?? ""
+        let action = n["action"] as? [String: Any]
         if self.win?.isVisible != true {
-          self.showMicroToast(title: title, body: body)
+          self.showMicroToast(title: title, body: body, action: action, noticeId: id)
         }
         self.write("microtoast \(id)")
       }
@@ -2165,6 +3904,83 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     done()
   }
   func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification, withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) { done([.banner, .sound]) }
+}
+
+final class TraySSEClient: NSObject, URLSessionDataDelegate {
+  private let baseURL: String
+  private let tokenProvider: () -> String
+  private let onEvent: () -> Void
+  private var session: URLSession?
+  private var task: URLSessionDataTask?
+  private var buffer = Data()
+  private var debounceWork: DispatchWorkItem?
+  private var reconnectWork: DispatchWorkItem?
+
+  init(baseURL: String, tokenProvider: @escaping () -> String, onEvent: @escaping () -> Void) {
+    self.baseURL = baseURL
+    self.tokenProvider = tokenProvider
+    self.onEvent = onEvent
+    super.init()
+  }
+
+  func start() {
+    let cfg = URLSessionConfiguration.default
+    cfg.timeoutIntervalForRequest = 3600
+    cfg.timeoutIntervalForResource = 86400
+    session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+    connect()
+  }
+
+  private func connect() {
+    task?.cancel()
+    buffer.removeAll(keepingCapacity: true)
+    let tok = tokenProvider().addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+    guard !tok.isEmpty, let url = URL(string: "\(baseURL)/api/stream?t=\(tok)") else {
+      scheduleReconnect()
+      return
+    }
+    var req = URLRequest(url: url)
+    req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+    let t = session?.dataTask(with: req)
+    task = t
+    t?.resume()
+  }
+
+  private func scheduleReconnect() {
+    reconnectWork?.cancel()
+    let work = DispatchWorkItem { [weak self] in self?.connect() }
+    reconnectWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
+  }
+
+  private func triggerDebouncedRefresh() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      self.debounceWork?.cancel()
+      let work = DispatchWorkItem { [weak self] in self?.onEvent() }
+      self.debounceWork = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+  }
+
+  func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    buffer.append(data)
+    guard let chunk = String(data: buffer, encoding: .utf8) else {
+      if buffer.count > 16384 { buffer.removeAll(keepingCapacity: true) }
+      return
+    }
+    if chunk.contains("event: status") || chunk.contains("event: held") {
+      triggerDebouncedRefresh()
+    }
+    if let lastNL = chunk.lastIndex(of: "\n") {
+      let rem = String(chunk[chunk.index(after: lastNL)...])
+      buffer = Data(rem.utf8)
+    }
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    scheduleReconnect()
+  }
 }
 
 let app = NSApplication.shared

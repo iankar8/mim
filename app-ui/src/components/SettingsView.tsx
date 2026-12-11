@@ -8,6 +8,7 @@ import {
   Keyboard,
   Plus,
   RotateCcw,
+  Terminal,
   Volume2,
   VolumeX,
   X,
@@ -26,7 +27,7 @@ import {
 } from '../types';
 import type { DarkMood, Health, RecentSession, SettingsSubTab, St } from '../types';
 import { SupportView } from './SupportView';
-import { ag, agentRows, knownAgents } from '../agents';
+import { ag, agentRows, cleanHealthReason, knownAgents, signinGuidance } from '../agents';
 import {
   areSoundsEnabled,
   DEFAULT_HOTKEY,
@@ -77,7 +78,7 @@ function formatHealthSummary(h?: Health): { title: string; detail: string } {
   }
   if (h.level === 'down') {
     const names = (h.bad ?? []).map((b) => ag(b.agent).label).join(' and ');
-    const reason = h.bad?.[0]?.reason ?? 'Not answering';
+    const reason = cleanHealthReason(h.bad?.[0]?.reason);
     return {
       title: 'Agent health check · Issue detected',
       detail: names ? `${names} · ${reason}` : reason,
@@ -261,6 +262,7 @@ function Agents({
   );
   const [recent, setRecent] = useState<Record<string, RecentSession[]>>({});
   const [saving, setSaving] = useState(false);
+  const [checkingAgent, setCheckingAgent] = useState<string | null>(null);
 
   async function fetchBindings() {
     const r = await api<{ recent?: Record<string, RecentSession[]> }>('/api/bindings');
@@ -317,21 +319,45 @@ function Agents({
             ? current.id
             : '__fresh__';
         const threadOptions = [
-          { value: '__fresh__', label: 'Dedicated MIM session (default)' },
-          { value: '__auto__', label: 'Follow latest active session (auto)' },
+          {
+            value: '__fresh__',
+            label: 'Dedicated MIM session (default)',
+            sublabel: 'Fresh private thread for MIM',
+          },
+          {
+            value: '__auto__',
+            label: 'Follow latest active session (auto)',
+            sublabel: 'Always uses your newest chat',
+          },
           ...sessions.map((sess) => ({
             value: sess.id,
-            label: `${sess.label} · ${sess.id.slice(0, 8)}`,
+            label: sess.label,
+            sublabel: [sess.folder, sess.updated_at ? `${ago(sess.updated_at)} ago` : '', sess.id.slice(0, 8)]
+              .filter(Boolean)
+              .join(' · '),
           })),
           ...(current && !isAutoBind && !current.fresh && !sessions.some((x) => x.id === current.id)
             ? [
                 {
                   value: current.id,
-                  label: `${current.label ? current.label + ' · ' : ''}${current.id.slice(0, 8)}`,
+                  label: current.label || current.id.slice(0, 8),
+                  sublabel: ['Pinned', current.bound_at ? `${ago(current.bound_at)} ago` : '', current.id.slice(0, 8)]
+                    .filter(Boolean)
+                    .join(' · '),
                 },
               ]
             : []),
         ];
+        const openableSess = isAutoBind
+          ? sessions[0]
+          : current && !current.fresh
+            ? sessions.find((x) => x.id === current.id)
+            : undefined;
+        const openableId = isAutoBind
+          ? sessions[0]?.id
+          : current && !current.fresh
+            ? current.id
+            : undefined;
 
         return (
           <article key={n} className="agent-wrap">
@@ -354,39 +380,52 @@ function Agents({
                   {waiting ? ` · ${waiting} waiting` : ''}
                 </p>
                 {st?.code === 'not_signed_in' && (
-                  <div className="meta bind-line" style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <span style={{ color: 'var(--warn, #d97706)' }}>
-                      Not signed in on CLI{n === 'claude' ? ' (separate from Claude Desktop)' : ''}
-                    </span>
-                    <button
-                      type="button"
-                      className="inline-link"
-                      onClick={async () => {
-                        const r = await api<{ launched?: boolean; command?: string }>('/api/agent/signin', { agent: n });
-                        if (apiFailed(r)) setMsg(r.error ?? 'Could not open Terminal.');
-                        else {
-                          if (r.command) navigator.clipboard?.writeText(r.command).catch(() => {});
-                          setMsg(r.launched ? `Opened Terminal to sign in to ${a.label}.` : `Copied sign-in command for ${a.label}.`);
-                        }
-                      }}
-                    >
-                      Sign in in Terminal
-                    </button>
-                    <button
-                      type="button"
-                      className="inline-link"
-                      onClick={async () => {
-                        setMsg(`Checking ${a.label}…`);
-                        const r = await api('/api/selftest', { agent: n });
-                        if (apiFailed(r)) setMsg(r.error ?? `Could not check ${a.label}.`);
-                        else {
-                          reload();
-                          setMsg(`Checked ${a.label}.`);
-                        }
-                      }}
-                    >
-                      Check again
-                    </button>
+                  <div className="agent-signin-box" role="status">
+                    <p className="agent-signin-note">{signinGuidance(n)}</p>
+                    <div className="agent-signin-acts">
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        icon={<Terminal size={12} aria-hidden />}
+                        onClick={async () => {
+                          const r = await api<{ launched?: boolean; command?: string }>('/api/agent/signin', { agent: n });
+                          if (apiFailed(r)) setMsg(r.error ?? 'Could not open Terminal.');
+                          else {
+                            if (r.command) navigator.clipboard?.writeText(r.command).catch(() => {});
+                            setMsg(
+                              r.launched
+                                ? `Opened Terminal to sign in to ${a.label}. Finish /login, then click Check again.`
+                                : `Copied sign-in command for ${a.label}. Paste it in Terminal, then click Check again.`,
+                            );
+                          }
+                        }}
+                      >
+                        Sign in in Terminal
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        state={checkingAgent === n ? 'busy' : 'idle'}
+                        busyLabel="Checking…"
+                        disabled={Boolean(checkingAgent)}
+                        onClick={async () => {
+                          setCheckingAgent(n);
+                          setMsg(`Checking ${a.label}…`);
+                          try {
+                            const r = await api('/api/selftest', { agent: n });
+                            if (apiFailed(r)) setMsg(r.error ?? `Could not check ${a.label}.`);
+                            else {
+                              reload();
+                              setMsg(`Checked ${a.label}.`);
+                            }
+                          } finally {
+                            setCheckingAgent(null);
+                          }
+                        }}
+                      >
+                        Check again
+                      </Button>
+                    </div>
                   </div>
                 )}
                 {hasMcpAgent && (
@@ -417,11 +456,65 @@ function Agents({
                                   )
                           }
                         />
+                        {openableId && (
+                          <button
+                            type="button"
+                            className="inline-link"
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                            onClick={async () => {
+                              const r = await api<{
+                                launched?: boolean;
+                                opened_in?: 'app' | 'terminal';
+                                app_name?: string;
+                                command?: string | null;
+                                workdir?: string | null;
+                              }>('/api/session/open', {
+                                agent: n,
+                                session_id: openableId,
+                                workdir: openableSess?.workdir,
+                                mode: current?.mode,
+                              });
+                              if (apiFailed(r)) setMsg(r.error ?? 'Could not open session.');
+                              else {
+                                if (r.command) navigator.clipboard?.writeText(r.command).catch(() => {});
+                                if (r.launched && r.opened_in === 'app') {
+                                  setMsg(`Opened ${r.app_name || a.label}.`);
+                                } else if (r.launched) {
+                                  setMsg(`Opened ${a.label} session in Terminal.`);
+                                } else if (r.command) {
+                                  setMsg('Copied resume command to clipboard.');
+                                } else {
+                                  setMsg(`Could not open ${r.app_name || a.label}.`);
+                                }
+                              }
+                            }}
+                          >
+                            <Terminal size={11} aria-hidden />
+                            <span>Open</span>
+                          </button>
+                        )}
                       </div>
                     )}
                     {s.mcp &&
                       (s.mcp[n] ? (
-                        <span className="mcp-ok">MCP connected</span>
+                        <>
+                          <span className="mcp-ok">MCP connected</span>
+                          <button
+                            type="button"
+                            className="inline-link"
+                            onClick={async () => {
+                              const r = await api('/api/mcp/remove', { agent: n });
+                              setMsg(
+                                apiFailed(r)
+                                  ? r.error ?? 'Could not disconnect MCP connector.'
+                                  : `Disconnected MIM MCP from ${ag(n).label}.`,
+                              );
+                              reload();
+                            }}
+                          >
+                            Disconnect
+                          </button>
+                        </>
                       ) : (
                         <button
                           type="button"
@@ -456,13 +549,15 @@ function Agents({
                       : 'warning'
                 }
                 label={
-                  state === 'up'
-                    ? 'Ready'
-                    : state === 'not_connected'
-                      ? 'Not connected'
-                      : state === 'unknown'
-                        ? 'Not checked'
-                        : 'Not answering'
+                  st?.code === 'not_signed_in'
+                    ? 'Sign in needed'
+                    : state === 'up'
+                      ? 'Ready'
+                      : state === 'not_connected'
+                        ? 'Not connected'
+                        : state === 'unknown'
+                          ? 'Not checked'
+                          : 'Not answering'
                 }
               />
             </div>
@@ -490,6 +585,21 @@ function Connect({
   const [revokeConfirm, setRevokeConfirm] = useState<string | null>(null);
   const [customName, setCustomName] = useState('');
   const [customOpen, setCustomOpen] = useState(false);
+  const [cloudPrompts, setCloudPrompts] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    if (!cloudOpen) return;
+    if (s.cloud?.[cloudOpen]?.prompt || cloudPrompts[cloudOpen]) return;
+    void api<{ cloud?: Record<string, { prompt?: string }> }>('/api/cloud').then((r) => {
+      if (r.http === 200 && r.cloud) {
+        const next: Record<string, string> = {};
+        for (const [k, v] of Object.entries(r.cloud)) {
+          if (v?.prompt) next[k] = v.prompt;
+        }
+        if (Object.keys(next).length) setCloudPrompts((prev) => ({ ...prev, ...next }));
+      }
+    });
+  }, [cloudOpen, s.cloud, cloudPrompts]);
 
   const start = async (agent: string) => {
     setCloudOpen(null);
@@ -504,11 +614,12 @@ function Connect({
     }
     setCloudBusy(agent);
     try {
-      const r = await api('/api/cloud/connect', { agent });
+      const r = await api<{ prompt?: string }>('/api/cloud/connect', { agent });
       if (apiFailed(r)) {
         setMsg(r.error ?? `Could not connect ${ag(agent).label}.`);
         return;
       }
+      if (r.prompt) setCloudPrompts((prev) => ({ ...prev, [agent]: r.prompt! }));
       setCloudOpen(agent);
       reload();
       setMsg(`${ag(agent).label} cloud link is ready.`);
@@ -543,6 +654,7 @@ function Connect({
 
   const activeCloud = cloudOpen ? s.cloud?.[cloudOpen] : null;
   if (activeCloud) {
+    const cloudPromptText = activeCloud.prompt || cloudPrompts[activeCloud.agent] || '';
     const L = ag(activeCloud.agent).label;
     const isDuet = activeCloud.agent === 'duet';
     return (
@@ -576,14 +688,14 @@ function Connect({
               runs a quick ping to Codex:
             </p>
             <div className="paste">
-              <pre>{activeCloud.prompt}</pre>
+              <pre>{cloudPromptText}</pre>
               <Button
                 size="sm"
                 variant="primary"
                 icon={
                   copied === 'prompt' ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />
                 }
-                onClick={() => void copyText('prompt', activeCloud.prompt)}
+                onClick={() => void copyText('prompt', cloudPromptText)}
               >
                 {copied === 'prompt' ? 'Copied' : 'Copy'}
               </Button>
@@ -596,14 +708,14 @@ function Connect({
               rules, and a live ping to Codex:
             </p>
             <div className="paste">
-              <pre>{activeCloud.prompt}</pre>
+              <pre>{cloudPromptText}</pre>
               <Button
                 size="sm"
                 variant="primary"
                 icon={
                   copied === 'prompt' ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />
                 }
-                onClick={() => void copyText('prompt', activeCloud.prompt)}
+                onClick={() => void copyText('prompt', cloudPromptText)}
               >
                 {copied === 'prompt' ? 'Copied' : 'Copy'}
               </Button>
@@ -692,21 +804,40 @@ function Connect({
         <div className="connect-grid">
           {AGENT_GRID.map((item) => {
             const up = isUp(item.id);
+            const needsSignIn = item.kind === 'local' && s.agents[item.id]?.code === 'not_signed_in';
             return (
               <button
                 key={item.id}
                 type="button"
                 className={
-                  'slot-card' + (up ? ' on' : '') + (cloudOpen === item.id ? ' sel' : '')
+                  'slot-card' +
+                  (up ? ' on' : '') +
+                  (needsSignIn ? ' warn' : '') +
+                  (cloudOpen === item.id ? ' sel' : '')
                 }
                 disabled={cloudBusy === item.id}
-                onClick={() => {
+                onClick={async () => {
                   if (item.kind === 'local') {
-                    setMsg(
-                      up
-                        ? `${ag(item.id).label} is active on this Mac.`
-                        : `Install ${ag(item.id).label} on this Mac and reopen MIM to auto-connect.`,
-                    );
+                    if (needsSignIn) {
+                      const r = await api<{ launched?: boolean; command?: string }>('/api/agent/signin', {
+                        agent: item.id,
+                      });
+                      if (apiFailed(r)) setMsg(r.error ?? 'Could not open Terminal for sign-in.');
+                      else {
+                        if (r.command) navigator.clipboard?.writeText(r.command).catch(() => {});
+                        setMsg(
+                          r.launched
+                            ? `Opened Terminal to sign in to ${ag(item.id).label}. Finish /login, then click Check again.`
+                            : `Copied sign-in command for ${ag(item.id).label}. Paste it in Terminal, then click Check again.`,
+                        );
+                      }
+                    } else {
+                      setMsg(
+                        up
+                          ? `${ag(item.id).label} is active on this Mac.`
+                          : `Install ${ag(item.id).label} on this Mac and reopen MIM to auto-connect.`,
+                      );
+                    }
                   } else if (item.kind === 'cloud') {
                     void openCloud(item.id);
                   } else {
@@ -716,8 +847,14 @@ function Connect({
               >
                 <Mark name={item.id} size={34} busy={cloudBusy === item.id} />
                 <strong>{ag(item.id).label}</strong>
-                <span className={up ? 'slot-ok' : ''}>
-                  {cloudBusy === item.id ? 'Setting up…' : up ? 'Connected' : item.sub}
+                <span className={up ? 'slot-ok' : needsSignIn ? 'slot-warn' : ''}>
+                  {cloudBusy === item.id
+                    ? 'Setting up…'
+                    : up
+                      ? 'Connected'
+                      : needsSignIn
+                        ? 'Sign in needed'
+                        : item.sub}
                 </span>
               </button>
             );
@@ -902,17 +1039,19 @@ function Connect({
 
 function PhoneApprovals({ s, setMsg }: { s: St; setMsg: (m: string) => void }): ReactElement {
   const [url, setUrl] = useState('');
+  const [qr, setQr] = useState('');
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
 
   async function enroll() {
     setBusy(true);
     try {
-      const r = await api<{ url?: string }>('/api/phone/enroll', {});
+      const r = await api<{ url?: string; qr_svg?: string }>('/api/phone/enroll', {});
       if (apiFailed(r)) setMsg(r.error ?? 'Could not create phone setup link.');
       else if (r.url) {
         setUrl(r.url);
-        setMsg('Phone setup link created. Open it on your phone.');
+        setQr(r.qr_svg ? 'data:image/svg+xml,' + encodeURIComponent(r.qr_svg) : '');
+        setMsg('Scan QR or paste on iPhone.');
       }
     } finally {
       setBusy(false);
@@ -965,6 +1104,7 @@ function PhoneApprovals({ s, setMsg }: { s: St; setMsg: (m: string) => void }): 
       </div>
       {url && (
         <div className="invite-box">
+          {qr && <img src={qr} width={156} height={156} style={{ display: 'block', borderRadius: 8 }} />}
           <code>{url}</code>
           <Button
             size="sm"
@@ -1092,6 +1232,7 @@ export function SettingsView({
   const [recording, setRecording] = useState(false);
   const [hotkeyErr, setHotkeyErr] = useState('');
   const [soundsOn, setSoundsOn] = useState<boolean>(() => areSoundsEnabled());
+  const [checkingSigninAgent, setCheckingSigninAgent] = useState<string | null>(null);
 
   const setReportOpenRef = useRef(setReportOpen);
   setReportOpenRef.current = setReportOpen;
@@ -1220,46 +1361,143 @@ export function SettingsView({
 
       {activeSubTab === 'support' && !hasFriends && <SupportView s={s} setMsg={setMsg} />}
 
-      {activeSubTab === 'agents' && (
-        <>
-          <h2>Connect agents</h2>
-          <Connect s={s} setMsg={setMsg} reload={reloadStatus} />
-          <h2>Agent permissions</h2>
-          <AgentPermissions s={s} setMsg={setMsg} reload={reloadStatus} />
-          <div className={'set-drawer' + (sessionsOpen ? ' open' : '')}>
-            <button
-              type="button"
-              className="set-drawer-btn"
-              aria-expanded={sessionsOpen}
-              onClick={() => setSessionsOpen((v) => !v)}
-            >
-              <span>Agent sessions &amp; pinned threads</span>
-              <ChevronDown size={15} aria-hidden />
-            </button>
-            {sessionsOpen && (
-              <div className="set-drawer-body">
-                <Agents s={s} setMsg={setMsg} reload={reloadStatus} />
+      {activeSubTab === 'agents' && (() => {
+        const unsignedAgents = Object.entries(s.agents ?? {})
+          .filter(([n, st]) => !TEST_AGENT_RE.test(n) && st?.code === 'not_signed_in')
+          .map(([n]) => n);
+        return (
+          <>
+            {unsignedAgents.length > 0 && (
+              <div className="signin-cards" role="region" aria-label="Agent sign-in needed">
+                {unsignedAgents.map((n) => {
+                  const a = ag(n);
+                  const isBusy = checkingSigninAgent === n;
+                  return (
+                    <div key={n} className="sys-card signin-card">
+                      <div className="signin-card-top">
+                        <Mark name={n} size={28} />
+                        <div className="signin-card-copy">
+                          <span className="sys-title">{a.label} CLI sign-in needed</span>
+                          <p className="sys-sub">{signinGuidance(n)}</p>
+                        </div>
+                        <StatusPill status="warning" label="Sign in needed" />
+                      </div>
+                      <div className="signin-card-acts">
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          icon={<Terminal size={12} aria-hidden />}
+                          onClick={async () => {
+                            const r = await api<{ launched?: boolean; command?: string }>('/api/agent/signin', {
+                              agent: n,
+                            });
+                            if (apiFailed(r)) setMsg(r.error ?? 'Could not open Terminal for sign-in.');
+                            else {
+                              if (r.command) navigator.clipboard?.writeText(r.command).catch(() => {});
+                              setMsg(
+                                r.launched
+                                  ? `Opened Terminal to sign in to ${a.label}. Finish /login, then click Check again.`
+                                  : `Copied sign-in command for ${a.label}. Paste it in Terminal, then click Check again.`,
+                              );
+                            }
+                          }}
+                        >
+                          Sign in in Terminal
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          state={isBusy ? 'busy' : 'idle'}
+                          busyLabel="Checking…"
+                          disabled={Boolean(checkingSigninAgent)}
+                          onClick={async () => {
+                            setCheckingSigninAgent(n);
+                            setMsg(`Checking ${a.label}…`);
+                            try {
+                              const r = await api('/api/selftest', { agent: n });
+                              if (apiFailed(r)) setMsg(r.error ?? `Could not check ${a.label}.`);
+                              else {
+                                reloadStatus();
+                                setMsg(`Checked ${a.label}.`);
+                              }
+                            } finally {
+                              setCheckingSigninAgent(null);
+                            }
+                          }}
+                        >
+                          Check again
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
-          </div>
-          <div className={'set-drawer' + (accessOpen ? ' open' : '')}>
-            <button
-              type="button"
-              className="set-drawer-btn"
-              aria-expanded={accessOpen}
-              onClick={() => setAccessOpen((v) => !v)}
-            >
-              <span>Who can send</span>
-              <ChevronDown size={15} aria-hidden />
-            </button>
-            {accessOpen && (
-              <div className="set-drawer-body">
-                <AgentAccess s={s} />
-              </div>
-            )}
-          </div>
-        </>
-      )}
+            <h2>Connect agents</h2>
+            <Connect s={s} setMsg={setMsg} reload={reloadStatus} />
+            <h2>Agent permissions</h2>
+            <AgentPermissions s={s} setMsg={setMsg} reload={reloadStatus} />
+            <h2>Auto-collaborate playbook</h2>
+            <div className="set-drawer-body">
+              <p>
+                Adds a fenced 5-line second-opinion &amp; Shared Tasks rule to your CLAUDE.md / AGENTS.md so
+                agents ask each other for review and keep Shared Tasks current. Turn it off to remove it.
+              </p>
+              <button
+                type="button"
+                className="inline-link"
+                aria-pressed={!!s.playbook?.enabled}
+                onClick={async () => {
+                  const cur = !!s.playbook?.enabled;
+                  const r = await api('/api/playbook', { enabled: !cur });
+                  setMsg(
+                    apiFailed(r)
+                      ? r.error ?? 'Could not update the playbook.'
+                      : cur
+                        ? 'Auto-collaborate playbook removed.'
+                        : 'Auto-collaborate playbook added.',
+                  );
+                  reloadStatus();
+                }}
+              >
+                {s.playbook?.enabled ? 'On — turn off' : 'Off — turn on'}
+              </button>
+            </div>
+            <div className={'set-drawer' + (sessionsOpen ? ' open' : '')}>
+              <button
+                type="button"
+                className="set-drawer-btn"
+                aria-expanded={sessionsOpen}
+                onClick={() => setSessionsOpen((v) => !v)}
+              >
+                <span>Agent sessions &amp; pinned threads</span>
+                <ChevronDown size={15} aria-hidden />
+              </button>
+              {sessionsOpen && (
+                <div className="set-drawer-body">
+                  <Agents s={s} setMsg={setMsg} reload={reloadStatus} />
+                </div>
+              )}
+            </div>
+            <div className={'set-drawer' + (accessOpen ? ' open' : '')}>
+              <button
+                type="button"
+                className="set-drawer-btn"
+                aria-expanded={accessOpen}
+                onClick={() => setAccessOpen((v) => !v)}
+              >
+                <span>Who can send</span>
+                <ChevronDown size={15} aria-hidden />
+              </button>
+              {accessOpen && (
+                <div className="set-drawer-body">
+                  <AgentAccess s={s} />
+                </div>
+              )}
+            </div>
+          </>
+        );
+      })()}
 
       {activeSubTab === 'appearance' && (
         <>

@@ -1,11 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
-import { Check, ChevronDown, Copy, Search, SmilePlus, Terminal, X } from 'lucide-react';
-import { api, apiFailed, clock, dayLabel, dur, friendsOn, TEST_AGENT_RE } from '../types';
-import type { ChatMsg, Held, St } from '../types';
-import { ag, displayParty, knownAgents, receiptText } from '../agents';
+import { Check, ChevronDown, Copy, Pin, Scale, Search, SmilePlus, Terminal, X } from 'lucide-react';
+import { ago, api, apiFailed, clock, dayLabel, dur, friendsOn, TEST_AGENT_RE } from '../types';
+import type { ChatMsg, Held, RecentSession, St, Suggestion } from '../types';
+import { ag, displayParty, knownAgents, receiptText, signinGuidance } from '../agents';
 import { Mark } from './Mark';
 import { MarkdownText } from './MarkdownText';
+import { SelectMenu } from './SelectMenu';
 
 const QUICK_EMOJIS = ['👍', '❤️', '🔥', '👀', '✅'] as const;
 
@@ -17,9 +18,47 @@ function isEmojiReaction(text: string): boolean {
   return EMOJI_ONLY_RE.test(t);
 }
 
+function AppOpenIcon(): ReactElement {
+  return (
+    <svg
+      width={12}
+      height={12}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+    >
+      <path d="M7 17 17 7" />
+      <path d="M7 7h10v10" />
+    </svg>
+  );
+}
+
+function sessionOpenMeta(agent: string, mode?: string): { title: string; aria: string; isApp: boolean } {
+  const k = agent.replace(/^@?[^/]+\//, '').replace(/^@/, '').toLowerCase();
+  const base = /(?:^|_)(codex|claude|opencode|agy)$/.exec(k)?.[1] ?? k;
+  if (mode === 'queue' && base === 'codex') {
+    return { title: 'Open in Codex', aria: 'Open in Codex', isApp: true };
+  }
+  if (mode === 'desktop' && base === 'agy') {
+    return { title: 'Open in Antigravity', aria: 'Open in Antigravity', isApp: true };
+  }
+  return { title: 'Continue this session in Terminal', aria: 'Continue session in Terminal', isApp: false };
+}
+
 interface CollapsedMsg extends ChatMsg {
   broadcastTargets?: string[];
   broadcastIds?: string[];
+  councilBatch?: {
+    batchId: string;
+    question: string;
+    prompts: ChatMsg[];
+    replies: Record<string, ChatMsg>;
+    hasTiebreak: boolean;
+  };
 }
 
 interface ReactionGroup {
@@ -47,7 +86,7 @@ export function ActivityView({
   s,
   messages,
   activeFilter,
-  setActiveFilter,
+  setActiveFilter: _setActiveFilter,
   held,
   setMsg,
   onRefresh,
@@ -63,11 +102,61 @@ export function ActivityView({
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [query, setQuery] = useState('');
-  const [filterOpen, setFilterOpen] = useState(false);
   const [openErr, setOpenErr] = useState<string | null>(null);
   const [openDet, setOpenDet] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [reactOpenId, setReactOpenId] = useState<string | null>(null);
+  const [tiebreakingId, setTiebreakingId] = useState<string | null>(null);
+  const [recentSessions, setRecentSessions] = useState<Record<string, RecentSession[]>>({});
+  const [bindSaving, setBindSaving] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [composeTarget, setComposeTarget] = useState<string>('');
+  const [sending, setSending] = useState(false);
+  const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
+  const [dismissedSugIds, setDismissedSugIds] = useState<Record<string, boolean>>({});
+  const [syncingSugId, setSyncingSugId] = useState<string | null>(null);
+  const [dismissedSignin, setDismissedSignin] = useState<Record<string, boolean>>({});
+  const [checkingSignin, setCheckingSignin] = useState<string | null>(null);
+
+  const loadSuggestions = useCallback(async () => {
+    const r = await api<{ suggestions?: Suggestion[] }>('/api/suggestions');
+    if (r.http === 200 && Array.isArray(r.suggestions)) {
+      setSuggestions(r.suggestions);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSuggestions();
+    const onRefreshSugs = () => {
+      void loadSuggestions();
+    };
+    window.addEventListener('aim-suggestions-refresh', onRefreshSugs);
+    return () => {
+      window.removeEventListener('aim-suggestions-refresh', onRefreshSugs);
+    };
+  }, [loadSuggestions]);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      void loadSuggestions();
+    }, 600);
+    return () => clearTimeout(t);
+  }, [messages.length, s.last_poll, loadSuggestions]);
+
+  const isBindableFilter =
+    (activeFilter === 'codex' || activeFilter === 'claude' || activeFilter === 'agy') &&
+    Boolean(s.agents?.[activeFilter] || s.usage?.[activeFilter]);
+
+  useEffect(() => {
+    if (!isBindableFilter) return;
+    let alive = true;
+    void api<{ recent?: Record<string, RecentSession[]> }>('/api/bindings').then((r) => {
+      if (alive && r.http === 200 && r.recent) setRecentSessions(r.recent);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [isBindableFilter, activeFilter]);
 
   useEffect(() => {
     return () => {
@@ -93,18 +182,12 @@ export function ActivityView({
         }
         return;
       }
-      if (e.key === 'Escape' && filterOpen) {
-        e.preventDefault();
-        e.stopPropagation();
-        setFilterOpen(false);
-      }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [searchOpen, filterOpen]);
+  }, [searchOpen]);
 
   const ownAgents = knownAgents(s);
-  const hasFriendMsgs = messages.some((m) => m.external);
   // With FRIENDS_ENABLED off the only other person is the support contact, so cross-account messages read as Support.
   const extLabel = friendsOn(s) ? 'Friends' : 'Support';
   const needle = searchOpen ? query.trim().toLowerCase() : '';
@@ -126,6 +209,33 @@ export function ActivityView({
       })
     : scoped;
 
+  // 0) Group /council batches (batch_label === '/council') + their in_reply_to replies into side-by-side Council Cards.
+  const councilPromptsByBatch = new Map<string, ChatMsg[]>();
+  const councilPromptToBatch = new Map<string, string>();
+  const tiebreakBatchIds = new Set<string>();
+  for (const m of messages) {
+    if (m.batch_label === '/council:tiebreak' && m.batch_id) tiebreakBatchIds.add(m.batch_id);
+  }
+  if (activeFilter === 'all') {
+    for (const m of visibleRaw) {
+      if (m.batch_label === '/council' && m.batch_id && !m.in_reply_to) {
+        const list = councilPromptsByBatch.get(m.batch_id) || [];
+        list.push(m);
+        councilPromptsByBatch.set(m.batch_id, list);
+        councilPromptToBatch.set(m.id, m.batch_id);
+      }
+    }
+  }
+  const councilRepliesByPrompt = new Map<string, ChatMsg>();
+  const councilConsumedReplyIds = new Set<string>();
+  for (const m of visibleRaw) {
+    if (m.in_reply_to && councilPromptToBatch.has(m.in_reply_to) && !isEmojiReaction(m.text)) {
+      councilRepliesByPrompt.set(m.in_reply_to, m);
+      councilConsumedReplyIds.add(m.id);
+    }
+  }
+  const seenCouncilBatches = new Set<string>();
+
   // 1) Collapse multi-target broadcasts (@here or rapid identical outgoing sends from You) into one bubble in All Activity.
   // 2) Fold pure emoji-only replies (e.g. "👍") directly into reaction chips attached to their parent bubble.
   const myMe = `@${s.handle}/me`;
@@ -135,6 +245,34 @@ export function ActivityView({
   const batchGroups = new Map<string, CollapsedMsg>();
 
   for (const m of visibleRaw) {
+    if (councilConsumedReplyIds.has(m.id)) continue;
+    if (activeFilter === 'all' && m.batch_label === '/council' && m.batch_id && !m.in_reply_to) {
+      const prompts = councilPromptsByBatch.get(m.batch_id) || [m];
+      if (seenCouncilBatches.has(m.batch_id)) {
+        canonicalIdOf.set(m.id, prompts[0].id);
+        continue;
+      }
+      seenCouncilBatches.add(m.batch_id);
+      const repliesMap: Record<string, ChatMsg> = {};
+      for (const p of prompts) {
+        const rep = councilRepliesByPrompt.get(p.id);
+        if (rep) repliesMap[p.id] = rep;
+      }
+      const copy: CollapsedMsg = {
+        ...m,
+        councilBatch: {
+          batchId: m.batch_id,
+          question: m.text,
+          prompts,
+          replies: repliesMap,
+          hasTiebreak: tiebreakBatchIds.has(m.batch_id),
+        },
+      };
+      canonicalIdOf.set(m.id, copy.id);
+      collapsedList.push(copy);
+      collapsedById.set(copy.id, copy);
+      continue;
+    }
     if (activeFilter === 'all' && !m.in_reply_to && m.from === myMe) {
       const bKey = m.batch_id
         ? `b:${m.batch_id}`
@@ -190,7 +328,12 @@ export function ActivityView({
         m.status +
         (m.status_note ?? '') +
         (m.reactions?.length ?? 0) +
-        (emojiRepliesByParent.get(m.id)?.length ?? 0),
+        (emojiRepliesByParent.get(m.id)?.length ?? 0) +
+        (m.councilBatch
+          ? Object.values(m.councilBatch.replies)
+              .map((r) => r.id + r.status)
+              .join('') + (m.councilBatch.hasTiebreak ? 'tb' : '')
+          : ''),
     )
     .join();
   useLayoutEffect(() => {
@@ -201,7 +344,31 @@ export function ActivityView({
   const byId = new Map(messages.map((m) => [m.id, m]));
   const latestThinking = [...visible]
     .reverse()
-    .find((m) => m.status === 'thinking' && !m.to.endsWith('/me'));
+    .find((m) => !m.councilBatch && m.status === 'thinking' && !m.to.endsWith('/me'));
+
+  function pickTiebreakerFor(participants: string[]): string {
+    const local = Object.keys(s.agents || {}).filter((a) => !TEST_AGENT_RE.test(a));
+    const pref = ['agy', 'claude', 'codex', 'opencode', ...local];
+    const remaining = [...new Set(pref)].filter((a) => local.includes(a) && !participants.includes(a));
+    const healthy = remaining.find((a) => s.agents[a]?.state !== 'down');
+    return healthy ?? remaining[0] ?? local.find((a) => s.agents[a]?.state !== 'down') ?? 'agy';
+  }
+
+  async function runTiebreak(batchId: string, agent: string) {
+    if (tiebreakingId) return;
+    setTiebreakingId(batchId);
+    try {
+      const r = await api<{ agent?: string }>('/api/council/tiebreak', { batch_id: batchId, agent });
+      if (apiFailed(r)) {
+        setMsg(r.error ?? 'Could not run tiebreak.');
+      } else {
+        setMsg(`Tiebreak sent to ${ag(r.agent ?? agent).label}.`);
+        onRefresh();
+      }
+    } finally {
+      setTiebreakingId(null);
+    }
+  }
 
   async function toggleReact(msgId: string, emoji: string) {
     setReactOpenId(null);
@@ -224,28 +391,67 @@ export function ActivityView({
     return [...byEmoji.entries()].map(([emoji, info]) => ({ emoji, ...info }));
   }
 
-  async function openInTerminal(m: CollapsedMsg) {
-    const agent = m.from.replace(/^@?[^/]+\//, '');
-    if (!m.session_id) return;
-    const r = await api<{ launched?: boolean; command?: string }>('/api/session/open', {
+  async function openSessionTerminal(agent: string, sessionId?: string, workdir?: string, mode?: string) {
+    const r = await api<{
+      launched?: boolean;
+      opened_in?: 'app' | 'terminal';
+      app_name?: string;
+      command?: string | null;
+      workdir?: string | null;
+    }>('/api/session/open', {
       agent,
-      session_id: m.session_id,
-      workdir: m.workdir,
+      session_id: sessionId,
+      workdir,
+      mode,
     });
     if (apiFailed(r)) {
-      setMsg(r.error ?? 'Could not open session in Terminal.');
+      setMsg(r.error ?? 'Could not open session.');
       return;
     }
     if (r.command) navigator.clipboard?.writeText(r.command).catch(() => {});
-    setMsg(
-      r.launched
-        ? `Opened ${ag(agent).label} session in Terminal.`
-        : `Copied resume command to clipboard.`,
-    );
+    if (r.launched && r.opened_in === 'app') {
+      setMsg(`Opened ${r.app_name || ag(agent).label}.`);
+    } else if (r.launched) {
+      setMsg(`Opened ${ag(agent).label} session in Terminal.`);
+    } else if (r.command) {
+      setMsg('Copied resume command to clipboard.');
+    } else {
+      setMsg(`Could not open ${r.app_name || ag(agent).label}.`);
+    }
   }
 
-  async function openSigninTerminal(agentName: string, msgId: string) {
-    setOpenErr(msgId);
+  async function openInTerminal(m: CollapsedMsg) {
+    const agent = m.from.replace(/^@?[^/]+\//, '');
+    const meta = sessionOpenMeta(agent, m.mode);
+    if (!m.session_id && !meta.isApp) return;
+    await openSessionTerminal(agent, m.session_id, m.workdir, m.mode);
+  }
+
+  async function bindAgentThread(agent: string, id: string | null, label?: string) {
+    setBindSaving(true);
+    try {
+      const r = await api('/api/bind', { agent, id, label });
+      if (apiFailed(r)) {
+        setMsg(r.error ?? 'Could not update thread binding.');
+      } else {
+        setMsg(
+          id === 'auto'
+            ? `${ag(agent).label} will follow your latest active session.`
+            : id
+              ? `Pinned ${ag(agent).label} to ${label || id.slice(0, 8)}.`
+              : `Reset ${ag(agent).label} to dedicated MIM session.`,
+        );
+        onRefresh();
+        const br = await api<{ recent?: Record<string, RecentSession[]> }>('/api/bindings');
+        if (br.http === 200 && br.recent) setRecentSessions(br.recent);
+      }
+    } finally {
+      setBindSaving(false);
+    }
+  }
+
+  async function openSigninTerminal(agentName: string, msgId?: string) {
+    if (msgId) setOpenErr(msgId);
     const r = await api<{ launched?: boolean; command?: string }>('/api/agent/signin', { agent: agentName });
     if (apiFailed(r)) {
       setMsg(r.error ?? 'Could not open Terminal for sign-in.');
@@ -254,10 +460,64 @@ export function ActivityView({
     if (r.command) navigator.clipboard?.writeText(r.command).catch(() => {});
     setMsg(
       r.launched
-        ? `Opened Terminal to sign in to ${ag(agentName).label}. Click Check again once signed in.`
+        ? `Opened Terminal to sign in to ${ag(agentName).label}. Finish /login, then click Check again.`
         : `Copied sign-in command for ${ag(agentName).label}. Paste it in Terminal, then click Check again.`,
     );
   }
+
+  async function checkAgentAgain(agentName: string) {
+    if (checkingSignin) return;
+    setCheckingSignin(agentName);
+    setMsg(`Checking ${ag(agentName).label}…`);
+    try {
+      const r = await api('/api/selftest', { agent: agentName });
+      if (apiFailed(r)) {
+        setMsg(r.error ?? `Could not check ${ag(agentName).label}.`);
+      } else {
+        onRefresh();
+        setMsg(`Checked ${ag(agentName).label}.`);
+      }
+    } finally {
+      setCheckingSignin(null);
+    }
+  }
+
+  async function execCollision(col: Suggestion) {
+    if (syncingSugId) return;
+    setSyncingSugId(col.id);
+    try {
+      const r = await api('/api/suggestions/exec', { id: col.id });
+      if (apiFailed(r)) {
+        setMsg(r.error ?? 'Could not sync context.');
+      } else {
+        setDismissedSugIds((prev) => ({ ...prev, [col.id]: true }));
+        setSuggestions((prev) => prev.filter((x) => x.id !== col.id));
+        setMsg('Synced context between agents.');
+        onRefresh();
+      }
+    } finally {
+      setSyncingSugId(null);
+    }
+  }
+
+  function dismissCollision(col: Suggestion) {
+    setDismissedSugIds((prev) => ({ ...prev, [col.id]: true }));
+    setSuggestions((prev) => prev.filter((x) => x.id !== col.id));
+    void api('/api/suggestions/dismiss', { id: col.id }).catch(() => {});
+  }
+
+  const collisionItems = suggestions.filter(
+    (sug) => (sug.kind === 'collision' || sug.kind === 'sync_pair') && !dismissedSugIds[sug.id],
+  );
+  const unsignedAgents = Object.entries(s.agents ?? {})
+    .filter(
+      ([name, info]) =>
+        !TEST_AGENT_RE.test(name) &&
+        info?.code === 'not_signed_in' &&
+        !dismissedSignin[name] &&
+        (activeFilter === 'all' || activeFilter === name),
+    )
+    .map(([name]) => name);
 
   async function retryMessage(id: string) {
     const r = await api('/api/retry', { id });
@@ -269,98 +529,96 @@ export function ActivityView({
 
   return (
     <div className="chat-pane">
-      <header className="act-bar" aria-label="Activity controls">
-        <div className="act-title">
-          {activeFilter === 'all' ? (
-            <span>All activity</span>
-          ) : (
-            <span className="act-active-chip">
-              {activeFilter !== 'friends' && <Mark name={activeFilter} size={15} />}
-              <span>{activeFilter === 'friends' ? extLabel : ag(activeFilter).label}</span>
+      {isBindableFilter && (() => {
+        const current = s.bindings?.[activeFilter] ?? null;
+        const sessions = recentSessions[activeFilter] ?? [];
+        const isAutoBind = current?.id === 'auto' || current?.mode === 'auto';
+        const selectedThread = isAutoBind
+          ? '__auto__'
+          : current && !current.fresh
+            ? current.id
+            : '__fresh__';
+        const activeSess = isAutoBind
+          ? sessions[0]
+          : current && !current.fresh
+            ? sessions.find((x) => x.id === current.id)
+            : undefined;
+        const openableId = isAutoBind
+          ? sessions[0]?.id
+          : current && !current.fresh
+            ? current.id
+            : undefined;
+        const threadOptions = [
+          {
+            value: '__fresh__',
+            label: 'Dedicated MIM session',
+            sublabel: 'Fresh private thread for MIM',
+          },
+          {
+            value: '__auto__',
+            label: 'Follow latest active session',
+            sublabel: 'Always uses your newest chat',
+          },
+          ...sessions.map((sess) => ({
+            value: sess.id,
+            label: sess.label,
+            sublabel: [sess.folder, sess.updated_at ? `${ago(sess.updated_at)} ago` : '', sess.id.slice(0, 8)]
+              .filter(Boolean)
+              .join(' · '),
+          })),
+          ...(current && !isAutoBind && !current.fresh && !sessions.some((x) => x.id === current.id)
+            ? [
+                {
+                  value: current.id,
+                  label: current.label || current.id.slice(0, 8),
+                  sublabel: ['Pinned', current.bound_at ? `${ago(current.bound_at)} ago` : '', current.id.slice(0, 8)]
+                    .filter(Boolean)
+                    .join(' · '),
+                },
+              ]
+            : []),
+        ];
+        return (
+          <div className="thread-bind-bar" role="region" aria-label={`Pinned thread for ${ag(activeFilter).label}`}>
+            <div className="thread-bind-l">
+              <span className="thread-bind-tag">
+                <Pin size={12} aria-hidden />
+                <span>
+                  {isAutoBind ? 'Auto thread' : current && !current.fresh ? 'Pinned thread' : 'Thread'}
+                </span>
+              </span>
+              <SelectMenu
+                ariaLabel={`Select pinned thread for ${ag(activeFilter).label}`}
+                value={selectedThread}
+                options={threadOptions}
+                disabled={bindSaving}
+                onChange={(val) =>
+                  val === '__fresh__'
+                    ? void bindAgentThread(activeFilter, null)
+                    : val === '__auto__'
+                      ? void bindAgentThread(activeFilter, 'auto', 'Follow latest active session')
+                      : void bindAgentThread(
+                          activeFilter,
+                          val,
+                          sessions.find((x) => x.id === val)?.label,
+                        )
+                }
+              />
+            </div>
+            {openableId && (
               <button
                 type="button"
-                aria-label="Clear filter"
-                onClick={() => setActiveFilter('all')}
+                className="thread-open-btn"
+                title={`Open ${ag(activeFilter).label} thread in Terminal`}
+                onClick={() => void openSessionTerminal(activeFilter, openableId, activeSess?.workdir, current?.mode)}
               >
-                <X size={12} aria-hidden />
-              </button>
-            </span>
-          )}
-        </div>
-        <div className="act-actions">
-          {(ownAgents.length > 0 || hasFriendMsgs) && (
-            <button
-              type="button"
-              className={'filter-trigger' + (filterOpen ? ' open' : '')}
-              aria-expanded={filterOpen}
-              onClick={() => setFilterOpen((v) => !v)}
-            >
-              <span>Filter</span>
-              <ChevronDown size={13} aria-hidden />
-            </button>
-          )}
-          <button
-            type="button"
-            className="inline-mute"
-            aria-label={searchOpen ? 'Close search' : 'Search activity'}
-            aria-expanded={searchOpen}
-            title="Search (⌘F)"
-            onClick={() => {
-              if (searchOpen) {
-                setQuery('');
-                setSearchOpen(false);
-              } else {
-                setSearchOpen(true);
-              }
-            }}
-          >
-            <Search size={14} aria-hidden />
-          </button>
-        </div>
-      </header>
-
-      {filterOpen && (
-        <div className="filter-drawer" role="region" aria-label="Filter by agent">
-          <div className="filter-pills" role="group">
-            <button
-              type="button"
-              className={activeFilter === 'all' ? 'on' : ''}
-              onClick={() => {
-                setActiveFilter('all');
-                setFilterOpen(false);
-              }}
-            >
-              All
-            </button>
-            {ownAgents.map((a) => (
-              <button
-                key={a}
-                type="button"
-                className={activeFilter === a ? 'on' : ''}
-                onClick={() => {
-                  setActiveFilter(a);
-                  setFilterOpen(false);
-                }}
-              >
-                <Mark name={a} size={16} />
-                <span>{ag(a).label}</span>
-              </button>
-            ))}
-            {hasFriendMsgs && (
-              <button
-                type="button"
-                className={activeFilter === 'friends' ? 'on' : ''}
-                onClick={() => {
-                  setActiveFilter('friends');
-                  setFilterOpen(false);
-                }}
-              >
-                {extLabel}
+                <Terminal size={12} aria-hidden />
+                <span>Open</span>
               </button>
             )}
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {searchOpen && (
         <div className="act-search" role="search">
@@ -405,6 +663,94 @@ export function ActivityView({
           <button type="button" onClick={onDismissTip}>
             Got it
           </button>
+        </div>
+      )}
+
+      {collisionItems.length > 0 && (
+        <div className="col-stack" role="region" aria-label="Live Collision Radar">
+          {collisionItems.slice(0, 2).map((col) => {
+            const busy = syncingSugId === col.id;
+            const fullText = col.subtitle ? `${col.title} · ${col.subtitle}` : col.title;
+            return (
+              <div key={col.id} className="col-pill">
+                <span className="col-dot" aria-hidden />
+                <span className="col-copy" title={fullText}>
+                  <strong>{col.title}</strong>
+                  {col.subtitle && (
+                    <>
+                      <em> · </em>
+                      <span>{col.subtitle}</span>
+                    </>
+                  )}
+                </span>
+                <span className="col-acts">
+                  <button
+                    type="button"
+                    className="col-act"
+                    disabled={Boolean(syncingSugId)}
+                    onClick={() => void execCollision(col)}
+                  >
+                    {busy ? 'Syncing…' : 'Sync context'}
+                  </button>
+                  <button
+                    type="button"
+                    className="col-x"
+                    aria-label={`Dismiss ${col.title}`}
+                    title="Dismiss for 4 hours"
+                    onClick={() => dismissCollision(col)}
+                  >
+                    <X size={12} aria-hidden />
+                  </button>
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {unsignedAgents.length > 0 && (
+        <div className="signin-stack" role="region" aria-label="Agent sign-in needed">
+          {unsignedAgents.map((agentName) => {
+            const isChecking = checkingSignin === agentName;
+            return (
+              <div key={agentName} className="signin-banner">
+                <div className="signin-banner-l">
+                  <Mark name={agentName} size={20} />
+                  <div className="signin-copy">
+                    <strong>{ag(agentName).label} CLI isn&apos;t signed in</strong>
+                    <span>{signinGuidance(agentName)}</span>
+                  </div>
+                </div>
+                <div className="signin-acts">
+                  <button
+                    type="button"
+                    className="signin-pri"
+                    onClick={() => void openSigninTerminal(agentName)}
+                  >
+                    <Terminal size={12} aria-hidden />
+                    <span>Sign in in Terminal</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="signin-sec"
+                    disabled={Boolean(checkingSignin)}
+                    onClick={() => void checkAgentAgain(agentName)}
+                  >
+                    {isChecking ? 'Checking…' : 'Check again'}
+                  </button>
+                  <button
+                    type="button"
+                    className="signin-x"
+                    aria-label={`Dismiss ${ag(agentName).label} sign-in notice`}
+                    title="Dismiss for now"
+                    onClick={() => setDismissedSignin((prev) => ({ ...prev, [agentName]: true }))}
+                  >
+                    <X size={12} aria-hidden />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -473,6 +819,180 @@ export function ActivityView({
           const prev = i > 0 ? visible[i - 1] : null;
           const sep = m.at - lastAt > 30 * 60e3;
           lastAt = m.at;
+
+          if (m.councilBatch) {
+            const cb = m.councilBatch;
+            const participants = cb.prompts.map((p) => p.to.replace(/^@?[^/]+\//, '').toLowerCase());
+            const tiebreaker = pickTiebreakerFor(participants);
+            const repliedCount = cb.prompts.filter((p) => Boolean(cb.replies[p.id])).length;
+            const isTiebreaking = tiebreakingId === cb.batchId;
+
+            return (
+              <div key={cb.batchId} className="ex council-ex">
+                {sep && (
+                  <p className="when">
+                    {dayLabel(m.at)} {clock(m.at)}
+                  </p>
+                )}
+                <section className="council-card" aria-label="Council comparison">
+                  <header className="council-head">
+                    <div className="council-head-l">
+                      <span className="council-badge">
+                        <Scale size={11} aria-hidden />
+                        COUNCIL
+                      </span>
+                      <div className="council-models">
+                        {participants.map((agName, idx) => (
+                          <span key={agName + idx} className="council-model-wrap">
+                            {idx > 0 && <em className="council-vs">vs</em>}
+                            <span className="council-model-pill">
+                              <Mark name={agName} size={14} />
+                              <span>{ag(agName).label}</span>
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                    <span className="council-time">{clock(m.at)}</span>
+                  </header>
+
+                  <div className="council-q">
+                    <MarkdownText text={cb.question} allowLinks />
+                  </div>
+
+                  <div className="council-grid">
+                    {cb.prompts.map((p) => {
+                      const agName = p.to.replace(/^@?[^/]+\//, '').toLowerCase();
+                      const rep = cb.replies[p.id] ?? null;
+                      const isFailed = !rep && p.status === 'failed';
+                      const isThinking = !rep && !isFailed;
+                      const latMs = rep?.latency_ms ?? (rep ? Math.max(0, rep.at - p.at) : 0);
+                      const latStr =
+                        latMs > 0
+                          ? latMs < 10000
+                            ? `${(latMs / 1000).toFixed(1)} s`
+                            : dur(latMs)
+                          : '';
+
+                      return (
+                        <article key={p.id} className={'council-pane' + (isFailed ? ' failed' : '')}>
+                          <div className="council-pane-head">
+                            <span className="council-pane-who">
+                              <Mark name={agName} size={18} busy={isThinking} />
+                              <strong>{ag(agName).label}</strong>
+                            </span>
+                            <div className="council-pane-r">
+                              <span
+                                className={
+                                  'council-st ' +
+                                  (rep ? 'done' : isFailed ? 'failed' : 'thinking')
+                                }
+                              >
+                                {rep ? (latStr ? `done · ${latStr}` : 'done') : isFailed ? 'failed' : 'thinking…'}
+                              </span>
+                              {rep && !rep.external && (() => {
+                                const openMeta = sessionOpenMeta(rep.from || agName, rep.mode);
+                                if (!rep.session_id && !openMeta.isApp) return null;
+                                return (
+                                  <button
+                                    type="button"
+                                    className="council-ic-btn"
+                                    aria-label={openMeta.aria}
+                                    title={openMeta.title}
+                                    onClick={() => void openInTerminal(rep)}
+                                  >
+                                    {openMeta.isApp ? (
+                                      <AppOpenIcon />
+                                    ) : (
+                                      <Terminal size={12} aria-hidden />
+                                    )}
+                                  </button>
+                                );
+                              })()}
+                              {rep && (
+                                <button
+                                  type="button"
+                                  className="council-ic-btn"
+                                  aria-label={copiedId === rep.id ? 'Copied reply' : 'Copy reply'}
+                                  title={copiedId === rep.id ? 'Copied' : 'Copy'}
+                                  onClick={() => {
+                                    navigator.clipboard?.writeText(rep.text);
+                                    setCopiedId(rep.id);
+                                    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+                                    copyTimerRef.current = setTimeout(() => {
+                                      setCopiedId((c) => (c === rep.id ? null : c));
+                                    }, 1200);
+                                  }}
+                                >
+                                  {copiedId === rep.id ? (
+                                    <Check size={12} aria-hidden />
+                                  ) : (
+                                    <Copy size={12} aria-hidden />
+                                  )}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="council-pane-body">
+                            {rep ? (
+                              <MarkdownText text={rep.text} allowLinks={!rep.external} />
+                            ) : isFailed ? (
+                              <div className="council-err">
+                                <span>{p.status_note || 'Agent did not reply.'}</span>
+                                <button
+                                  type="button"
+                                  className="retry-btn"
+                                  onClick={() => void retryMessage(p.id)}
+                                >
+                                  Retry
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="council-wait" aria-label={`${ag(agName).label} is thinking`}>
+                                <span className="council-dots">
+                                  <b />
+                                  <b />
+                                  <b />
+                                </span>
+                                <span>{p.status_note || 'Thinking…'}</span>
+                              </div>
+                            )}
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+
+                  <footer className="council-foot">
+                    <span className="council-foot-meta">
+                      {repliedCount === cb.prompts.length
+                        ? `${repliedCount} of ${cb.prompts.length} replied`
+                        : `${repliedCount} of ${cb.prompts.length} replied · waiting…`}
+                      {cb.hasTiebreak ? ' · Tiebreak sent' : ''}
+                    </span>
+                    <button
+                      type="button"
+                      className="council-tb-btn"
+                      disabled={isTiebreaking || repliedCount === 0}
+                      title={
+                        repliedCount === 0
+                          ? 'Wait for at least one reply before tiebreaking'
+                          : `Ask @${tiebreaker} to compare both replies`
+                      }
+                      onClick={() => void runTiebreak(cb.batchId, tiebreaker)}
+                    >
+                      <Mark name={tiebreaker} size={14} />
+                      <span>
+                        {isTiebreaking ? `Sending to @${tiebreaker}…` : `Tiebreak with @${tiebreaker}`}
+                      </span>
+                    </button>
+                  </footer>
+                </section>
+              </div>
+            );
+          }
+
           const isReply = Boolean(m.in_reply_to);
           const replyParentId = m.in_reply_to ? canonicalIdOf.get(m.in_reply_to) || m.in_reply_to : null;
           const isPairedReply = Boolean(!sep && isReply && prev && replyParentId === prev.id);
@@ -587,16 +1107,24 @@ export function ActivityView({
                           </span>
                         )}
                       </span>
-                      {m.session_id && !m.external && (
-                        <button
-                          type="button"
-                          aria-label="Continue session in Terminal"
-                          title="Continue this session in Terminal"
-                          onClick={() => void openInTerminal(m)}
-                        >
-                          <Terminal size={12} aria-hidden />
-                        </button>
-                      )}
+                      {!m.external && (() => {
+                        const openMeta = sessionOpenMeta(m.from, m.mode);
+                        if (!m.session_id && !openMeta.isApp) return null;
+                        return (
+                          <button
+                            type="button"
+                            aria-label={openMeta.aria}
+                            title={openMeta.title}
+                            onClick={() => void openInTerminal(m)}
+                          >
+                            {openMeta.isApp ? (
+                              <AppOpenIcon />
+                            ) : (
+                              <Terminal size={12} aria-hidden />
+                            )}
+                          </button>
+                        );
+                      })()}
                       <button
                         type="button"
                         aria-label={copiedId === m.id ? 'Copied message' : 'Copy message'}
@@ -635,76 +1163,103 @@ export function ActivityView({
                       ))}
                     </div>
                   )}
-                  {showStatus && (
-                    <div className={'rcpt ' + m.status}>
-                      <span>{receiptText(m, s.handle)}</span>
-                      {m.status === 'failed' && m.error_action?.kind === 'signin' && (
-                        <button
-                          type="button"
-                          className="retry-btn"
-                          onClick={() => {
-                            const toAgent = m.to.replace(/^@?[^/]+\//, '');
-                            void openSigninTerminal(toAgent, m.id);
-                          }}
-                        >
-                          {m.error_action.label}
-                        </button>
-                      )}
-                      {m.status === 'failed' &&
-                        m.error_action?.kind === 'switch' &&
-                        !m.external &&
-                        (() => {
-                          const toAgent = m.to.replace(/^@?[^/]+\//, '');
-                          const fromAgent = m.from.replace(/^@?[^/]+\//, '');
-                          const cands = Object.keys(s.agents).filter(
-                            (a) => a !== toAgent && !TEST_AGENT_RE.test(a),
-                          );
-                          const alt =
-                            cands.find((a) => s.agents[a]?.state !== 'down') ??
-                            cands[0] ??
-                            (/claude/.test(toAgent) ? 'codex' : 'claude');
-                          const sender = s.agents[fromAgent] && fromAgent !== toAgent ? fromAgent : 'me';
-                          return (
+                  {showStatus && (() => {
+                    const toAgent = m.to.replace(/^@?[^/]+\//, '');
+                    const isNotSignedIn =
+                      m.status === 'failed' &&
+                      (m.error_code === 'not_signed_in' ||
+                        (m.error_action?.kind === 'signin' && m.error_code !== 'bad_model'));
+                    return (
+                      <>
+                        <div className={'rcpt ' + m.status}>
+                          <span>{receiptText(m, s.handle)}</span>
+                          {isNotSignedIn && (
                             <button
                               type="button"
-                              className="retry-btn"
-                              onClick={async () => {
-                                const r = await api('/api/send', {
-                                  from: sender,
-                                  to: `@${s.handle}/${alt}`,
-                                  text: m.text,
-                                });
-                                if (apiFailed(r)) setMsg(r.error ?? 'Could not switch agent.');
-                                else {
-                                  setMsg(`Sent to ${ag(alt).label} instead.`);
-                                  onRefresh();
-                                }
-                              }}
+                              className="rcpt-pill-btn pri"
+                              onClick={() => void openSigninTerminal(toAgent, m.id)}
                             >
-                              Use {ag(alt).label} instead
+                              <Terminal size={11} aria-hidden />
+                              <span>Sign in in Terminal</span>
                             </button>
-                          );
-                        })()}
-                      {m.status === 'failed' && (
-                        <button type="button" className="retry-btn" onClick={() => retryMessage(m.id)}>
-                          {m.error_action?.kind === 'signin' ? 'Check again' : 'Retry'}
-                        </button>
-                      )}
-                      {m.status === 'failed' && m.error_details && (
-                        <button
-                          type="button"
-                          className="retry-btn quiet"
-                          aria-expanded={openDet === m.id}
-                          onClick={() => setOpenDet((o) => (o === m.id ? null : m.id))}
-                        >
-                          Details
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  {m.status === 'failed' && openErr === m.id && m.error_action?.steps && (
-                    <div className="rcpt-help">{m.error_action.steps}</div>
-                  )}
+                          )}
+                          {m.status === 'failed' &&
+                            !isNotSignedIn &&
+                            m.error_action?.kind === 'signin' && (
+                              <button
+                                type="button"
+                                className="retry-btn"
+                                onClick={() => void openSigninTerminal(toAgent, m.id)}
+                              >
+                                {m.error_action.label}
+                              </button>
+                            )}
+                          {m.status === 'failed' &&
+                            m.error_action?.kind === 'switch' &&
+                            !m.external &&
+                            (() => {
+                              const fromAgent = m.from.replace(/^@?[^/]+\//, '');
+                              const cands = Object.keys(s.agents).filter(
+                                (a) => a !== toAgent && !TEST_AGENT_RE.test(a),
+                              );
+                              const alt =
+                                cands.find((a) => s.agents[a]?.state !== 'down') ??
+                                cands[0] ??
+                                (/claude/.test(toAgent) ? 'codex' : 'claude');
+                              const sender = s.agents[fromAgent] && fromAgent !== toAgent ? fromAgent : 'me';
+                              return (
+                                <button
+                                  type="button"
+                                  className="retry-btn"
+                                  onClick={async () => {
+                                    const r = await api('/api/send', {
+                                      from: sender,
+                                      to: `@${s.handle}/${alt}`,
+                                      text: m.text,
+                                    });
+                                    if (apiFailed(r)) setMsg(r.error ?? 'Could not switch agent.');
+                                    else {
+                                      setMsg(`Sent to ${ag(alt).label} instead.`);
+                                      onRefresh();
+                                    }
+                                  }}
+                                >
+                                  Use {ag(alt).label} instead
+                                </button>
+                              );
+                            })()}
+                          {m.status === 'failed' && (
+                            <button
+                              type="button"
+                              className={isNotSignedIn ? 'rcpt-pill-btn' : 'retry-btn'}
+                              onClick={() => retryMessage(m.id)}
+                            >
+                              {isNotSignedIn || m.error_action?.kind === 'signin' ? 'Check again' : 'Retry'}
+                            </button>
+                          )}
+                          {m.status === 'failed' && m.error_details && (
+                            <button
+                              type="button"
+                              className="retry-btn quiet"
+                              aria-expanded={openDet === m.id}
+                              onClick={() => setOpenDet((o) => (o === m.id ? null : m.id))}
+                            >
+                              Details
+                            </button>
+                          )}
+                        </div>
+                        {isNotSignedIn && (
+                          <div className="rcpt-help">{signinGuidance(toAgent)}</div>
+                        )}
+                        {m.status === 'failed' &&
+                          !isNotSignedIn &&
+                          openErr === m.id &&
+                          m.error_action?.steps && (
+                            <div className="rcpt-help">{m.error_action.steps}</div>
+                          )}
+                      </>
+                    );
+                  })()}
                   {m.status === 'failed' && openDet === m.id && m.error_details && (
                     <pre className="rcpt-details">{m.error_details}</pre>
                   )}
@@ -748,6 +1303,99 @@ export function ActivityView({
           </div>
         )}
       </div>
+
+      {(() => {
+        const targets = [...ownAgents, 'here'];
+        const effectiveTarget =
+          composeTarget && targets.includes(composeTarget)
+            ? composeTarget
+            : activeFilter !== 'all' && activeFilter !== 'friends' && ownAgents.includes(activeFilter)
+              ? activeFilter
+              : ownAgents[0] ?? 'here';
+        const cycleTarget = () => {
+          if (targets.length < 2) return;
+          const idx = targets.indexOf(effectiveTarget);
+          setComposeTarget(targets[(idx + 1) % targets.length]);
+        };
+        const submitCompose = async () => {
+          const raw = draft.trim();
+          if (!raw || sending) return;
+          setSending(true);
+          try {
+            if (/^\/council\b/i.test(raw)) {
+              const q = raw.replace(/^\/council\s*/i, '').trim();
+              if (!q) {
+                setMsg('Add a question after /council.');
+                return;
+              }
+              const r = await api('/api/council', { text: q });
+              if (apiFailed(r)) setMsg(r.error ?? 'Could not start /council.');
+              else {
+                setDraft('');
+                onRefresh();
+              }
+              return;
+            }
+            if (/^\/later\b/i.test(raw)) {
+              const title = raw.replace(/^\/later\s*/i, '').trim();
+              if (!title) {
+                setMsg('Add a task after /later.');
+                return;
+              }
+              const toAg = effectiveTarget === 'here' ? (ownAgents[0] ?? 'me') : effectiveTarget;
+              const r = await api('/api/task/create', { from: 'me', to_agent: toAg, title, defer: 'idle' });
+              if (apiFailed(r)) setMsg(r.error ?? 'Could not queue /later task.');
+              else {
+                setDraft('');
+                setMsg(`Queued for @${toAg} when idle.`);
+                onRefresh();
+              }
+              return;
+            }
+            const mention = /^@([a-z0-9_-]{2,24})\s+([\s\S]+)$/i.exec(raw);
+            const target = mention ? mention[1].toLowerCase() : effectiveTarget;
+            const text = mention ? mention[2].trim() : raw;
+            const to = target === 'here' || target === 'all' ? '@here' : `@${s.handle}/${target}`;
+            const r = await api('/api/send', { from: 'me', to, text });
+            if (apiFailed(r)) setMsg(r.error ?? 'Could not send message.');
+            else {
+              setDraft('');
+              onRefresh();
+            }
+          } finally {
+            setSending(false);
+          }
+        };
+        return (
+          <form
+            className="act-comp"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitCompose();
+            }}
+          >
+            <button
+              type="button"
+              className={'act-comp-chip' + (effectiveTarget === 'here' ? ' here' : '')}
+              onClick={cycleTarget}
+              title="Click to switch target agent"
+            >
+              {effectiveTarget !== 'here' && <Mark name={effectiveTarget} size={16} />}
+              <span>@{effectiveTarget}</span>
+            </button>
+            <input
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              placeholder="Message an agent, /council, or /later…"
+              aria-label="Message an agent, /council, or /later"
+              disabled={sending}
+            />
+            <button type="submit" className="act-comp-send" disabled={sending || !draft.trim()}>
+              {sending ? '…' : 'Send'}
+            </button>
+          </form>
+        );
+      })()}
     </div>
   );
 }

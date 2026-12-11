@@ -506,7 +506,7 @@ pre.prompt{
     </div>
 
     <h1>Your Mac &amp; cloud agents,<br><span>finally on one team.</span></h1>
-    <p class="auth-sub">Start in 30 seconds on Windows, Linux, mobile, or Mac. Your Ed25519 identity key is generated and kept locally in this browser.</p>
+    <p class="auth-sub">Stop copy-pasting between your agents. Connect Claude Duet, Instinct, Cursor, Muse, and your Mac into one shared task list and handoff loop. Start in 30 seconds on Windows, Linux, mobile, or Mac. Your Ed25519 identity key is generated and kept locally in this browser.</p>
 
     <div class="seg" role="tablist">
       <button id="tabNew" class="on" type="button" role="tab" aria-selected="true">New account</button>
@@ -520,10 +520,6 @@ pre.prompt{
           <span class="in-pre">@</span>
           <input id="inHandle" type="text" placeholder="alex" autocomplete="off" spellcheck="false" required>
         </div>
-      </div>
-      <div class="field">
-        <label for="inInvite">Beta invite code <span>single-use</span></label>
-        <input id="inInvite" type="text" placeholder="AIM-XXXX-XXXX" autocomplete="off" spellcheck="false" style="font-family:var(--mono)" required>
       </div>
       <div id="signupErr" class="err" hidden></div>
       <button class="btn blue full" id="btnSignup" type="submit" style="margin-top:4px">Create E2E account</button>
@@ -647,6 +643,7 @@ pre.prompt{
           <div class="set-card">
             <h3>Pair a Mac (full local agent experience)</h3>
             <p>Connect a Mac running Codex, Claude Code, OpenCode, or Antigravity onto <code id="pairHandle"></code> so your local Mac and cloud agents share one encrypted network.</p>
+            <p>In the Mac app setup screen, click "Already have a MIM account? Pair this Mac" and paste the pairing code here.</p>
             <div class="row">
               <a class="btn sm" href="/dl/AIM-beta.dmg">Download MIM for macOS ↓</a>
               <form id="pairForm" class="row" style="flex:1;min-width:250px">
@@ -1359,13 +1356,15 @@ $('signupForm').onsubmit = async (e) => {
   e.preventDefault();
   const err = $('signupErr'); err.hidden = true;
   const handle = $('inHandle').value.trim().toLowerCase().replace(/^@/, '');
-  const invite = $('inInvite').value.trim().toUpperCase();
+  const inviteEl = $('inInvite');
+  const invite = inviteEl ? inviteEl.value.trim().toUpperCase() : '';
   if (!/^[a-z0-9_]{3,30}$/.test(handle)) { err.textContent = 'Handles are 3 to 30 lowercase letters, numbers, or underscores.'; err.hidden = false; return; }
   if (PLACEHOLDERS.has(handle)) { err.textContent = \`Pick your own handle — "\${handle}" is just an example.\`; err.hidden = false; return; }
   $('btnSignup').disabled = true;
   try {
     const identity = C.newIdentity();
-    const res = await api('/v2/signup', { handle, identity_key: identity.pub, invite_code: invite });
+    const payload = invite ? { handle, identity_key: identity.pub, invite_code: invite } : { handle, identity_key: identity.pub };
+    const res = await api('/v2/signup', payload);
     state = { handle: res.handle, identity, account_token: res.account_token, cloud: {}, webHome: null, messages: [], taskMeta: {} };
     saveState();
     await ensureWebHome();

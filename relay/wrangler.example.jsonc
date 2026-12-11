@@ -33,6 +33,10 @@
       {
         "name": "WAKE",
         "class_name": "Wake"
+      },
+      {
+        "name": "CHAN_HUB",
+        "class_name": "ChanHub"
       }
     ]
   },
@@ -41,6 +45,12 @@
       "tag": "v1",
       "new_sqlite_classes": [
         "Wake"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "ChanHub"
       ]
     }
   ]

@@ -14,9 +14,17 @@ export class Home{
   async renew(identity){const id=await this.api('/v2/identity/'+this.st.handle);const mine=id.homes.find(x=>x.home_id===this.st.home_id);
     const cert=A.certify(identity,{handle:this.st.handle,home_id:this.st.home_id,sign_key:this.st.device.sign_pub,box_key:this.st.device.box_pub,agents:this.st.agents});return this.api('/v2/home/cert',{cert});}
   // Identity holder renews every home on the account, keeping each home's keys and agents (signature must already be ours).
-  static async renewAll({relay,accountToken,identity,handle,fetchImpl=fetch,agentsFor={}}){const h=new Home({relay,fetchImpl});const id=await h.api('/v2/identity/'+handle);const out=[];
-    for(const x of id.homes){const p=x.cert.payload;if(!A.verify(identity.pub,x.cert)||p.handle!==handle)continue;
-      const cert=A.certify(identity,{handle,home_id:p.home_id,sign_key:p.sign_key,box_key:p.box_key,agents:agentsFor[p.home_id]||p.agents});await h.api('/v2/home/cert',{cert},accountToken);out.push(p.home_id);}return out;}
+  static async renewAll({relay,accountToken,identity,handle,fetchImpl=fetch,agentsFor={}}){const h=new Home({relay,fetchImpl});
+    let homes=[];
+    try{const res=await h.api('/v2/homes?include_certs=1',null,accountToken);
+      if(Array.isArray(res?.homes)&&res.homes.every(x=>x.cert!==undefined)){homes=res.homes;}
+      else{const id=await h.api('/v2/identity/'+handle);const od=new Set((res?.homes||[]).filter(x=>x.on_demand).map(x=>x.home_id));homes=(id.homes||[]).map(x=>({...x,on_demand:od.has(x.home_id)}));}
+    }catch{const id=await h.api('/v2/identity/'+handle);homes=id.homes||[];}
+    const out=[];
+    for(const x of homes){const p=x.cert?.payload;if(!p||!A.verify(identity.pub,x.cert)||p.handle!==handle)continue;
+      const prevTtl=(typeof p.expires_at==='number'&&typeof p.not_before==='number')?(p.expires_at-p.not_before-60):0;
+      const ttl=(x.on_demand||prevTtl>=30*86400)?Math.max(30*86400,prevTtl):86400;
+      const cert=A.certify(identity,{handle,home_id:p.home_id,sign_key:p.sign_key,box_key:p.box_key,agents:agentsFor[p.home_id]||p.agents},ttl);await h.api('/v2/home/cert',{cert},accountToken);out.push(p.home_id);}return out;}
   async send(fromAgent,toHandle,toAgent,body,id='m_'+crypto.randomUUID().replaceAll('-','')){await A.ready;
     const rec=await A.resolve(p=>this.api(p),this.pins,toHandle,toAgent==='me'?'*':toAgent);this.save(this.st);
     const from={handle:this.st.handle,agent:fromAgent,home:this.st.home_id},to={handle:toHandle,agent:toAgent};
@@ -36,12 +44,12 @@ export class Home{
         const ccCopies=ccHomes.map(h=>({to_home:h.home_id,envelope:A.seal(this.st.device,from,ccTo,h.cert.payload.box_key,ccBody)}));
         await this.api('/v2/send',{id:'cc_'+id,to_handle:toHandle,to_agent:'me',copies:ccCopies}).catch(()=>{});}}
     return {id,...r};}
-  async inbox(){await A.ready;const {messages}=await this.api('/v2/inbox');const out=[],bad=[];
+  async inbox(){await A.ready;const res=await this.api('/v2/inbox');const messages=Array.isArray(res?.messages)?res.messages:[];const out=[],bad=[];
     for(const m of messages){try{const id=await this.api('/v2/identity/'+m.from_handle);if(this.pins.check(m.from_handle,id.identity_key)==='changed')throw new Error('sender identity changed');
       const h=id.homes.find(x=>x.home_id===m.from_home);if(!h||!A.checkCert(id.identity_key,m.from_handle,h.cert))throw new Error('sender home not verified');
       const p=A.open(this.st.device,m.envelope,h.cert.payload.sign_key);if(p.from.handle!==m.from_handle||p.from.home!==m.from_home||p.to.agent!==m.to_agent||p.to.handle!==this.st.handle)throw new Error('routing mismatch');
-      out.push({id:m.id,from:p.from,to:p.to,body:p.body,sent_at:p.sent_at});}catch(e){bad.push({id:m.id,error:e.message});}}
-    this.save(this.st);return {messages:out,rejected:bad};}
+      out.push({id:m.id,from:p.from,to:p.to,body:p.body,sent_at:p.sent_at});}catch(e){bad.push({id:m.id,from_handle:m.from_handle,from_home:m.from_home,error:e.message});}}
+    this.save(this.st);return {messages:out,rejected:bad,cert_warning:res?.cert_warning||null,delivery_alerts:Array.isArray(res?.delivery_alerts)?res.delivery_alerts:[]};}
   async attach(toHandle,name,bytes){await A.ready;const L=A.lockFile(bytes);const r=await this.f(this.relay+'/v2/blob?to='+toHandle,{method:'POST',headers:{authorization:'Bearer '+this.st.home_token,'content-type':'application/octet-stream'},body:L.cipher});
     const j=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(j.error||'HTTP '+r.status);e.status=r.status;throw e;}return {blob:j.blob,name:String(name).slice(0,120),size:L.size,sha256:L.sha256,key:L.key,nonce:L.nonce};}
   async fetchFile(att){await A.ready;const r=await this.f(this.relay+'/v2/blob/'+att.blob,{headers:{authorization:'Bearer '+this.st.home_token}});if(!r.ok){const e=new Error('download HTTP '+r.status);e.status=r.status;throw e;}return A.unlockFile(await r.arrayBuffer(),att);}
