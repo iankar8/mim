@@ -230,8 +230,20 @@ input:focus,textarea:focus,select:focus{border-color:var(--blueSolid);box-shadow
 .side-handle{font-size:14px;font-weight:640;letter-spacing:-.015em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .side-sub{font-family:var(--mono);font-size:10.5px;color:var(--live);display:flex;align-items:center;gap:5px;margin-top:1px}
 .dot{width:7px;height:7px;border-radius:50%;background:var(--live);display:inline-block;flex:none}
-.dot.pulse{box-shadow:0 0 0 0 rgba(63,180,124,.65);animation:pulse 2.2s ease-out infinite}
-@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(63,180,124,.6)}70%{box-shadow:0 0 0 7px rgba(63,180,124,0)}100%{box-shadow:0 0 0 0 rgba(63,180,124,0)}}
+/* Scale a 21px halo from the 7px dot so the pulse can run on the compositor. */
+.dot.pulse{position:relative}
+.dot.pulse::before{
+  content:"";position:absolute;inset:-7px;pointer-events:none;
+  border-radius:inherit;background:#3fb47c;opacity:0;animation:pulse 2.2s ease-out infinite;
+}
+/* The light theme has a darker center. Keep it in front of the halo. */
+[data-theme=light] .side-sub{isolation:isolate}
+[data-theme=light] .dot.pulse::before{z-index:-1}
+@keyframes pulse{
+  0%{transform:scale(.333333);opacity:.6}
+  70%{transform:scale(1);opacity:0}
+  100%{transform:scale(.333333);opacity:0}
+}
 
 .nav{display:flex;flex-direction:column;gap:3px}
 .nav button{
