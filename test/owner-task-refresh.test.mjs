@@ -15,13 +15,17 @@ test('owner tasks share a refresh within a page, recover from a drop and ignore 
   const sender = A.newDevice(), device = A.newDevice(), identity = A.newIdentity();
   const cert = A.certify(identity, { handle:'test', home_id:'sender', sign_key:sender.sign_pub, box_key:sender.box_pub, agents:['claude'] });
   const titles = {}, acked = new Set();
+  const claimedId = i => 't_' + String(1000+i).padStart(8, '0');
+  for (let i=0; i<20; i++) titles[claimedId(i)] = 'Claimed task '+i;
   let page = [], tasks = [], reads = 0, polls = 0, nextRead;
   function deliver(start, count) {
     tasks = [];
     page = Array.from({length:count}, (_, i) => {
       const id = 't_' + String(start+i).padStart(8, '0');
       const title = titles[id] = 'Owner task ' + id;
-      tasks.push({id, state:'claimed', claimed_by:'claude', lease_until:123});
+      // Owner tasks stay open. The same list can also include unrelated work claimed by an agent.
+      tasks.push({id, to_agent:'me', state:'open'},
+        {id:claimedId(start+i), to_agent:'claude', state:'claimed', claimed_by:'claude', lease_until:123});
       const envelope = A.seal(sender, {handle:'test', agent:'claude', home:'sender'},
         {handle:'test', agent:'me'}, device.box_pub, {task:{id, title}});
       return {id:'msg'+(start+i), from_handle:'test', from_home:'sender', to_agent:'me', envelope};
@@ -58,6 +62,7 @@ test('owner tasks share a refresh within a page, recover from a drop and ignore 
   await new Promise(resolve => picker.close(resolve));
   const dir = mkdtempSync(join(tmpdir(), 'mim-owner-tasks-'));
   mkdirSync(join(dir, 'secrets'));
+  writeFileSync(join(dir, 'task-titles.json'), JSON.stringify(titles));
   writeFileSync(join(dir, 'secrets/bench.json'), JSON.stringify({handle:'test', api_token:'local',
     home:{device, home_id:'receiver', handle:'test', home_token:'test', agents:[]}}), {mode:0o600});
   writeFileSync(join(dir, 'security'), `#!/bin/sh
@@ -99,7 +104,7 @@ esac
     assert.fail('Timed out waiting for '+label);
   }
   const working = async () => (await api('tray')).working.map(row => row.task);
-  const expected = () => tasks.map(task => titles[task.id]);
+  const expected = () => tasks.filter(task => task.state === 'claimed').map(task => titles[task.id]);
   const applied = async n => acked.size === n && (await working())[0] === expected()[0];
   await until('startup', () => polls > 0);
 
@@ -116,7 +121,7 @@ esac
   deliver(12, 3);
   await until('retry after a dropped read', () => applied(15));
   assert.equal(reads, 4, 'one blocked read, one failed read and one retry after the initial page');
-  assert.deepEqual((await api('task/list', {})).tasks.map(row => row.title), expected());
+  assert.deepEqual((await api('task/list', {})).tasks.map(row => row.title), tasks.map(task => titles[task.id]));
   assert.equal(reads, 5, 'manual list requests still read the relay');
   release();
   const boundary = polls;
