@@ -657,8 +657,10 @@ async function poll(){if(polling)return;polling=true;try{const {messages=[],reje
   }
   for(const m of messages)process_(m);}catch(e){status.last_error=String(e.message).slice(0,160);}finally{polling=false;}}
 // --- live connection with reconnect ---------------------------------------
-let reconnectTimer=null;
-function scheduleReconnect(){if(reconnectTimer)return;reconnectTimer=setTimeout(()=>{reconnectTimer=null;connect();},5000);}
+let reconnectTimer=null,reconnectMs=0,liveWs=null,liveSince=0;
+// First retry after 250-750 ms (jittered), then doubling up to the old flat 5 s, so steady failure is never faster than before.
+// Only a socket that stayed open >=10 s resets the backoff (a relay that accepts and drops at once can't make us loop).
+function scheduleReconnect(){if(reconnectTimer)return;reconnectMs=reconnectMs?Math.min(reconnectMs*2,5000):250+Math.floor(Math.random()*500);reconnectTimer=setTimeout(()=>{reconnectTimer=null;connect();},reconnectMs);}
 // A live wake that lands mid-poll is owed ONE follow-up read (dropping it left the new message for the 30 s poll).
 // Only after a clean poll (failures, timeouts and deferrals keep their backoff), and after acks already in flight land (max 3 s) so the relay page can advance.
 let wakeOwed=false;const acksInFlight=new Set();
@@ -668,8 +670,9 @@ async function wakePoll(){if(wakeOwed)return;if(!polling)return poll();wakeOwed=
   finally{wakeOwed=false;}
   return poll();}
 function connect(){let ws;try{ws=connectWs(RELAY.replace(/^http/,'ws')+'/v2/live',{headers:{authorization:'Bearer '+home.st.home_token}});}catch(e){return scheduleReconnect();}
-  const onDown=()=>{if(status.connected)log({outcome:'disconnected'});status.connected=false;scheduleReconnect();};
-  ws.onopen=()=>{status.connected=true;poll();};ws.onmessage=()=>wakePoll();ws.onclose=ws.onerror=onDown;}
+  liveWs=ws; // onerror+onclose both fire, and a stale socket's late events must not schedule a second reconnect or flip status.connected
+  const onDown=()=>{if(ws!==liveWs)return;liveWs=null;if(status.connected){log({outcome:'disconnected'});if(Date.now()-liveSince>=10000){reconnectMs=0;wakePoll();}}status.connected=false;scheduleReconnect();}; // after a long-lived socket drops, one read covers messages sent while we reconnect (a flapping socket just polled on open)
+  ws.onopen=()=>{if(ws!==liveWs)return;status.connected=true;liveSince=Date.now();poll();};ws.onmessage=()=>wakePoll();ws.onclose=ws.onerror=onDown;}
 // --- certificate renewal (24h certs, renew every 6h) ----------------------
 async function renew(){if(!sec.identity)return;try{await Home.renewAll({relay:RELAY,accountToken:sec.account_token,identity:sec.identity,handle:sec.handle,fetchImpl:httpFetch,agentsFor:{[sec.home.home_id]:Object.keys(adapters)}});status.cert_renewed=Date.now();}catch(e){status.last_error='renew: '+e.message;}}
 // --- local API for the menu bar app ---------------------------------------
