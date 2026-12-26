@@ -642,9 +642,6 @@ function daemonFetch(url,options){
 let polling=false,lastCertWarnAt=0,lastAutoRenewAt=0;
 const seenDeliveryAlerts=new Set();
 async function poll(){if(polling)return;polling=true;try{const {messages=[],rejected=[],cert_warning=null,delivery_alerts=[]}=await Promise.race([home.inbox(),new Promise((_,no)=>setTimeout(()=>no(new Error("relay inbox timeout 30s")),30000))]);persistHome();status.last_poll=Date.now();status.last_error=null;
-  // Refresh already-completed IDs before any new work can evict them from the
-  // 2,000-entry history. The next completion saves this order before ACK.
-  for(const {id} of messages)if(handled.delete(id))handled.add(id);
   for(const r of rejected){
     log({id:r.id,outcome:'rejected',error:r.error});
     const errStr=String(r.error||'');
@@ -653,6 +650,9 @@ async function poll(){if(polling)return;polling=true;try{const {messages=[],reje
       if(/not verified/i.test(errStr)&&sec.identity&&sec.account_token&&Date.now()-lastAutoRenewAt>5*60e3){lastAutoRenewAt=Date.now();void renew();}
     }
   }
+  // Refresh already-completed IDs before any new work can evict them from the
+  // 2,000-entry history. The next completion saves this order before ACK.
+  for(const {id} of messages)if(handled.delete(id))handled.add(id);
   if(rejected.length)await home.ack(rejected.map(r=>r.id)).catch(()=>{});
   if(cert_warning&&Date.now()-lastCertWarnAt>=6*3600e3){
     lastCertWarnAt=Date.now();
