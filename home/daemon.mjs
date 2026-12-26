@@ -1606,10 +1606,12 @@ async function selfTestOne(target,remote,tmo=STTMO){const from=remote?Object.key
   const prev=stState[target];stState[target]=ok;
   if(!ok&&prev!==false){log({outcome:'alert_selftest_failed',agent:target,reason});notice('st_'+target+'_'+Date.now(),target+' failed its health check',reason);}
   if(ok&&prev===false){log({outcome:'selftest_recovered',agent:target});notice('str_'+target+'_'+Date.now(),target+' passed its health check again','Round trip is working.');}}
-let stRunning=false;
+let stRunning=false,stAwaySkipped=false;
 async function selfTestAll({force=false}={}){if(stRunning||!sec.account_token||process.env.AIM_SELFTEST==='0')return;stRunning=true;try{
   const skip=new Set([...(process.env.AIM_SELFTEST_SKIP||'').split(',').filter(Boolean),...onDemandAgents()]);
   const local=Object.keys(adapters),remote=[...new Set((status.homes||[]).filter(h=>h.home_id!==sec.home.home_id&&!h.on_demand).flatMap(h=>h.agents))].filter(a=>a!=='probe'&&!local.includes(a)&&!skip.has(a));
+  // Nobody has touched the Mac since the previous slot: don't wake local agents (no record written); the return check below re-runs on input. null (non-macOS) never skips.
+  const idle=!force&&process.env.AIM_SELFTEST_WHILE_AWAY!=='1'&&local.length?await getSystemIdleSecondsAsync():null,away=idle!=null&&idle*1000>=STEVERY;if(!away)stAwaySkipped=false;
   for(const a of local){
     const code=status.agents[a]?.code,cd=cooldowns.get(a);
     if(!force&&(code==='not_signed_in'||code==='not_installed'||code==='bad_model'||(cd&&cd.until>Date.now())))continue;
@@ -1618,10 +1620,12 @@ async function selfTestAll({force=false}={}){if(stRunning||!sec.account_token||p
       const rec={at:Date.now(),agent:a,from:'live',ok:true,ms:0,remote:false,live_skip:true};
       pushStRec(rec);stState[a]=true;continue;
     }
+    if(away){stAwaySkipped=true;continue;}
     await selfTestOne(a,false);
   }
   const RE=+(process.env.AIM_SELFTEST_REMOTE_MS||3*3600e3);for(const a of remote){const l=[...stRecs].reverse().find(r=>r.agent===a);if(l&&Date.now()-l.at<RE-60000)continue;await selfTestOne(a,true);}}finally{stRunning=false;}}
-if(sec.account_token&&process.env.AIM_SELFTEST!=='0'){const lastRun=stRecs.length?stRecs[stRecs.length-1].at:0;setTimeout(()=>{selfTestAll();setInterval(selfTestAll,STEVERY);},Math.max(40000,STEVERY-(Date.now()-lastRun)));}
+if(sec.account_token&&process.env.AIM_SELFTEST!=='0'){const lastRun=stRecs.length?stRecs[stRecs.length-1].at:0;setTimeout(()=>{selfTestAll();setInterval(selfTestAll,STEVERY);},Math.max(40000,STEVERY-(Date.now()-lastRun)));
+  setInterval(async()=>{if(!stAwaySkipped||stRunning)return;const i=await getSystemIdleSecondsAsync();if(i!=null&&i<+(process.env.AIM_AWAY_IDLE_S||120)&&!stRunning){stAwaySkipped=false;void selfTestAll();}},30000).unref?.();}
 setInterval(refreshTasks,60000);refreshFriends();setInterval(refreshFriends,+(process.env.AIM_FRIENDS_MS||20000));setInterval(renew,6*3600e3);setInterval(canaries,+(process.env.AIM_CANARIES_MS||10*60e3));
 // Proactive background ticks: return-from-away coalesced flush (30s), quota reset watchdog + idle-deferred task runner (60s).
 setInterval(()=>{void noticeGate.tick().catch(()=>{});},30000);
