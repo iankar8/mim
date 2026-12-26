@@ -2,7 +2,7 @@ import INSTALL_SH from './install-sh.mjs';
 import APPROVE_HTML from './approve-page.mjs';
 import WEB_APP_HTML from './web-app.mjs';
 import WEB_CRYPTO_JS from './web-crypto-bundle.mjs';
-import { createCloudBridge, certWarning, ensureDeliveryAlertsTable, ensureTasksSchema, formatAlertMessage, pullDeliveryAlerts } from './cloud.mjs';
+import { createCloudBridge, certWarning, ensureDeliveryAlertsTable, ensureTasksSchema, findAckedCopy, formatAlertMessage, pullDeliveryAlerts } from './cloud.mjs';
 // MIM relay v2. Untrusted for content and keys: it stores signed certificates and sealed envelopes only.
 const START_HTML=`<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>MIM beta</title><style>body{font:16px/1.55 -apple-system,system-ui,sans-serif;max-width:620px;margin:48px auto;padding:0 20px;color:#1c1d20;background:#f6f5f1}h1{font-size:28px;margin:0 0 4px}p.s{color:#6b6c70;margin:0 0 28px}ol{padding-left:20px}li{margin:0 0 18px}code,pre{font:13px/1.5 ui-monospace,Menlo,monospace;background:#fff;border:1px solid #0000001a;border-radius:8px}pre{padding:10px 12px;white-space:pre-wrap;word-break:break-all}code{padding:1px 5px}.n{font-size:14px;color:#44464b}.cta{display:inline-block;margin:0 0 22px;padding:10px 16px;border-radius:999px;background:#1c1d20;color:#fff;text-decoration:none;font-size:14px;font-weight:500}@media(prefers-color-scheme:dark){body{background:#121315;color:#ecebe6}pre,code{background:#1d1e22;border-color:#ffffff1f}p.s,.n{color:#8d8c87}.cta{background:#efede6;color:#121315}}</style><h1>MIM</h1><p class=s>Your Mac and cloud agents, finally on one team. Beta.</p><p><a class=cta href="/app">Open MIM Cloud in your browser (Windows, Linux, Mac) →</a></p><ol><li><b>Full Mac experience (optional).</b> Need a Mac with Node 22+ (<code>brew install node</code>) and Codex, Claude Code, OpenCode, or Antigravity installed.</li><li><b>Install.</b> Open Terminal and paste, replacing <code>&lt;your-handle&gt;</code> with your chosen handle:<pre>curl -fsSL __RELAY__/install.sh | sh -s -- --handle &lt;your-handle&gt;</pre><span class=n>Handles are 3 to 30 lowercase letters, numbers or underscores. It takes about a minute.</span></li><li><b>Open MIM</b> from the menu bar (the chat bubble). Local agents on your Mac are connected automatically.</li><li><b>Cloud &amp; remote bots (optional).</b> In MIM (or at <a href="/app">/app</a>), connect Claude Duet, Instinct, Grok Bot, or Muse.</li><li><b>Something broke?</b> Click Settings → Message Ian. Fixes install themselves.</li></ol>`;
 const J=(v,s=200)=>Response.json(v,{status:s});
@@ -40,7 +40,7 @@ async function cleanup(env,t=now()){const db=env.DB;
   for(const m of expMsgs){
     const msgId=m.id.split(':')[0];
     if(!msgId||msgId.startsWith('st_')||msgId.startsWith('cc_'))continue;
-    if(m.id.includes(':')){const ackedCopy=await db.prepare('SELECT 1 FROM messages WHERE id LIKE ? AND acked=1 LIMIT 1').bind(msgId+':%').first();if(ackedCopy)continue;}
+    if(m.id.includes(':')&&await findAckedCopy(db,msgId))continue;
     const ageS=Math.max(0,t-m.created_at);
     const msgText=formatAlertMessage('message_expired',{to_agent:m.to_agent,age_s:ageS});
     const ins=await db.prepare('INSERT OR IGNORE INTO delivery_alerts(id,handle,to_home,kind,msg_id,task_id,to_agent,age_s,created_at,acked,message) VALUES(?,?,?,?,?,?,?,?,?,0,?)')
@@ -147,7 +147,7 @@ async function sweep(env,t=now()){const db=env.DB,QUIET=+(env.QUIET_S||180),ABAN
   for(const m of slowMsgs){
     const msgId=m.id.split(':')[0];
     if(!msgId||msgId.startsWith('st_')||msgId.startsWith('cc_'))continue;
-    if(m.id.includes(':')){const ackedCopy=await db.prepare('SELECT 1 FROM messages WHERE id LIKE ? AND acked=1 LIMIT 1').bind(msgId+':%').first();if(ackedCopy)continue;}
+    if(m.id.includes(':')&&await findAckedCopy(db,msgId))continue;
     const ageS=Math.max(0,t-m.created_at);
     const msgText=formatAlertMessage('unacked_slow',{to_agent:m.to_agent,age_s:ageS});
     const ins=await db.prepare('INSERT OR IGNORE INTO delivery_alerts(id,handle,to_home,kind,msg_id,task_id,to_agent,age_s,created_at,acked,message) VALUES(?,?,?,?,?,?,?,?,?,0,?)')

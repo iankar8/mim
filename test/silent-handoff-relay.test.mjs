@@ -363,7 +363,9 @@ test('delivery_alerts: unacked_slow, message_expired, lease_expired persistence,
     await ian.home.send('me', 'ian', 'me', { _cc: { id: 'm_ccorig', to: 'grok', text: 'cc copy' } }, 'cc_m_ccorig');
     // Multi-home fanout to 'me': Mac acks its copy while grok never acks -> must NOT trigger false unacked_slow!
     const fanoutMsg = await ian.home.send('codex', 'ian', 'me', { text: 'Broadcast to me' }, 'm_fanout001');
+    const generated = await ian.home.send('codex', 'ian', 'me', { text: 'Broadcast with a default ID' });
     const macGotFanout = await ian.home.inbox();
+    assert.ok(macGotFanout.messages.some((m) => m.id === generated.id));
     assert.ok(macGotFanout.messages.some((m) => m.id === fanoutMsg.id));
     await ian.home.ack(macGotFanout.messages.map((m) => m.id));
 
