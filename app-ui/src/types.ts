@@ -353,7 +353,7 @@ export const token = new URLSearchParams(location.hash.slice(1)).get('t') ?? qs.
 export function api<T = Record<string, unknown>>(
   path: string,
   body?: unknown,
-  opts?: { keepalive?: boolean; signal?: AbortSignal },
+  opts?: { keepalive?: boolean; signal?: AbortSignal; onRateLimit?: () => void },
 ): Promise<ApiResponse<T>> {
   return fetch(path, {
     method: body ? 'POST' : 'GET',
@@ -361,8 +361,13 @@ export function api<T = Record<string, unknown>>(
     body: body ? JSON.stringify(body) : undefined,
     keepalive: opts?.keepalive,
     signal: opts?.signal,
+    // Let a new snapshot GET proceed while its predecessor waits for headers.
+    cache: opts?.signal && !body ? 'no-store' : undefined,
   })
-    .then(async (r) => ({ http: r.status, ...(await r.json().catch(() => ({}))) }))
+    .then(async (r) => {
+      if (r.status === 429) opts?.onRateLimit?.();
+      return { http: r.status, ...(await r.json().catch(() => ({}))) };
+    })
     .catch(() => ({ http: 0, error: 'MIM is not answering.' }) as ApiResponse<T>);
 }
 

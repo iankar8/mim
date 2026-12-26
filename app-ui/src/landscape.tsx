@@ -281,8 +281,9 @@ function App(): ReactElement {
 
   const [refreshers] = useState(() => ({
     tasks: createRefresher<Task[]>({
-      load: (signal) =>
-        api<{ tasks?: Task[] }>('/api/task/list', {}, { signal }).then((v) =>
+      preserveSlowReads: true,
+      load: (signal, onRateLimit) =>
+        api<{ tasks?: Task[] }>('/api/task/list', {}, { signal, onRateLimit }).then((v) =>
           Array.isArray(v.tasks) ? v.tasks : undefined,
         ),
       apply: (tasks) => {
