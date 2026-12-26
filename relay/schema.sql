@@ -23,6 +23,9 @@ CREATE TABLE IF NOT EXISTS cloud_setups(setup_id TEXT PRIMARY KEY, handle TEXT N
 CREATE TABLE IF NOT EXISTS waitlist(id TEXT PRIMARY KEY, x_handle TEXT NOT NULL, desired_handle TEXT, agents TEXT, use_case TEXT, email TEXT, source TEXT, country TEXT, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS downloads(file TEXT, at INTEGER, country TEXT, visitor TEXT, bot INTEGER, partial INTEGER);
 CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages(to_home, acked, expires_at);
+-- Existing DBs: apply only the next CREATE INDEX. If refreshing stats, scope ANALYZE to idx_messages_wake.
+-- Agent equality implies IS NOT NULL, keeping this index out of the two global LIMIT 200 alert scans.
+CREATE INDEX IF NOT EXISTS idx_messages_wake ON messages(to_handle, to_agent) WHERE acked=0 AND to_agent IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_rate_lookup ON rate(handle, kind, at);
 CREATE INDEX IF NOT EXISTS idx_wake_log_lookup ON wake_log(handle, agent, at);
 -- For existing databases apply only the next statement. SQLite implicitly appends the rowid (seq).
