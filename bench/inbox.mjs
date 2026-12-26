@@ -61,6 +61,8 @@ try {
     assert.deepEqual(opened(result.messages), expected(messages.filter(m => !affected(m))));
     const sample = {ms, requests, ok: result.messages.length, rejected: result.rejected.length, deferred: result.deferred?.length ?? 0};
     if (!legacy && failed.length) {
+      // One inbox request, one lookup per sender, and at most one socket retry across the page.
+      assert.equal(requests, 1 + senders + (drop === 3 ? 1 : 0));
       retry = JSON.stringify({messages: failed});
       const retryStart = performance.now();
       const next = await home.inbox();

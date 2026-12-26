@@ -45,6 +45,7 @@ async function fixture(t) {
     if (req.url.startsWith('/v2/identity/')) {
       const handle = req.url.split('/').at(-1);
       lookups.push(handle);
+      if (f.fault === 'all-reset') return req.socket.destroy();
       if (handle === 'alice' && f.fault) {
         if (f.fault === 'single') { f.fault = null; return req.socket.destroy(); }
         if (f.fault === 'reset') return req.socket.destroy();
@@ -101,7 +102,20 @@ for (const fetchImpl of [httpFetch, fetch]) {
   });
 }
 
-test('one immediate socket retry per sender, including refreshes, and none for an unreachable service', async t => {
+test('a page of distinct senders shares a single socket retry and keeps all messages', async t => {
+  const f = await fixture(t);
+  const home = new Home({relay: f.relay, state: f.state, fetchImpl: httpFetch});
+  const ids = [f.add('alice'), f.add('carol'), f.add('alice'), f.add('carol')];
+  f.fault = 'all-reset';
+  const box = await home.inbox();
+  assert.deepEqual(f.lookups, ['alice', 'alice', 'carol']);
+  assert.deepEqual(box.deferred, ids);
+  assert.deepEqual(box.rejected, []);
+  f.fault = null;
+  assert.deepEqual((await home.inbox()).messages.map(m => m.id), ids);
+});
+
+test('refreshes share the socket retry budget and unreachable hosts wait until the next poll', async t => {
   const f = await fixture(t);
   const first = f.add('alice'), refresh = f.add('alice'), last = f.add('alice');
   f.messages[1].from_home = 'another'; // force a directory refresh after a good lookup

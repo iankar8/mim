@@ -62,15 +62,16 @@ export class Home{
     // lookups stall, and verify the pin and the specific home's cert on every hit.
     const identities=new Map();
     // Leave these IDs on the relay. A new poll gets a fresh attempt for each sender.
-    const unavailable=new Set(),retried=new Set(),deferred=[];
+    const unavailable=new Set(),deferred=[];
+    let retriedSocket=false;
     const lookup=async handle=>{
       const path='/v2/identity/'+handle;
       try{return await this.api(path);}
       catch(e){
-        // A stale keep-alive socket can fail once. Retry this GET at most once
-        // per sender, never immediately retry rate limits or service outages.
-        if(!closedSocket.has(transportCode(e))||retried.has(handle))throw e;
-        retried.add(handle);
+        // Recover one stale keep-alive socket without doubling requests for a
+        // page of distinct senders during a widespread outage.
+        if(retriedSocket||!closedSocket.has(transportCode(e)))throw e;
+        retriedSocket=true;
         return this.api(path);
       }
     };
