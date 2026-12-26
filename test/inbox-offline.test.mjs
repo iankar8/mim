@@ -1,0 +1,224 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import * as A from '../client/aim.mjs';
+import { Home } from '../client/home.mjs';
+import { httpFetch } from '../home/net.mjs';
+
+await A.ready;
+const main = join(import.meta.dirname, '../home/main.mjs');
+async function listen(server) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return server.address().port;
+}
+
+async function fixture(t) {
+  const device = A.newDevice(), state = {device, handle: 'alice', home_id: 'local', home_token: 'fake', agents: ['grok']};
+  const docs = {}, devices = {}, messages = [], lookups = [], acks = [], sent = [];
+  const f = {state, docs, devices, messages, lookups, acks, sent, fault: null};
+  for (const handle of ['alice', 'carol']) {
+    const identity = A.newIdentity(), sender = devices[handle] = A.newDevice();
+    const cert = A.certify(identity, {handle, home_id: 'mac', sign_key: sender.sign_pub, box_key: sender.box_pub, agents: ['claude']});
+    docs[handle] = {identity_key: identity.pub, homes: [{home_id: 'mac', cert}]};
+  }
+  f.add = (handle, body, agent = 'claude', to_agent = 'grok') => {
+    const id = 'msg' + messages.length;
+    const envelope = A.seal(devices[handle], {handle, agent, home: 'mac'}, {handle: state.handle, agent: to_agent},
+      device.box_pub, body ?? {text: id});
+    messages.push({id, from_handle: handle, from_home: 'mac', to_agent, envelope});
+    return id;
+  };
+  const relay = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const json = data => res.end(JSON.stringify(data));
+    if (req.url === '/v2/inbox') return json({messages: messages.filter(m => !acks.includes(m.id)),
+      cert_warning: f.warning, delivery_alerts: f.alerts});
+    if (req.url.startsWith('/v2/identity/')) {
+      const handle = req.url.split('/').at(-1);
+      lookups.push(handle);
+      if (handle === 'alice' && f.fault) {
+        if (f.fault === 'single') { f.fault = null; return req.socket.destroy(); }
+        if (f.fault === 'reset') return req.socket.destroy();
+        if (f.fault === 'partial') {
+          res.writeHead(200, {'content-length': 500});
+          res.write('{"identity_key":');
+          await sleep(5);
+          return req.socket.destroy();
+        }
+        if (f.fault === 'malformed') return res.end('{');
+        res.statusCode = f.fault;
+        return json(null);
+      }
+      return json(docs[handle]);
+    }
+    if (req.url === '/v2/ack') acks.push(...JSON.parse(body).ids);
+    if (req.url === '/v2/send') sent.push(JSON.parse(body));
+    json({ok: true, tasks: [], friends: [], homes: []});
+  });
+  relay.on('upgrade', (_, socket) => socket.destroy());
+  const port = await listen(relay);
+  t.after(() => { relay.close(); relay.closeAllConnections(); });
+  f.relay = 'http://127.0.0.1:' + port;
+  return f;
+}
+
+for (const fetchImpl of [httpFetch, fetch]) {
+  test(fetchImpl.name + ' defers only the unavailable sender until a fresh poll', async t => {
+    const f = await fixture(t);
+    const home = new Home({relay: f.relay, state: f.state, fetchImpl});
+    const unavailable = [f.add('alice')], accepted = [f.add('carol')];
+    for (let i = 0; i < 97; i++) unavailable.push(f.add('alice'));
+    accepted.push(f.add('carol'));
+    f.warning = {status: 'expiring_soon'};
+    f.alerts = [{id: 'alert'}];
+    for (const fault of ['reset', 'partial', 408, 429, 500, 503, 599]) {
+      f.fault = fault;
+      const box = await home.inbox();
+      const dropped = fault === 'reset' || fault === 'partial';
+      assert.deepEqual(f.lookups.splice(0), dropped ? ['alice', 'alice', 'carol'] : ['alice', 'carol']);
+      assert.deepEqual(box.deferred, unavailable);
+      assert.deepEqual(box.messages.map(m => m.id), accepted);
+      assert.deepEqual(box.rejected, []);
+      assert.deepEqual(box.cert_warning, f.warning);
+      assert.deepEqual(box.delivery_alerts, f.alerts);
+      assert.equal(home.st.pins.alice, undefined);
+    }
+    f.fault = 'single';
+    const recovered = await home.inbox();
+    assert.deepEqual(recovered.deferred, []);
+    assert.deepEqual(f.lookups.slice(0, 3), ['alice', 'alice', 'carol']);
+    assert.deepEqual(recovered.messages.map(m => m.body.text), f.messages.map(m => m.id));
+    assert.equal(home.st.pins.alice, f.docs.alice.identity_key);
+  });
+}
+
+test('one immediate socket retry per sender, including refreshes, and none for an unreachable service', async t => {
+  const f = await fixture(t);
+  const first = f.add('alice'), refresh = f.add('alice'), last = f.add('alice');
+  f.messages[1].from_home = 'another'; // force a directory refresh after a good lookup
+  let calls = 0, fault = 'EPIPE';
+  const home = new Home({relay: f.relay, state: f.state, fetchImpl: async (url, opts) => {
+    if (url.includes('/identity/') && ++calls !== 2) throw Object.assign(new Error('offline'), {code: fault});
+    return httpFetch(url, opts);
+  }});
+  const box = await home.inbox();
+  assert.deepEqual(box.messages.map(m => m.id), [first]);
+  assert.deepEqual(box.deferred, [refresh, last]);
+  assert.equal(calls, 3);
+  for (fault of ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ETIMEDOUT', 'ENETUNREACH']) {
+    calls = 0;
+    assert.deepEqual((await home.inbox()).deferred, [first, refresh, last]);
+    assert.equal(calls, 1);
+  }
+});
+
+test('permanent lookup failures and invalid documents still reject individual messages', async t => {
+  const f = await fixture(t);
+  const home = new Home({relay: f.relay, state: f.state, fetchImpl: httpFetch});
+  const ids = [f.add('alice'), f.add('alice')];
+  for (const fault of [400, 401, 403, 404, 410, 'malformed']) {
+    f.fault = fault;
+    const box = await home.inbox();
+    assert.deepEqual(box.rejected.map(m => m.id), ids);
+    assert.deepEqual(box.deferred, []);
+    assert.deepEqual(f.lookups.splice(0), ['alice', 'alice']);
+  }
+  f.fault = 503;
+  assert.deepEqual((await home.inbox()).deferred, ids);
+  f.fault = null;
+  f.docs.alice.homes = [];
+  assert.deepEqual((await home.inbox()).rejected.map(m => m.error), ids.map(() => 'sender home not verified'));
+});
+
+function localHome(t, f) {
+  const dir = mkdtempSync(join(tmpdir(), 'mim-offline-'));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  mkdirSync(join(dir, 'secrets'));
+  writeFileSync(join(dir, 'secrets/bench.json'), JSON.stringify({home: f.state, handle: 'alice', api_token: 'fake'}));
+  writeFileSync(join(dir, 'security'), `#!/bin/sh
+case "$1" in
+  find-generic-password) [ "$5" = bench ] || exit 44; cat "$HOME/secrets/bench.json";;
+  add-generic-password) [ "$6" = bench ] || exit 44; printf '%s' "$8" > "$HOME/secrets/bench.json";;
+  *) exit 44;;
+esac
+`, {mode: 0o700});
+  return {cwd: dir, env: {HOME: dir, PATH: dir + ':/usr/bin:/bin', AIM_RELAY: f.relay, AIM_KEY_NS: 'bench',
+    AIM_HOME_DIR: dir, AIM_WORK_DIR: dir, AIM_AGENTS: 'grok', AIM_NO_TRACK: '1', AIM_NO_MCP_AUTOCONFIG: '1',
+    AIM_PROJECTS_IDLE_SYNC: '0', AIM_NO_UPDATE: '1', AIM_SELFTEST: '0'}};
+}
+
+test('one-shot inbox keeps an owner message until recovery and reply, with other senders still visible', async t => {
+  const f = await fixture(t), opts = localHome(t, f);
+  const run = async (...args) => JSON.parse((await promisify(execFile)(process.execPath, [main, 'once', ...args], opts)).stdout);
+  const owner = f.add('alice', {text: 'owner message'}, 'me');
+  const reply = f.add('carol', {text: 'ready', in_reply_to: 'prior'});
+  const invalid = f.add('carol');
+  f.messages.at(-1).to_agent = 'wrong';
+  f.fault = 429;
+  const first = await run('inbox');
+  assert.deepEqual(first.replies_to_you.map(m => m.id), [reply]);
+  assert.equal(first.rejected, 1);
+  assert.equal(first.deferred, 1);
+  assert.match(first.note, /once inbox again/);
+  assert.deepEqual(f.acks, [invalid, reply]);
+  assert.deepEqual(first.waiting, []);
+  f.fault = 'reset';
+  assert.equal((await run('inbox')).deferred, 1);
+  assert.deepEqual(f.acks, [invalid, reply]);
+  f.fault = 'single';
+  const next = await run('inbox');
+  assert.deepEqual(next.waiting.map(m => m.id), [owner]);
+  assert.match(next.waiting[0].prompt, /owner message/);
+  assert.equal(f.acks.includes(owner), false);
+  assert.equal((await run('reply', owner, 'received')).ok, true);
+  assert.deepEqual(f.acks, [invalid, reply, owner]);
+  assert.deepEqual((await run('inbox')).waiting, []);
+  const replies = f.sent.map(m => A.open(f.devices.alice, m.copies[0].envelope, f.state.device.sign_pub).body);
+  assert.deepEqual(replies, [{receipt: 'thinking', for: owner}, {text: 'received', in_reply_to: owner}]);
+});
+
+test('daemon reports an outage, keeps the unverified receipts and processes each exactly once after recovery', async t => {
+  const f = await fixture(t), opts = localHome(t, f);
+  const reserve = createServer(), port = await listen(reserve);
+  await new Promise(resolve => reserve.close(resolve));
+  Object.assign(opts.env, {AIM_PORT: String(port), AIM_AGENTS: ',', AIM_POLL_MS: '200'});
+  const rows = Array.from({length: 4}, (_, i) => ({id: 'm' + i, thread: 'codex', text: 'item', at: Date.now(), status: 'sent'}));
+  writeFileSync(join(opts.cwd, 'threads.jsonl'), rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+  const ids = rows.map((row, i) => f.add(i % 2 ? 'carol' : 'alice', {receipt: 'delivered', for: row.id}, 'claude', 'me'));
+  f.fault = 503;
+  const child = spawn(process.execPath, [main], opts);
+  let error = '';
+  child.stderr.on('data', b => error += b);
+  try {
+    const waitFor = async cond => {
+      const end = Date.now() + 15000;
+      while (!cond()) {
+        assert.equal(child.exitCode, null, error);
+        assert.ok(Date.now() < end, 'daemon timed out: ' + error);
+        await sleep(20);
+      }
+    };
+    const api = async path => (await fetch('http://127.0.0.1:' + port + '/api/' + path, {headers: {'x-aim-token': 'fake'}})).json();
+    await waitFor(() => f.acks.length >= 2 && f.lookups.filter(h => h === 'alice').length >= 2);
+    assert.deepEqual(f.acks.slice().sort(), [ids[1], ids[3]]);
+    assert.match((await api('status')).last_error, /lookup unavailable/);
+    f.fault = null;
+    await waitFor(() => f.acks.length >= 4);
+    assert.equal((await api('status')).last_error, null);
+    assert.deepEqual(f.acks.slice().sort(), ids);
+    assert.deepEqual((await api('threads/all')).messages.map(m => m.status), rows.map(() => 'delivered'));
+    const handled = JSON.parse(readFileSync(join(opts.cwd, 'handled.json'), 'utf8'));
+    assert.deepEqual(handled.sort(), ids);
+  } finally {
+    if (child.exitCode === null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
+  }
+});
