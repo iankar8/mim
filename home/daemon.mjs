@@ -7,7 +7,15 @@ import {recentSupportErrors} from './support-errors.mjs';
 import {httpFetch,connectWs} from './net.mjs';
 const RELAY=process.env.AIM_RELAY||'https://aim2-relay-stage.ian-208.workers.dev',DIR=process.env.AIM_HOME_DIR||path.join(process.env.HOME,'.aim2'),PORT=+(process.env.AIM_PORT||47811),APP_DIR=path.dirname(process.argv[1]);
 const KEY=process.env.AIM_KEY_NS||'mac';mkdirSync(DIR,{recursive:true,mode:0o700});chmodSync(DIR,0o700);
-const P=n=>path.join(DIR,n),load=(n,d)=>{try{return JSON.parse(readFileSync(P(n),'utf8'));}catch{return d;}},save=(n,v)=>{const dst=P(n),tmp=`${dst}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;writeFileSync(tmp,JSON.stringify(v,null,1),{mode:0o600});renameSync(tmp,dst);};
+const P=n=>path.join(DIR,n),load=(n,d)=>{try{return JSON.parse(readFileSync(P(n),'utf8'));}catch{return d;}},save=(n,v)=>{
+  const dst=P(n),tmp=`${dst}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  try{writeFileSync(tmp,JSON.stringify(v,null,1),{mode:0o600});renameSync(tmp,dst);}
+  catch(e){
+    // A failed title batch retries each poll. Don't accumulate full temporary copies.
+    if(n==='task-titles.json')try{rmSync(tmp,{force:true});}catch{}
+    throw e;
+  }
+};
 const capMap=(m,max)=>{while(m.size>max)m.delete(m.keys().next().value);};
 const capSet=(s,max)=>{while(s.size>max)s.delete(s.values().next().value);};
 const TRK={onboarding_done:['onboarding_done',1],friend_request:['friend_request'],friend_accept:['friend_accept',1],sent:['first_send',1],reply_received:['first_reply',1],connect_done:['agent_connected'],answered:['daily_active']};
@@ -143,7 +151,7 @@ async function refreshFriends(){if(!sec?.account_token)return;try{const r=await 
     if(f.state==='accepted'&&home){const prev=friendMeta.get(f.handle);if(!prev||Date.now()-prev.checked>5*60e3){home.api('/v2/identity/'+f.handle).then(id=>{const pin=home.pins.store[f.handle];if(!pin||pin===id.identity_key){friendMeta.set(f.handle,{agents:friendAgentsFromId(id,f.handle),checked:Date.now()});capMap(friendMeta,200);}}).catch(()=>{});}}
   }}catch{}}
 const seenReq=new Set();
-let taskRead=0,appliedTaskRead=0,ownerBatch;
+let taskRead=0,appliedTaskRead=0;
 async function readOwnerTaskList(read,batch){
   const primary=new AbortController(),backup=new AbortController();
   let timer,socketTimer,primaryWaiting,standbyWaiting,retryable=true;
@@ -212,13 +220,31 @@ async function refreshTasks(batch){
     pushEvt('tasks',{});
   }catch{}
 }
-function refreshOwnerTasks(){
-  // Start ahead of ACK traffic. Siblings dispatched in this turn share
-  // the read. Later pages never have to wait for this page to finish.
-  if(ownerBatch){ownerBatch.shared=true;return;}
-  ownerBatch={shared:false};
-  queueMicrotask(()=>{ownerBatch=undefined;});
-  void refreshTasks(ownerBatch);
+// poll dispatches the page synchronously. Only verified owner tasks reach
+// this queue. Keep duplicate deliveries busy until the atomic save finishes.
+const ownerTasks=[];
+function flushOwnerTasks(){
+  const batch=ownerTasks.splice(0);
+  try{
+    let titles;
+    try{titles=JSON.parse(readFileSync(P('task-titles.json'),'utf8'));}
+    catch(e){if(e.code!=='ENOENT')throw e;titles={};}
+    if(!titles||typeof titles!=='object'||Array.isArray(titles))throw new Error('invalid titles');
+    for(const {id,title} of batch)titles[id]=title;
+    save('task-titles.json',titles);
+  }catch{
+    // Leave the whole batch on the relay. Never replace an unreadable file.
+    status.last_error='Could not save owner task titles';
+    return;
+  }finally{
+    for(const {m} of batch)busy.delete(m.id);
+  }
+  // Only shared reads get a standby. Start the list request before owner ACKs.
+  void refreshTasks({shared:batch.length>1});
+  for(const {m,meta,id} of batch){
+    log({...meta,outcome:'owner_todo_received',task_id:id});
+    done(m);
+  }
 }
 // --- policy ---------------------------------------------------------------
 // What "Include app details" attaches: version, macOS, agent states and the last error codes. No message text, keys or paths.
@@ -315,7 +341,11 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
     if(ad){const R=P('queue/'+m.to.agent+'/replies');await fsp.mkdir(R,{recursive:true,mode:0o700});await fsp.writeFile(path.join(R,m.body.in_reply_to+'.json'),JSON.stringify({id:m.id,in_reply_to:m.body.in_reply_to,from:'@'+meta.from,own,text:own?rawTxt:wrap({own,from:m.from,text:rawTxt})},null,1),{mode:0o600});pruneDir(R,50);bus.emit('arrive',m.to.agent);ad.wake?.('reply');}
     return done(m);}
   if(m.body?.task&&m.to.agent==='me'){const t=m.body.task;if(!own||!/^t_[a-z0-9]{8,40}$/.test(t?.id||'')){log({...meta,outcome:'task_rejected'});return done(m);}
-    const tt=load('task-titles.json',{});tt[t.id]=String(t.title||'').slice(0,200);save('task-titles.json',tt);log({...meta,outcome:'owner_todo_received',task_id:t.id});refreshOwnerTasks();return done(m);}
+    const title=String(t.title||'').slice(0,200);
+    if(!ownerTasks.length)queueMicrotask(flushOwnerTasks);
+    busy.add(m.id);
+    ownerTasks.push({m,meta,id:t.id,title});
+    return;}
   if(m.body?.task){const t=m.body.task;if(!own){log({...meta,outcome:'task_from_outsider_ignored'});return done(m);}
     if(!ad||!/^t_[a-z0-9]{8,40}$/.test(t?.id||'')){log({...meta,outcome:'task_rejected'});return done(m);}
     const title=String(t.title||'').slice(0,200),text=String(t.text||'').slice(0,6000),sc=screen(title+'\n'+text);const D=P('queue/'+m.to.agent+'/tasks');await fsp.mkdir(D,{recursive:true,mode:0o700});
