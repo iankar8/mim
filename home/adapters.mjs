@@ -276,10 +276,9 @@ export async function listRecentSessionsAsync(agent,limit=8){
       scan.promise=scanRecentSessions(b,homeDir,scan,previous).then(items=>{
         // Rebinding or a new Codex session supersedes this result for all readers.
         if(_recentInflight.get(ck)!==scan)return;
-        if(items&&!scan.incomplete){
-          if(scan.recheck&&(items.length<scan.limit||scan.limit===1))scan.refresh=true;
-          else _recentCache.set(ck,{at:Date.now(),limit:scan.limit,items});
-        }
+        // Late readers can also outlive a missing root or a partial snapshot.
+        if(scan.recheck&&(!items||items.length<scan.limit||scan.limit===1))scan.refresh=true;
+        else if(items&&!scan.incomplete)_recentCache.set(ck,{at:Date.now(),limit:scan.limit,items});
         return items||[];
       }).finally(()=>{
         if(_recentInflight.get(ck)===scan)_recentInflight.delete(ck);
@@ -291,7 +290,12 @@ export async function listRecentSessionsAsync(agent,limit=8){
     // A short list still covers the requested depth. Wider or invalidated
     // readers recheck the slot so only one starts the next scan.
     if(!items||scan.limit<limit){previous=undefined;continue;}
-    if(late&&scan.refresh){previous=scan;continue;}
+    if(late&&scan.refresh){
+      // A failed pass cannot supply titles. Count its recheck as the retry below.
+      previous=scan.incomplete?{limit:scan.limit}:scan;
+      retriedNarrower=!!scan.incomplete;
+      continue;
+    }
     // A latest-session lookup waiting on a failed, empty list can still
     // share one lookup at its own depth, as it could before coalescing.
     if(scan.incomplete&&!items.length&&scan.limit>limit&&!retriedNarrower){
@@ -344,7 +348,7 @@ async function scanRecentSessions(b,homeDir,scan,previous){
       await read(fsp.readFile,index,'utf8').then(parseCodexIndexText).catch(()=>new Map());
     // A join during the index read needs a fresh pass only if the titles
     // may have changed. Keep joins during this check eligible as well.
-    if(scan.recheck&&scan.stamp){
+    if(scan.recheck&&scan.stamp&&!scan.incomplete){
       scan.recheck=false;
       if(await stamp()!==scan.stamp)scan.recheck=true;
     }

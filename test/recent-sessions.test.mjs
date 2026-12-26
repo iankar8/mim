@@ -573,3 +573,86 @@ for (const agent of ['claude', 'agy']) {
     });
   }
 }
+
+for (const agent of ['claude', 'agy']) {
+  test(agent + ' readers joining a missing root share one check for a newly created session', async t => {
+    const {dir, recent} = await fixture(t, agent);
+    const read = fs.readdir;
+    let waiting, roots = 0;
+    spy(t, 'readdir', async (...args) => {
+      if (args[1]?.withFileTypes) roots++;
+      try { return await read(...args); }
+      catch (e) {
+        if (e.code === 'ENOENT' && !waiting) {
+          otherSession(dir, agent, 1);
+          waiting = burst(i => recent(agent, i % 2 ? 1 : 8));
+        }
+        throw e;
+      }
+    });
+    assert.deepEqual(await recent(agent), []);
+    for (const list of await waiting) assert.deepEqual(list.map(s => s.id), [id(1)]);
+    assert.equal((await recent(agent))[0].id, id(1));
+    assert.equal(roots, 2);
+  });
+}
+
+for (const method of ['stat', 'readFile']) {
+  test('late readers find a newer session despite an unrelated ' + method + ' permission error', async t => {
+    const {dir, recent, setBinding, codex} = await fixture(t);
+    const root = sessions(dir, 1);
+    setBinding('codex', 'auto');
+    const old = join(root, id(0) + '.jsonl');
+    if (method === 'stat') { writeFileSync(old, ''); utimesSync(old, 1000, 1000); }
+    failReads(t, method, 'EACCES', 2, file => method === 'readFile' || file === old);
+    let waiting, latest;
+    const dirs = onSnapshot(t, root, pass => {
+      if (pass !== 1) return;
+      writeFileSync(join(root, id(2) + '.jsonl'), '');
+      waiting = burst(() => recent('codex'));
+      latest = codex.threadAsync();
+    });
+    assert.deepEqual((await recent('codex')).map(s => s.id), [id(1)]);
+    for (const list of await waiting) assert.deepEqual(list.map(s => s.id), [id(2), id(1)]);
+    assert.equal(await latest, id(2));
+    assert.equal(dirs.callCount(), 2);
+    // The second partial result must not persist after permissions recover.
+    assert.equal((await recent('codex'))[0].id, id(2));
+    assert.equal(dirs.callCount(), 3);
+  });
+}
+
+test('a failed index read cannot supply titles for a late reader of the same index', async t => {
+  const {dir, recent, setBinding, codex} = await fixture(t);
+  const root = sessions(dir, 1);
+  setBinding('codex', 'auto');
+  writeFileSync(join(dir, '.codex', 'session_index.jsonl'), JSON.stringify({id: id(2), thread_name: 'New session'}));
+  const read = fs.readFile;
+  let waiting, latest;
+  const reads = spy(t, 'readFile', async (...args) => {
+    if (waiting) return read(...args);
+    writeFileSync(join(root, id(2) + '.jsonl'), '{"type":"session_meta","payload":{"cwd":"/test/.aim2/codex-work"}}');
+    waiting = recent('codex');
+    latest = codex.threadAsync();
+    throw Object.assign(new Error('denied'), {code: 'EACCES'});
+  });
+  assert.deepEqual((await recent('codex')).map(s => s.id), [id(1)]);
+  assert.equal((await waiting)[0].label, 'New session');
+  assert.equal(await latest, id(2));
+  assert.equal(await codex.threadAsync(), id(2));
+  assert.equal(reads.callCount(), 2);
+});
+
+test('a late automatic reader cannot retry a failed recheck of a denied root', async t => {
+  const {dir, recent, setBinding, codex} = await fixture(t);
+  sessions(dir, 1);
+  setBinding('codex', 'auto');
+  let waiting;
+  const dirs = spy(t, 'readdir', async () => {
+    waiting ??= burst(() => codex.threadAsync());
+    throw Object.assign(new Error('denied'), {code: 'EACCES'});
+  });
+  assert.deepEqual(await recent('codex'), []);
+  for (const sid of await waiting) assert.equal(sid, null);
+  assert.equal(dirs.callCount(), 2);
+});
