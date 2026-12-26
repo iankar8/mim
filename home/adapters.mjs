@@ -292,7 +292,7 @@ export async function listRecentSessionsAsync(agent,limit=8){
     if(!items||scan.limit<limit){previous=undefined;continue;}
     if(late&&scan.refresh){
       // A failed pass cannot supply titles. Count its recheck as the retry below.
-      previous=scan.incomplete?{limit:scan.limit}:scan;
+      previous=scan.incomplete?{limit:scan.limit,failedStats:scan.failedStats}:scan;
       retriedNarrower=!!scan.incomplete;
       continue;
     }
@@ -319,7 +319,19 @@ async function scanRecentSessions(b,homeDir,scan,previous){
       try{return await fn(...args);}
       catch(e){
         const transient=['EIO','EAGAIN','EINTR','ESTALE','EBUSY','EMFILE','ENFILE'].includes(e?.code);
-        if(transient&&!retried){retried=true;continue;}
+        // A new stat failure on a late pass can hide the newest session.
+        // Spend the shared retry only on misses the previous pass didn't confirm.
+        const statFailure=fn===fsp.stat&&!transient;
+        let recheckStat=false;
+        if(previous&&statFailure){
+          const file=args[0];
+          recheckStat=!e?.code||previous.failedStats?.get(file)!==e.code;
+          // A consistently absent Antigravity log uses its directory timestamp.
+          const optional=b==='agy'&&e?.code==='ENOENT'&&file.endsWith('transcript.jsonl');
+          if(recheckStat||!optional)scan.incomplete=true;
+        }
+        if((transient||recheckStat)&&!retried){retried=true;continue;}
+        if(statFailure)(scan.failedStats??=new Map()).set(args[0],e?.code);
         if(fn===rootEntries&&scan.shared&&attempt>=2&&transient){
           if(attempt<4)continue;
           scan.rootExhausted=true;

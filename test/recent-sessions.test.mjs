@@ -656,3 +656,96 @@ test('a late automatic reader cannot retry a failed recheck of a denied root', a
   for (const sid of await waiting) assert.equal(sid, null);
   assert.equal(dirs.callCount(), 2);
 });
+
+for (const [code, failures] of [
+  ['EACCES', 1], ['ETIMEDOUT', 1], ['ENOENT', 1], ['ETIMEDOUT', 2], ['deleted', 0],
+]) {
+  test('a late stat failure cannot cache an older target: ' + code + ' x' + failures, async t => {
+    const {dir, recent, setBinding, codex} = await fixture(t);
+    const root = sessions(dir, 2);
+    const newest = join(root, 'rollout-' + id(2) + '.jsonl');
+    const old = join(root, id(0) + '.jsonl');
+    writeFileSync(old, '');
+    utimesSync(old, 1000, 1000);
+    setBinding('codex', 'auto');
+    let pass, waiting, attempts = 0;
+    const stat = fs.stat;
+    spy(t, 'stat', async (file, ...args) => {
+      if (pass === 1 && code === 'EACCES' && file === old) throw Object.assign(new Error('old denied'), {code});
+      if (pass === 2 && file === newest && ++attempts <= failures) throw Object.assign(new Error('newest'), {code});
+      return stat(file, ...args);
+    });
+    const dirs = onSnapshot(t, root, n => {
+      pass = n;
+      if (pass === 1) waiting = burst(() => codex.threadAsync());
+      if (pass === 2 && code === 'deleted') rmSync(newest);
+    });
+    assert.equal((await recent('codex'))[0].id, id(2));
+    const expected = code === 'deleted' ? id(1) : id(2);
+    for (const sid of await waiting) assert.equal(sid, failures === 2 ? id(1) : expected);
+    assert.equal(attempts, 2);
+    assert.equal(dirs.callCount(), 2);
+    assert.equal(await codex.threadAsync(), expected);
+    assert.equal(await codex.threadAsync(), expected);
+    assert.equal(dirs.callCount(), 3);
+  });
+}
+
+for (const failNewest of [false, true]) {
+  test('an absent Antigravity transcript keeps the directory fallback and retry, fault=' + failNewest, async t => {
+    const {dir, recent} = await fixture(t, 'agy');
+    const root = join(dir, '.gemini/antigravity-cli/brain');
+    const log = i => join(root, id(i), '.system_generated/logs/transcript.jsonl');
+    for (const i of [1, 2]) otherSession(dir, 'agy', i);
+    rmSync(log(1));
+    utimesSync(join(root, id(1)), 1000, 1000);
+    let pass, waiting, missing = 0, attempts = 0, release;
+    const checked = new Promise(resolve => { release = resolve; });
+    const stat = fs.stat;
+    spy(t, 'stat', async (file, ...args) => {
+      if (pass === 2 && file === log(1)) {
+        missing++;
+        try { return await stat(file, ...args); }
+        finally { setImmediate(release); }
+      }
+      if (pass === 2 && file === log(2)) {
+        await checked;
+        if (++attempts === 1 && failNewest) throw Object.assign(new Error('newest'), {code: 'ETIMEDOUT'});
+      }
+      return stat(file, ...args);
+    });
+    const dirs = onSnapshot(t, root, n => {
+      pass = n;
+      if (pass === 1) waiting = burst(() => recent('agy', 1));
+    });
+    assert.deepEqual((await recent('agy')).map(s => s.id), [id(2), id(1)]);
+    for (const list of await waiting) assert.equal(list[0].id, id(2));
+    assert.equal(missing, 1);
+    assert.equal(attempts, failNewest ? 2 : 1);
+    assert.equal((await recent('agy'))[0].id, id(2));
+    assert.equal(dirs.callCount(), failNewest ? 3 : 2);
+  });
+}
+
+test('a recovered stat failure leaves the next group its own retry', async t => {
+  const {dir, recent} = await fixture(t);
+  const root = sessions(dir, 2);
+  let pass, attempts;
+  const groups = [];
+  const stat = fs.stat;
+  spy(t, 'stat', async (file, ...args) => {
+    if (pass > 1 && file.endsWith(id(2) + '.jsonl') && ++attempts === 1) {
+      throw Object.assign(new Error('newest'), {code: 'ETIMEDOUT'});
+    }
+    return stat(file, ...args);
+  });
+  const dirs = onSnapshot(t, root, n => {
+    pass = n;
+    attempts = 0;
+    if (pass < 4) groups.push(burst(() => recent('codex', 1)));
+  });
+  await recent('codex');
+  for (const group of groups) for (const list of await group) assert.equal(list[0].id, id(2));
+  assert.equal(dirs.callCount(), 4);
+  assert.equal(attempts, 2);
+});
