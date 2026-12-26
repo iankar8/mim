@@ -241,7 +241,17 @@ async function otherInboxSender(db,home,t,batch){
     ) SELECT m.* FROM sizes s CROSS JOIN messages m ON m.id=s.id WHERE s.pos=0 OR s.bytes<=65536 ORDER BY s.pos`)
       .bind(JSON.stringify(wanted.map(r=>r.id)),home,now()).all();
     if(!found.length||found.some((r,i)=>r.id!==wanted[i].id||r.from_handle!==next.from_handle||r.created_at!==wanted[i].created_at))return {};
-    return {others:found.map(inboxMessage),ids:rows.map(r=>r.id.split(':')[0])};
+    // A malformed later row must not hide an earlier reply. Stop there,
+    // retaining every ID so the client can still protect queued replays.
+    const others=[];
+    for(const row of found){
+      let m;
+      try{m=inboxMessage(row);}catch{break;}
+      if(!m.id||typeof m.from_home!=='string'||!m.from_home||typeof m.to_agent!=='string'||!m.to_agent||
+         typeof m.envelope?.ct!=='string'||!m.envelope.ct)break;
+      others.push(m);
+    }
+    return others.length?{others,ids:rows.map(r=>r.id.split(':')[0])}:{};
   }
   const row=await db.prepare('SELECT * FROM messages WHERE id=? AND to_home=? AND acked=0 AND expires_at>?').bind(next.id,home,now()).first();
   if(!row||row.from_handle!==next.from_handle||row.created_at!==next.created_at)return {};

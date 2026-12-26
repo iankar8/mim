@@ -602,6 +602,30 @@ test('a batch is home-only, ordered across blocked rows and bounded by sender, c
     assert.deepEqual(one.messages.map(m => m.id), ['c21']);
     assert.deepEqual(one.deferred, [...ids, 'interleaved']);
     assert.equal((await db.prepare("SELECT COUNT(*) n FROM messages WHERE acked=0 AND envelope<>''").first()).n, 103);
+    // A bad later row must not suppress an older verified receipt. Keep the
+    // bad row and everything behind it sealed, including an empty external ID.
+    await row(healthy, 'c22').run();
+    await row(healthy, 'c23').run();
+    const sender = healthy.home.st, valid = seal(sender, 'c22');
+    let stored = 'c22:' + home.home_id;
+    for (const [envelope, from = sender.home_id, agent = 'grok', id = 'c22'] of [
+      ['{}'], ['{"ct":""}'], ['null'], ['{'], [valid, ''], [valid, sender.home_id, ''],
+      [valid, sender.home_id, 'grok', '']
+    ]) {
+      const key = id + ':' + home.home_id;
+      await db.prepare('UPDATE messages SET id=?,envelope=?,from_home=?,to_agent=? WHERE id=?')
+        .bind(key, envelope, from, agent, stored).run();
+      stored = key;
+      const box = await reader.inbox();
+      assert.deepEqual(box.messages.map(m => m.body.text), ['c21']);
+      assert.deepEqual(box.rejected, []);
+      assert.deepEqual(box.deferred, [...ids, 'interleaved', id, 'c23']);
+    }
+    await reader.ack(['c21']);
+    assert.deepEqual(await inspect(), {});
+    assert.equal((await db.prepare("SELECT COUNT(*) n FROM messages WHERE acked=0 AND envelope<>''").first()).n, 104);
+    await db.prepare('UPDATE messages SET id=? WHERE id=?').bind('c22:' + home.home_id, stored).run();
+    assert.deepEqual((await reader.inbox()).messages.map(m => m.body.text), ['c22', 'c23']);
     await change('p0', next.home.st, 'third blocked sender');
     assert.deepEqual(await inspect(), {});
     assert.equal((await (await e.api('/v2/inbox', null, home.home_token)).json()).can_read_batch, undefined);
