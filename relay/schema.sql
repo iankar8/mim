@@ -27,3 +27,6 @@ CREATE INDEX IF NOT EXISTS idx_rate_lookup ON rate(handle, kind, at);
 CREATE INDEX IF NOT EXISTS idx_wake_log_lookup ON wake_log(handle, agent, at);
 -- For existing databases apply only the next statement. SQLite implicitly appends the rowid (seq).
 CREATE INDEX IF NOT EXISTS idx_chan_replay ON chan_msgs(chan, dir);
+-- Existing databases can apply just the next statement (if they have stats, then ANALYZE idx_messages_unwiped). Acks already
+-- wipe the envelope, so this stays near empty and the per-minute legacy wipe in cleanup() skips its full messages scan.
+CREATE INDEX IF NOT EXISTS idx_messages_unwiped ON messages(acked) WHERE acked=1 AND envelope<>'';
