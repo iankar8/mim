@@ -35,7 +35,12 @@ const reset = (mode = 'ok') => { rmSync(LOG, { force: true }); process.env.IOREG
 const cp = createRequire(import.meta.url)('node:child_process');
 const realExecFile = cp.execFile, seen = [];
 let idleSeconds = 123;
+// 'held-ioreg': each spawn waits until the test answers it, so slow/late probes are deterministic (no sleeps, fake clock).
+const held = [];
+const answer = (i, secs) => held[i].done(null, secs === null ? '+-o IOHIDSystem\n' : `"HIDIdleTime" = ${secs * 1e9}\n`);
+const settle = () => new Promise(r => setImmediate(r));
 cp.execFile = function (file, args, ...rest) {
+  if (file === 'held-ioreg') { held.push({ args: args.join(' '), done: rest.find(f => typeof f === 'function') }); return; }
   if (file === '/usr/sbin/ioreg') {
     seen.push(args);
     const cb = rest.find(f => typeof f === 'function');
@@ -143,6 +148,84 @@ test('PATH shim: ioreg failure yields null, is memoized only for the TTL, does n
   process.env.IOREG_MODE = 'ok'; t += 2000;
   assert.equal(await idle(), 123);
   assert.deepEqual(calls().slice(2), ['-r -c IOHIDSystem -d 1']);
+});
+
+const NARROW = '-r -c IOHIDSystem -d 1', FULL = '-c IOHIDSystem';
+const heldReader = clock => createIdleReader({ bin: 'held-ioreg', ttlMs: 2000, now: clock, platform: 'darwin' });
+
+test('held stub: a probe still running 2.1 s after it started is not joined; its late answer never displaces the newer sample', async () => {
+  held.length = 0; let t = 0;
+  const idle = heldReader(() => t);
+  const old = idle(); // sampled while away; its answer is delayed
+  t = 2100;
+  const fresh = [idle(), idle()];
+  assert.equal(held.length, 2, 'the fresh callers start their own probe and share it');
+  answer(1, 0);
+  assert.deepEqual(await Promise.all(fresh), [0, 0]);
+  answer(0, 240);
+  assert.equal(await old, 240, 'the original caller still gets its own sample');
+  t = 2200;
+  assert.equal(await idle(), 0, 'the late, older answer did not overwrite the newer memo');
+  assert.equal(held.length, 2);
+});
+
+test('held stub: an old probe finishing first neither clears the newer in-flight probe nor answers later callers', async () => {
+  held.length = 0; let t = 0;
+  const idle = heldReader(() => t);
+  const old = idle();
+  t = 2100; const a = idle();
+  answer(0, 240); assert.equal(await old, 240);
+  t = 2150; const b = idle(); // memo stamped at 0 is too old; joins the probe started at 2,100
+  assert.equal(held.length, 2);
+  answer(1, 0);
+  assert.deepEqual([await a, await b], [0, 0]);
+  t = 4000; assert.equal(await idle(), 0); assert.equal(held.length, 2, 'memo carries the 2,100 ms stamp');
+});
+
+test('held stub: simultaneous callers at 1,999 ms join the running probe; at 2,000 ms they share one new probe', async () => {
+  held.length = 0; let t = 0;
+  const idle = heldReader(() => t);
+  const first = idle();
+  t = 1999; const early = [idle(), idle()];
+  assert.equal(held.length, 1);
+  t = 2000; const late = [idle(), idle()];
+  assert.equal(held.length, 2);
+  answer(0, 240); answer(1, 0);
+  assert.deepEqual(await Promise.all([first, ...early]), [240, 240, 240]);
+  assert.deepEqual(await Promise.all(late), [0, 0]);
+});
+
+test('held stub: narrow miss falls back to the full walk, callers during the fallback join it, later probes stay on the full walk', async () => {
+  held.length = 0; let t = 0;
+  const idle = heldReader(() => t);
+  const first = idle();
+  answer(0, null); await settle();
+  assert.deepEqual(held.map(h => h.args), [NARROW, FULL]);
+  t = 1000; const joined = idle();
+  assert.equal(held.length, 2);
+  answer(1, 5);
+  assert.deepEqual([await first, await joined], [5, 5]);
+  t = 2000; const next = idle();
+  assert.deepEqual(held.map(h => h.args).slice(2), [FULL]);
+  answer(2, 0); assert.equal(await next, 0);
+});
+
+test('held stub + notice gate: 100 notices while active use 1 probe; after a return, notices skip the slow away probe and show at once', async () => {
+  held.length = 0; let t = 0; const shown = [];
+  const gate = createNoticeGate({ emitNotice: id => shown.push(id), getIdleSeconds: heldReader(() => t), quietHours: 'off', awayThresholdS: 120 });
+  const burst = Array.from({ length: 100 }, (_, i) => gate.notify('b' + i, 'B'));
+  assert.equal(held.length, 1);
+  answer(0, 0); await Promise.all(burst);
+  assert.equal(shown.length, 100);
+  t = 10000; const old = gate.notify('old', 'Old'); // this probe will report 240 s away, 2.1 s late
+  t = 12100; const fresh = ['n0', 'n1', 'n2'].map(id => gate.notify(id, id));
+  assert.equal(held.length, 3, 'one new probe for the three fresh notices');
+  answer(2, 0);
+  assert.deepEqual((await Promise.all(fresh)).map(r => r.status), ['emitted', 'emitted', 'emitted']);
+  assert.deepEqual(shown.slice(100), ['n0', 'n1', 'n2']);
+  answer(1, 240);
+  assert.equal((await old).reason, 'away');
+  assert.equal(gate.queuedCount(), 1);
 });
 
 test('non-darwin returns null without spawning', async () => {

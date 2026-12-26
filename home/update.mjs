@@ -92,7 +92,7 @@ export function dismissAnnouncement({id,dataDir,log=()=>{}}={}){
 // HID idle seconds. Narrow query (~4 KB vs ~300 KB for the whole registry walk); falls back to the full query (sticky) if a Mac's
 // narrow output lacks HIDIdleTime. Only passive notification callers opt into sharing a sample.
 export function createIdleReader({bin='/usr/sbin/ioreg',ttlMs=0,now=()=>performance.now(),platform=process.platform}={}){
-  let memo=null,inflight=null,narrowOk=true;
+  let memo=null,inflight=null,narrowOk=true,seq=0;
   const run=args=>new Promise(res=>{
     execFile(bin,args,{encoding:'utf8',timeout:3000},(err,out)=>{
       if(err)return res(null);
@@ -112,10 +112,19 @@ export function createIdleReader({bin='/usr/sbin/ioreg',ttlMs=0,now=()=>performa
     // A keypress resets the idle clock immediately. Updates, deferred tasks and project
     // sync must take a fresh sample even if an earlier call is still running.
     if(ttlMs<=0)return read().catch(()=>null);
-    if(memo){const age=now()-memo.at;if(age>=0&&age<ttlMs)return Promise.resolve(memo.v);}
-    if(inflight)return inflight;
-    const at=now();// stamp at spawn start, so a served value is never more than ttlMs old
-    return inflight=read().catch(()=>null).then(v=>{memo={v,at};inflight=null;return v;});
+    // Samples are stamped at spawn start. Share one (memo or still-running) only if it started < ttlMs ago;
+    // a slow probe from before the user came back must not answer later callers.
+    const t=now(),young=s=>s&&t-s.at>=0&&t-s.at<ttlMs;
+    if(young(memo))return Promise.resolve(memo.v);
+    if(young(inflight))return inflight.p;
+    const probe={at:t,n:++seq};
+    probe.p=read().catch(()=>null).then(v=>{
+      if(!memo||memo.n<probe.n)memo={v,at:probe.at,n:probe.n};// a late, older probe never displaces a newer sample
+      if(inflight===probe)inflight=null;
+      return v;
+    });
+    inflight=probe;
+    return probe.p;
   };
 }
 export const getSystemIdleSecondsAsync=createIdleReader();
