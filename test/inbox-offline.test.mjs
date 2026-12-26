@@ -39,6 +39,7 @@ async function fixture(t) {
   const relay = createServer(async (req, res) => {
     let body = '';
     for await (const chunk of req) body += chunk;
+    if (f.stall?.(req, res)) return;
     const json = data => res.end(JSON.stringify(data));
     if (req.url === '/v2/inbox') return json({messages: messages.filter(m => !acks.includes(m.id)).slice(0, 100),
       cert_warning: f.warning, delivery_alerts: f.alerts});
@@ -193,6 +194,111 @@ esac
     AIM_HOME_DIR: dir, AIM_WORK_DIR: dir, AIM_AGENTS: 'grok', AIM_NO_TRACK: '1', AIM_NO_MCP_AUTOCONFIG: '1',
     AIM_PROJECTS_IDLE_SYNC: '0', AIM_NO_UPDATE: '1', AIM_SELFTEST: '0'}};
 }
+
+test('late poll results never become rejected rows, socket retries, or persisted state', async t => {
+  const f = await fixture(t);
+  f.add('alice');
+  f.add('carol');
+  for (const failure of ['late', 'body', 'reset']) {
+    const controller = new AbortController();
+    const paths = [];
+    let saves = 0;
+    const home = new Home({relay: f.relay, state: {...f.state, pins: {}}, save: () => saves++,
+      fetchImpl: async (url, opts) => {
+        const path = new URL(url).pathname;
+        paths.push(path);
+        if (path !== '/v2/identity/alice') return httpFetch(url, opts);
+        const reset = Object.assign(new Error('interrupted'), {code: 'ECONNRESET'});
+        // A transport can finish parsing a body (or report a reset) after cancellation.
+        controller.abort(new Error('poll deadline'));
+        if (failure === 'reset') throw reset;
+        return {ok: true, json: async () => {
+          if (failure === 'body') throw reset;
+          return f.docs.alice;
+        }};
+      }});
+    await assert.rejects(home.inbox({signal: controller.signal}), /poll deadline/);
+    assert.deepEqual(paths, ['/v2/inbox', '/v2/identity/alice']);
+    assert.deepEqual(home.st.pins, {});
+    assert.equal(saves, 0);
+    await assert.rejects(home.inbox({signal: controller.signal}), /poll deadline/);
+    assert.equal(paths.length, 2);
+  }
+});
+
+test('a canceled inbox read closes its socket while a second call still completes', {timeout: 15000}, async t => {
+  const f = await fixture(t), started = Promise.withResolvers(), closed = Promise.withResolvers();
+  const id = f.add('alice');
+  f.stall = (req, res) => {
+    if (req.url !== '/v2/inbox') return false;
+    f.stall = null;
+    res.once('close', closed.resolve);
+    started.resolve();
+    return true;
+  };
+  const home = new Home({relay: f.relay, state: f.state, fetchImpl: httpFetch});
+  const controller = new AbortController();
+  const first = home.inbox({signal: controller.signal});
+  await started.promise;
+  const other = home.inbox();
+  controller.abort(new Error('poll deadline'));
+  await assert.rejects(first, /poll deadline/);
+  await closed.promise;
+  assert.deepEqual((await other).messages.map(m => m.id), [id]);
+  assert.deepEqual(f.acks, []);
+});
+
+test('daemon deadline closes a stalled directory body before recovery without ACKing a partial page', async t => {
+  const f = await fixture(t), opts = localHome(t, f);
+  Object.assign(opts.env, {AIM_PORT: '0', AIM_AGENTS: ',', AIM_POLL_MS: '150'});
+  const ids = ['alice', 'carol'].map((h, i) => f.add(h, {receipt: 'delivered', for: 'm' + i}, 'claude', 'me'));
+  const rows = ids.map((_, i) => ({id: 'm' + i, thread: 'codex', text: 'item', at: Date.now(), status: 'sent'}));
+  const log = join(opts.cwd, 'threads.jsonl');
+  writeFileSync(log, rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+  const inject = join(opts.cwd, 'deadline.cjs');
+  // Fire the real 30s deadline callback on demand after the second lookup starts.
+  writeFileSync(inject, `
+    const original = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      const timer = original(fn, ms, ...args);
+      if (ms === 30000) process.once('message', () => { clearTimeout(timer); fn(...args); });
+      return timer;
+    };
+  `);
+  let closed = false, reached = false, early;
+  f.stall = (req, res) => {
+    if (req.url !== '/v2/identity/carol' || closed) return false;
+    res.writeHead(200, {'content-length': 500});
+    res.write('{"identity_key":');
+    if (!reached) {
+      reached = true;
+      res.once('close', () => {
+        early = {acks: [...f.acks], log: readFileSync(log, 'utf8')};
+        closed = true;
+      });
+      child.send('expire');
+    }
+    return true;
+  };
+  const child = spawn(process.execPath, ['--require', inject, main], {...opts, stdio: ['ignore', 'ignore', 'pipe', 'ipc']});
+  let error = '';
+  child.stderr.on('data', b => error += b);
+  try {
+    const end = Date.now() + 15000;
+    while (!closed || f.acks.length < 2) {
+      assert.equal(child.exitCode, null, error);
+      assert.ok(Date.now() < end, 'stalled request still open or recovery failed ' + error);
+      await sleep(20);
+    }
+    assert.deepEqual(early.acks, []);
+    assert.doesNotMatch(early.log, /"_op":"patch"/);
+    assert.deepEqual(f.acks.slice().sort(), ids);
+    const records = readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.deepEqual(records.filter(r => r._op === 'patch').map(r => r.id), ['m0', 'm1']);
+  } finally {
+    if (child.exitCode === null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
+  }
+});
 
 test('one-shot inbox keeps an owner message until recovery and reply, with other senders still visible', async t => {
   const f = await fixture(t), opts = localHome(t, f);

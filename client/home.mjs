@@ -11,7 +11,7 @@ const transportCode=e=>e?.code??e?.cause?.code;
 const retryLookup=e=>e?.status===408||e?.status===429||(e?.status>=500&&e.status<600)||transportErrors.has(transportCode(e));
 export class Home{
   constructor({relay,state={},save=()=>{},fetchImpl=fetch}){this.relay=relay;this.st=state;this.save=save;this.f=fetchImpl;this.pins=new A.Pins(state.pins||(state.pins={}));}
-  async api(path,body,token=this.st.home_token){const r=await this.f(this.relay+path,{method:body?'POST':'GET',headers:{'content-type':'application/json',...(token?{authorization:'Bearer '+token}:{})},body:body?JSON.stringify(body):undefined});
+  async api(path,body,token=this.st.home_token,signal){const r=await this.f(this.relay+path,{method:body?'POST':'GET',headers:{'content-type':'application/json',...(token?{authorization:'Bearer '+token}:{})},body:body?JSON.stringify(body):undefined,signal});
     const j=await r.json().catch(e=>{
       // Native fetch can lose the connection after returning the headers.
       if(r.ok&&path.startsWith('/v2/identity/')&&transportErrors.has(transportCode(e)))throw e;
@@ -57,7 +57,16 @@ export class Home{
         const ccCopies=ccHomes.map(h=>({to_home:h.home_id,envelope:A.seal(this.st.device,from,ccTo,h.cert.payload.box_key,ccBody)}));
         await this.api('/v2/send',{id:'cc_'+id,to_handle:toHandle,to_agent:'me',copies:ccCopies}).catch(()=>{});}}
     return {id,...r};}
-  async inbox(){await A.ready;const res=await this.api('/v2/inbox');const messages=Array.isArray(res?.messages)?res.messages:[];const out=[],bad=[];
+  async inbox({signal}={}){
+    await A.ready;
+    // Keep cancellation local to this poll, including the one socket retry.
+    // A transport can report a reset or return a late body after cancellation.
+    const read=async path=>{
+      signal?.throwIfAborted();
+      try{return await this.api(path,undefined,undefined,signal);}
+      finally{signal?.throwIfAborted();}
+    };
+    const res=await read('/v2/inbox');const messages=Array.isArray(res?.messages)?res.messages:[];const out=[],bad=[];
     // Reuse a sender's directory only within this poll. Bound staleness if other
     // lookups stall, and verify the pin and the specific home's cert on every hit.
     const identities=new Map();
@@ -66,13 +75,13 @@ export class Home{
     let retriedSocket=false;
     const lookup=async handle=>{
       const path='/v2/identity/'+handle;
-      try{return await this.api(path);}
+      try{return await read(path);}
       catch(e){
         // Recover one stale keep-alive socket without doubling requests for a
         // page of distinct senders during a widespread outage.
         if(retriedSocket||!closedSocket.has(transportCode(e)))throw e;
         retriedSocket=true;
-        return this.api(path);
+        return read(path);
       }
     };
     const lastMessage=new Map(messages.map(m=>[m.from_handle,m]));
@@ -90,7 +99,7 @@ export class Home{
       const last=lastMessage.get(m.from_handle)===m;
       if(last)identities.delete(m.from_handle);
       // A cache hit skips network I/O. Let the daemon service other work between opens.
-      if(cached)await yieldToEventLoop();
+      if(cached){await yieldToEventLoop();signal?.throwIfAborted();}
       let h=cached&&performance.now()<cached.until&&verifiedHome(cached.id,m);
       // A slow certificate check can cross the deadline before the envelope opens.
       if(h&&performance.now()>=cached.until)h=null;
@@ -106,7 +115,7 @@ export class Home{
         let id;
         try{id=await lookup(m.from_handle);}
         catch(e){
-          if(!retryLookup(e))throw e;
+          if(signal?.aborted||!retryLookup(e))throw e;
           unavailable.add(m.from_handle);
           deferred[i]=m.id;
           continue;
@@ -121,7 +130,12 @@ export class Home{
         }
       }
       const p=A.open(this.st.device,m.envelope,h.cert.payload.sign_key);if(p.from.handle!==m.from_handle||p.from.home!==m.from_home||p.to.agent!==m.to_agent||p.to.handle!==this.st.handle)throw new Error('routing mismatch');
-      out[i]={id:m.id,from:p.from,to:p.to,body:p.body,sent_at:p.sent_at};}catch(e){bad[i]={id:m.id,from_handle:m.from_handle,from_home:m.from_home,error:e.message};}}
+      out[i]={id:m.id,from:p.from,to:p.to,body:p.body,sent_at:p.sent_at};
+    }catch(e){
+      // Abort the page. Rejected rows are acknowledged by the caller.
+      signal?.throwIfAborted();
+      bad[i]={id:m.id,from_handle:m.from_handle,from_home:m.from_home,error:e.message};
+    }}
     // Skip holes in the original page order without dropping an empty deferred ID.
     this.save(this.st);return {messages:out.filter(Boolean),rejected:bad.filter(Boolean),deferred:deferred.filter(()=>true),cert_warning:res?.cert_warning||null,delivery_alerts:Array.isArray(res?.delivery_alerts)?res.delivery_alerts:[]};}
   async attach(toHandle,name,bytes){await A.ready;const L=A.lockFile(bytes);const r=await this.f(this.relay+'/v2/blob?to='+toHandle,{method:'POST',headers:{authorization:'Bearer '+this.st.home_token,'content-type':'application/octet-stream'},body:L.cipher});

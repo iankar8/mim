@@ -601,7 +601,22 @@ setInterval(connectTick,5000);
 async function done(m){handled.add(m.id);capSet(handled,2000);save('handled.json',[...handled]);try{await home.ack([m.id]);}catch{}}
 let polling=false,lastCertWarnAt=0,lastAutoRenewAt=0;
 const seenDeliveryAlerts=new Set();
-async function poll(){if(polling)return;polling=true;try{const {messages=[],rejected=[],deferred=[],cert_warning=null,delivery_alerts=[]}=await Promise.race([home.inbox(),new Promise((_,no)=>setTimeout(()=>no(new Error("relay inbox timeout 30s")),30000))]);persistHome();status.last_poll=Date.now();status.last_error=null;
+// End the request as well as the wait. Two abandoned reads can otherwise
+// occupy the entire HTTPS pool after the poll deadline.
+async function pollInbox(){
+  const controller=new AbortController();
+  let timer;
+  const timeout=new Promise((_,reject)=>{
+    timer=setTimeout(()=>{
+      const error=new Error('relay inbox timeout 30s');
+      reject(error);
+      controller.abort(error);
+    },30000);
+  });
+  try{return await Promise.race([home.inbox({signal:controller.signal}),timeout]);}
+  finally{clearTimeout(timer);}
+}
+async function poll(){if(polling)return;polling=true;try{const {messages=[],rejected=[],deferred=[],cert_warning=null,delivery_alerts=[]}=await pollInbox();persistHome();status.last_poll=Date.now();status.last_error=null;
   if(deferred.length){
     // Protect known replays from eviction by this page's new completions.
     // Never mark a new deferred ID handled or ACK it before verification.
