@@ -204,6 +204,11 @@ async function sweep(env,t=now()){const db=env.DB,QUIET=+(env.QUIET_S||180),ABAN
   if(env.WAKE)for(const h of wakeHomes)try{await env.WAKE.get(env.WAKE.idFromName(h)).fetch('https://wake/ping');}catch{}
   if(env.NTFY_URL)for(const m of msgs)try{await fetch(env.NTFY_URL,{method:'POST',body:m});}catch{}
   return msgs;}
+// Static pages: keep freshness as-is but let browsers revalidate an unchanged body with a bodiless 304 (same headers on both).
+const ETAGS={};
+async function etagged(req,k,body,headers){let e=ETAGS[k];if(!e||e.body!==body)e=ETAGS[k]={body,tag:'"'+(await sha(body)).slice(0,32)+'"'};headers={...headers,etag:e.tag};
+  const inm=req.headers.get('if-none-match');if(inm&&(inm.trim()==='*'||inm.split(',').some(t=>t.trim().replace(/^W\//,'')===e.tag)))return new Response(null,{status:304,headers});
+  return new Response(body,{headers});}
 let dlTableReady=false;
 async function ensureDownloadsTable(db){
   if(dlTableReady)return;
@@ -308,8 +313,8 @@ async function handle(req,env,ctx){
  if(p==='/v2/connect/status'&&m==='GET'){if(!who.owner)fail(401,'Sign in as the account owner');const c=await db.prepare('SELECT * FROM connects WHERE code=? AND handle=?').bind(u.searchParams.get('code')||'',who.handle).first();if(!c)fail(404,'No such code');
    return J({agent:c.agent,pair_code:c.pair_code,url:c.url,expired:c.expires_at<=now()});}
  if((p==='/'||p==='/start')&&m==='GET')return new Response(START_HTML.replaceAll('__RELAY__',u.origin),{headers:{'content-type':'text/html;charset=utf-8'}});
- if((p==='/app'||p==='/cloud')&&m==='GET')return new Response(typeof WEB_APP_HTML==='function'?await WEB_APP_HTML():WEB_APP_HTML,{headers:{'content-type':'text/html;charset=utf-8','cache-control':'no-store','referrer-policy':'no-referrer','content-security-policy':"default-src 'self'; img-src 'self' data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'"}});
- if(p==='/app/crypto.mjs'&&m==='GET')return new Response(typeof WEB_CRYPTO_JS==='function'?await WEB_CRYPTO_JS():WEB_CRYPTO_JS,{headers:{'content-type':'text/javascript;charset=utf-8','cache-control':'public, max-age=3600'}});
+ if((p==='/app'||p==='/cloud')&&m==='GET')return etagged(req,'app',typeof WEB_APP_HTML==='function'?await WEB_APP_HTML():WEB_APP_HTML,{'content-type':'text/html;charset=utf-8','cache-control':'no-cache','referrer-policy':'no-referrer','content-security-policy':"default-src 'self'; img-src 'self' data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'"});
+ if(p==='/app/crypto.mjs'&&m==='GET')return etagged(req,'crypto',typeof WEB_CRYPTO_JS==='function'?await WEB_CRYPTO_JS():WEB_CRYPTO_JS,{'content-type':'text/javascript;charset=utf-8','cache-control':'public, max-age=3600'});
  if(p==='/install.sh'&&m==='GET')return new Response(INSTALL_SH.replaceAll('__RELAY__',u.origin),{headers:{'content-type':'text/x-shellscript;charset=utf-8','cache-control':'no-store'}});
  if(p==='/dl/AIM-beta.dmg'&&m==='GET'){try{
    // Unique downloads: a salted hash of IP + user agent (no raw IP stored); bots/link previews and resumed range requests are marked.
@@ -394,7 +399,7 @@ async function handle(req,env,ctx){
  if(p==='/v2/support'&&m==='POST'){if(!who.home)fail(401,'Home sign-in required');if(await limited(db,who.handle,'support',5,86400))fail(429,'Too many reports today');
    await db.prepare('INSERT INTO support VALUES(?,?,?,?,?)').bind('r_'+crypto.randomUUID().replaceAll('-',''),who.handle,String(body.text||'').slice(0,2000),JSON.stringify(body.snapshot||{}).slice(0,4000),now()).run();return J({ok:true});}
  // Phone approvals: an encrypted mailbox between a home and a phone. The relay sees only ciphertext; the key lives in the setup link's fragment.
- if(p==='/approve'&&m==='GET')return new Response(typeof APPROVE_HTML==='function'?await APPROVE_HTML():APPROVE_HTML,{headers:{'content-type':'text/html;charset=utf-8','cache-control':'no-store','referrer-policy':'no-referrer','content-security-policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'"}});
+ if(p==='/approve'&&m==='GET')return etagged(req,'approve',typeof APPROVE_HTML==='function'?await APPROVE_HTML():APPROVE_HTML,{'content-type':'text/html;charset=utf-8','cache-control':'no-cache','referrer-policy':'no-referrer','content-security-policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'"});
  if(p==='/v2/chan/create'&&m==='POST'){if(!who.home)fail(401,'Home sign-in required');if(!/^[A-Za-z0-9_-]{16,64}$/.test(body.chan||'')||!/^[0-9a-f]{64}$/.test(body.token_hash||''))fail(400,'Bad channel');
    if(await limited(db,who.handle,'chan',10,86400))fail(429,'Too many phone setups today');await db.prepare('INSERT OR REPLACE INTO chans VALUES(?,?,?,?)').bind(body.chan,who.handle,body.token_hash,now()).run();return J({ok:true});}
  if(p==='/v2/chan/delete'&&m==='POST'){if(!who.home)fail(401,'Home sign-in required');await db.batch([db.prepare('DELETE FROM chan_msgs WHERE chan IN (SELECT chan FROM chans WHERE chan=? AND handle=?)').bind(body.chan,who.handle),db.prepare('DELETE FROM chans WHERE chan=? AND handle=?').bind(body.chan,who.handle)]);return J({ok:true});}
