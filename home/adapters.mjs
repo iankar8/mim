@@ -4,7 +4,8 @@ const DIR=process.env.AIM_HOME_DIR||path.join(process.env.HOME,'.aim2'),WORK=pat
 const writeAtomic=(file,obj)=>{mkdirSync(path.dirname(file),{recursive:true,mode:0o700});const tmp=`${file}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;writeFileSync(tmp,JSON.stringify(obj),{mode:0o600});renameSync(tmp,file);};
 const readJsonSafe=(file)=>{try{return JSON.parse(readFileSync(file,'utf8'));}catch{return null;}};
 const _recentCache=new Map(),_recentInflight=new Map(),_statsCache=new Map(),_statsPathCache=new Map(),_binCache=new Map();
-let codexBindingRevision=0;
+const bindingRevision={codex:0,claude:0,agy:0};
+const isAutoBinding=record=>record?.id==='auto'||record?.mode==='auto';
 const RECENT_TTL_MS=25000,STATS_TTL_MS=30000;
 const isDir=p=>{try{return statSync(p).isDirectory();}catch{return false;}};
 const isFile=p=>{try{return statSync(p).isFile();}catch{return false;}};
@@ -72,7 +73,7 @@ export function setBinding(agent,id,label=null){
   const b=baseAgent(agent);
   if(b!=='codex'&&b!=='claude'&&b!=='opencode'&&b!=='agy')throw new Error('Only codex, claude, opencode, and agy support thread binding');
   const file=path.join(DIR,b==='codex'?'codex-thread.json':b==='claude'?'claude-session.json':b==='opencode'?'opencode-session.json':'agy-session.json');
-  if(b==='codex')codexBindingRevision++;
+  if(b in bindingRevision)bindingRevision[b]++;
   for(const map of [_recentCache,_recentInflight]){
     for(const k of map.keys())if(k.endsWith('|'+b))map.delete(k);
   }
@@ -263,9 +264,9 @@ export async function listRecentSessionsAsync(agent,limit=8){
     const hit=_recentCache.get(ck);
     if(hit&&Date.now()-hit.at<RECENT_TTL_MS&&hit.limit>=limit)return hit.items.slice(0,limit);
     let scan=_recentInflight.get(ck);
-    // A Codex reader can arrive after the scan has listed its directory.
-    // Those readers share one later snapshot. Earlier readers can finish.
-    const late=firstPass&&scan?.walking&&limit<=scan.limit;
+    // Readers joining after a snapshot starts can share one later pass.
+    // Earlier readers can finish without waiting for later arrivals.
+    const late=firstPass&&scan?.started&&limit<=scan.limit;
     firstPass=false;
     if(scan){
       scan.shared=true;
@@ -332,10 +333,21 @@ async function scanRecentSessions(b,homeDir,scan,previous){
     // Only reuse the first scan's titles within this group, while the
     // same ordinary index file is unchanged. Always re-read session files.
     // Check before opening it so a rename cannot pair old titles with a new file.
-    const stat=await fsp.lstat(index,{bigint:true}).catch(()=>null);
-    if(stat?.isFile())scan.stamp=[stat.dev,stat.ino,stat.ctimeNs,stat.size].join(':');
+    const stamp=async()=>{
+      const stat=await fsp.lstat(index,{bigint:true}).catch(()=>null);
+      if(stat?.isFile())return [stat.dev,stat.ino,stat.ctimeNs,stat.size].join(':');
+    };
+    if(previous)scan.started=true;
+    scan.stamp=await stamp();
+    scan.started=true;
     const indexNames=scan.stamp&&scan.stamp===previous?.stamp?previous.titles:
       await read(fsp.readFile,index,'utf8').then(parseCodexIndexText).catch(()=>new Map());
+    // A join during the index read needs a fresh pass only if the titles
+    // may have changed. Keep joins during this check eligible as well.
+    if(scan.recheck&&scan.stamp){
+      scan.recheck=false;
+      if(await stamp()!==scan.stamp)scan.recheck=true;
+    }
     scan.titles=indexNames;
     const pinnedId=getBinding('codex')?.id||null;
     const mimThreadId=readJsonSafe(path.join(DIR,'codex-mim-thread.json'))?.id||null;
@@ -358,7 +370,6 @@ async function scanRecentSessions(b,homeDir,scan,previous){
         try{const st=await read(fsp.stat,f.file);found.push({id:f.id,file:f.file,mtime:st.mtimeMs});}catch{}
       });
     };
-    scan.walking=true;
     await walk(root,0);
     found.sort((a,b)=>b.mtime-a.mtime);
     const out=[],cap=Math.min(found.length,scanCap),headBuf=Buffer.allocUnsafe(32768);
@@ -377,6 +388,11 @@ async function scanRecentSessions(b,homeDir,scan,previous){
       out.push({id:x.id,label,...(folder&&folder!==label?{folder}:{}),updated_at:Math.round(x.mtime),...(meta.workdir?{workdir:meta.workdir}:{})});
     }
     return out;
+  }
+  if(b==='claude'||b==='agy'){
+    // Group same-turn callers before the first directory snapshot.
+    await Promise.resolve();
+    scan.started=true;
   }
   if(b==='claude'){
     const root=path.join(homeDir,'.claude','projects');
@@ -917,11 +933,11 @@ const codex={
   async threadAsync(){
     const j=readJsonSafe(path.join(DIR,'codex-thread.json'));
     if(!j)return null;
-    if(j.id==='auto'||j.mode==='auto'){
-      const revision=codexBindingRevision;
+    if(isAutoBinding(j)){
+      const revision=bindingRevision.codex;
       const latest=(await listRecentSessionsAsync('codex',1))[0]?.id||null;
       // A pin or clear during the scan supersedes the pending automatic choice.
-      if(revision!==codexBindingRevision){
+      if(revision!==bindingRevision.codex){
         const current=getBinding('codex');
         if(current?.mode!=='auto')return current?.id||null;
       }
@@ -1063,9 +1079,11 @@ const claude={
         return String(j.result||'').trim();
       }
       const f=path.join(DIR,'claude-session.json');
-      const rawSess=readJsonSafe(f);
-      const isAuto=rawSess?.id==='auto'||rawSess?.mode==='auto';
-      const autoSid=isAuto?(await listRecentSessionsAsync('claude',1))[0]?.id||null:null;
+      let rawSess=readJsonSafe(f);
+      const revision=bindingRevision.claude;
+      const autoSid=isAutoBinding(rawSess)?(await listRecentSessionsAsync('claude',1))[0]?.id||null:null;
+      if(revision!==bindingRevision.claude)rawSess=readJsonSafe(f);
+      const isAuto=isAutoBinding(rawSess);
       const id=isAuto?(autoSid||crypto.randomUUID()):this.sid();
       const fresh=isAuto?!autoSid:!!readJsonSafe(f)?.fresh;
       const isFull=prof.mode==='full';
@@ -1138,9 +1156,12 @@ export const agy={
     const prev=this.q||Promise.resolve();let done;this.q=new Promise(r=>done=r);await prev.catch(()=>{});
     const wd=prof.workdir||WORK;await fsp.mkdir(wd,{recursive:true});
     const f=path.join(DIR,'agy-session.json');
-    const jSess=readJsonSafe(f);
-    const autoMode=!m.canary&&(jSess?.id==='auto'||jSess?.mode==='auto');
-    const id=m.canary?null:(autoMode?(await listRecentSessionsAsync('agy',1))[0]?.id||null:(jSess?.id&&!jSess.fresh?jSess.id:null));
+    let jSess=readJsonSafe(f);
+    const revision=bindingRevision.agy;
+    const autoSid=!m.canary&&isAutoBinding(jSess)?(await listRecentSessionsAsync('agy',1))[0]?.id||null:null;
+    if(revision!==bindingRevision.agy)jSess=readJsonSafe(f);
+    const autoMode=!m.canary&&isAutoBinding(jSess);
+    const id=m.canary?null:(autoMode?autoSid:(jSess?.id&&!jSess.fresh?jSess.id:null));
     const tmoSec=m.canary?'60s':'300s';
     const agyMode=(!m.canary&&prof.mode==='full')?'accept-edits':'plan';
     const canaryFlags=m.canary?['--disable-slash-commands']:[];

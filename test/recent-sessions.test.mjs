@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import childProcess from 'node:child_process';
 import {mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync} from 'node:fs';
 import {syncBuiltinESMExports} from 'node:module';
 import {tmpdir} from 'node:os';
@@ -9,11 +10,11 @@ import {join} from 'node:path';
 const id = i => '11111111-abcd-4000-8000-' + String(i).padStart(12, '0');
 const burst = fn => Promise.all(Array.from({length: 20}, (_, i) => fn(i)));
 
-async function fixture(t) {
+async function fixture(t, agent = 'codex') {
   const dir = mkdtempSync(join(tmpdir(), 'mim-recent-'));
   const old = {HOME: process.env.HOME, AIM_HOME_DIR: process.env.AIM_HOME_DIR, AIM_AGENTS: process.env.AIM_AGENTS};
   process.env.HOME = dir;
-  process.env.AIM_AGENTS = 'codex';
+  process.env.AIM_AGENTS = agent;
   process.env.AIM_HOME_DIR = join(dir, '.aim2');
   t.after(() => {
     for (const [k, v] of Object.entries(old)) {
@@ -24,7 +25,7 @@ async function fixture(t) {
   });
   // The adapter captures AIM_HOME_DIR at import time.
   const {listRecentSessionsAsync: recent, setBinding, adapters} = await import('../home/adapters.mjs?' + encodeURIComponent(dir));
-  return {dir, recent, setBinding, codex: adapters.codex};
+  return {dir, recent, setBinding, codex: adapters.codex, adapters};
 }
 
 function sessions(dir, count) {
@@ -478,4 +479,97 @@ for (const [mode, changes, expected] of [
     assert.equal(await codex.threadAsync(), expected);
     assert.equal(dirs.callCount(), 2);
   });
+}
+
+for (const failure of [0, 2, 'always']) {
+  test('a reader joining an old Codex index can find a newly titled work session, failed stamp=' + failure, async t => {
+    const {dir, recent, setBinding, codex} = await fixture(t);
+    const root = sessions(dir, 1);
+    setBinding('codex', 'auto');
+    const {lstat, readFile} = fs;
+    let stats = 0, waiting, latest;
+    spy(t, 'lstat', async (...args) => {
+      if (++stats === failure || failure === 'always') throw Object.assign(new Error('stamp'), {code: 'EIO'});
+      return lstat(...args);
+    });
+    const reads = spy(t, 'readFile', async (...args) => {
+      const text = await readFile(...args);
+      if (!waiting) {
+        sessions(dir, 2);
+        writeFileSync(join(root, 'rollout-' + id(2) + '.jsonl'), '{"type":"session_meta","payload":{"cwd":"/test/.aim2/codex-work"}}');
+        waiting = burst(() => recent('codex'));
+        latest = codex.threadAsync();
+      }
+      return text;
+    });
+    await recent('codex');
+    for (const rows of await waiting) assert.deepEqual(rows.map(s => s.label), ['Title 2', 'Title 1']);
+    assert.equal(await latest, id(2));
+    assert.equal(await codex.threadAsync(), id(2));
+    assert.equal(reads.callCount(), 2);
+  });
+}
+
+function otherSession(dir, agent, i, project = 'demo') {
+  const claude = agent === 'claude';
+  const parent = claude ? join(dir, '.claude', 'projects', project)
+    : join(dir, '.gemini', 'antigravity-cli', 'brain', id(i), '.system_generated', 'logs');
+  mkdirSync(parent, {recursive: true});
+  const file = join(parent, claude ? id(i) + '.jsonl' : 'transcript.jsonl');
+  const content = 'Session ' + i;
+  writeFileSync(file, JSON.stringify(claude ? {type: 'user', message: {content}} : {type: 'USER_INPUT', content}));
+  utimesSync(file, 1000 + i, 1000 + i);
+}
+
+for (const [agent, folder] of [
+  ['claude', '.claude/projects'], ['claude', '.claude/projects/demo'], ['agy', '.gemini/antigravity-cli/brain'],
+]) {
+  test('same-turn readers share one pass and late readers share one recheck in ' + folder, async t => {
+    const {dir, recent, setBinding} = await fixture(t, agent);
+    otherSession(dir, agent, 1);
+    let waiting, passes = 0;
+    onSnapshot(t, join(dir, folder), pass => {
+      passes = pass;
+      if (pass !== 2) return;
+      otherSession(dir, agent, 2, folder === '.claude/projects' ? 'new' : 'demo');
+      waiting = burst(i => recent(agent, i % 2 ? 1 : 8));
+    });
+    for (const row of await burst(() => recent(agent))) assert.deepEqual(row.map(s => s.id), [id(1)]);
+    assert.equal(passes, 1);
+    setBinding(agent, 'auto');
+    await recent(agent);
+    for (const [i, row] of (await waiting).entries()) {
+      assert.deepEqual(row.map(s => s.id), i % 2 ? [id(2)] : [id(2), id(1)]);
+    }
+    assert.equal((await recent(agent, 1))[0].id, id(2));
+    assert.equal(passes, 3);
+  });
+}
+
+for (const agent of ['claude', 'agy']) {
+  for (const pin of [id(1), null]) {
+    test(agent + ' respects a ' + (pin ? 'pin' : 'clear') + ' during automatic selection', async t => {
+      const {dir, setBinding, adapters} = await fixture(t, agent);
+      for (const i of [1, 2]) otherSession(dir, agent, i);
+      setBinding(agent, 'auto');
+      const root = agent === 'claude' ? '.claude/projects' : '.gemini/antigravity-cli/brain';
+      onSnapshot(t, join(dir, root), pass => { if (pass === 1) setBinding(agent, pin); });
+      const command = t.mock.method(childProcess, 'execFile', (bin, args, opts, done) => {
+        done(null, '{"result":"ok","response":"ok"}', '');
+        return {};
+      });
+      syncBuiltinESMExports();
+      t.after(() => { command.mock.restore(); syncBuiltinESMExports(); });
+      await adapters[agent].run({own: true, from: {handle: 'test', agent: 'me'}, text: 'fixture'});
+      assert.equal(command.mock.callCount(), 1);
+      const [bin, args] = command.mock.calls[0].arguments;
+      assert.equal(bin, agent);
+      const flag = agent === 'claude' ? '--resume' : '--conversation';
+      if (pin) assert.equal(args[args.indexOf(flag) + 1], pin);
+      else {
+        assert.equal(args.includes(flag), false);
+        if (agent === 'claude') assert.ok(args.includes('--session-id'));
+      }
+    });
+  }
 }
