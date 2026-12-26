@@ -92,6 +92,11 @@ export function httpFetch(rawUrl, opts = {}, _hops = 0) {
         resolve(httpFetch(nextUrl.href, nextOpts, _hops + 1));
         return;
       }
+      // A caller may need backoff headers even if the response body fails.
+      if (opts.onHeaders) {
+        try { opts.onHeaders(code, res.headers); }
+        catch (e) { res.destroy(); fail(e); return; }
+      }
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('error', (e) => fail(Object.assign(new Error('fetch failed: ' + (e.message || e)), { cause: e, code: e.code })));

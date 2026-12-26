@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -597,4 +597,76 @@ test('an extra receipt cannot evict an already handled reaction hidden behind it
   } finally {
     if (child.exitCode === null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
   }
+});
+
+function blockedPage(f) {
+  f.add('alice');
+  for (let i = 1; i < 100; i++) f.messages.push({...f.messages[0], id: 'p' + i});
+  f.add('carol', {in_reply_to: 'prior', text: 'healthy'});
+  const other = f.messages.pop();
+  return {page: {messages: f.messages, can_read_other: true}, extra: {other, held: f.messages.map(m => m.id)}};
+}
+
+test('a 429 or Retry-After prevents immediate retries even when the directory body breaks', async t => {
+  const f = await fixture(t), {page, extra} = blockedPage(f);
+  let target, status, interrupted, posts;
+  f.stall = (req, res) => {
+    if (req.url === '/v2/inbox') {
+      if (req.method === 'POST') posts++;
+      res.end(JSON.stringify(req.method === 'POST' ? extra : page));
+      return true;
+    }
+    const handle = req.url.split('/').at(-1);
+    f.lookups.push(handle);
+    if (handle !== target) { res.writeHead(503); res.end('{}'); return true; }
+    const headers = status === 503 ? {'retry-after': '60'} : {};
+    if (interrupted) {
+      res.writeHead(status, {...headers, 'content-length': 500});
+      res.write('{"partial":');
+      setTimeout(() => req.socket.destroy(), 15);
+    } else { res.writeHead(status, headers); res.end('{}'); }
+    return true;
+  };
+  for (const fetchImpl of [httpFetch, fetch]) {
+    const home = new Home({relay: f.relay, state: f.state, fetchImpl});
+    for (target of ['alice', 'carol']) for (status of [429, 503]) for (interrupted of [true, false]) {
+      posts = 0;
+      const box = await home.inbox();
+      const primary = target === 'alice';
+      assert.deepEqual(f.lookups.splice(0), primary ? ['alice'] : ['alice', 'carol']);
+      assert.equal(posts, primary ? 0 : 1);
+      assert.deepEqual(box.deferred, primary ? extra.held : [...extra.held, extra.other.id]);
+      assert.deepEqual(box.rejected, []);
+      assert.deepEqual(box.messages, []);
+    }
+  }
+});
+
+test('one-shot releases its lock and abandons a stalled optional read or directory body', {timeout: 30000}, async t => {
+  const f = await fixture(t), opts = localHome(t, f), {page, extra} = blockedPage(f);
+  const run = async () => JSON.parse((await promisify(execFile)(process.execPath, [main, 'once', 'inbox'],
+    {...opts, timeout: 6000})).stdout);
+  let stage, partial, closed;
+  f.fault = 503;
+  f.stall = (req, res) => {
+    if (req.url === '/v2/inbox' && req.method === 'GET') { res.end(JSON.stringify(page)); return true; }
+    if (req.url === '/v2/inbox' && stage !== 'post') { res.end(JSON.stringify(extra)); return true; }
+    if (req.url !== '/v2/inbox' && !(stage === 'lookup' && req.url === '/v2/identity/carol')) return false;
+    res.once('close', () => closed++);
+    if (partial) { res.writeHead(200, {'content-length': 500}); res.write('{"partial":'); }
+    return true;
+  };
+  for (stage of ['post', 'lookup']) for (partial of [false, true]) {
+    closed = 0;
+    const result = await run();
+    assert.equal(result.deferred, 100);
+    assert.equal(result.rejected, 0);
+    assert.deepEqual(result.replies_to_you, []);
+    assert.deepEqual(f.acks, []);
+    assert.equal(closed, 1);
+    assert.equal(existsSync(join(opts.cwd, 'once.lock')), false);
+  }
+  stage = null;
+  assert.deepEqual((await run()).replies_to_you.map(m => m.id), [extra.other.id]);
+  assert.deepEqual(f.acks, [extra.other.id]);
 });

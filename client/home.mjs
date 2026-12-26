@@ -24,7 +24,10 @@ function otherSender(snapshot,page){
 }
 export class Home{
   constructor({relay,state={},save=()=>{},fetchImpl=fetch}){this.relay=relay;this.st=state;this.save=save;this.f=fetchImpl;this.pins=new A.Pins(state.pins||(state.pins={}));}
-  async api(path,body,token=this.st.home_token,signal){const r=await this.f(this.relay+path,{method:body?'POST':'GET',headers:{'content-type':'application/json',...(token?{authorization:'Bearer '+token}:{})},body:body?JSON.stringify(body):undefined,signal});
+  async api(path,body,token=this.st.home_token,signal,onHeaders){const r=await this.f(this.relay+path,{method:body?'POST':'GET',headers:{'content-type':'application/json',...(token?{authorization:'Bearer '+token}:{})},body:body?JSON.stringify(body):undefined,signal,onHeaders});
+    // Native fetch returns at headers. The Node transport can also report
+    // them earlier via onHeaders, even when a broken body rejects the fetch.
+    onHeaders?.(r.status,r.headers);
     const j=await r.json().catch(e=>{
       // Native fetch can lose the connection after returning the headers.
       if(r.ok&&path.startsWith('/v2/identity/')&&transportErrors.has(transportCode(e)))throw e;
@@ -72,12 +75,18 @@ export class Home{
     return {id,...r};}
   async inbox({signal}={}){
     await A.ready;
+    let backoff=false,extraDeadline;
+    const observeHeaders=(status,headers)=>{
+      if(status===429||headers?.['retry-after']!=null||
+         (typeof headers?.get==='function'&&headers.get('retry-after')!=null))backoff=true;
+    };
     // Keep cancellation local to this poll, including the one socket retry.
     // A transport can report a reset or return a late body after cancellation.
     const read=async (path,body)=>{
-      signal?.throwIfAborted();
-      try{return await this.api(path,body,undefined,signal);}
-      finally{signal?.throwIfAborted();}
+      const active=signal??extraDeadline;
+      active?.throwIfAborted();
+      try{return await this.api(path,body,undefined,active,observeHeaders);}
+      finally{active?.throwIfAborted();}
     };
     const res=await read('/v2/inbox');let messages=Array.isArray(res?.messages)?res.messages:[];const out=[],bad=[];
     // Reuse a sender's directory only within this poll. Bound staleness if other
@@ -92,7 +101,7 @@ export class Home{
       catch(e){
         // Recover one stale keep-alive socket without doubling requests for a
         // page of distinct senders during a widespread outage.
-        if(retriedSocket||!closedSocket.has(transportCode(e)))throw e;
+        if(backoff||e.status===429||retriedSocket||!closedSocket.has(transportCode(e)))throw e;
         retriedSocket=true;
         return read(path);
       }
@@ -107,15 +116,18 @@ export class Home{
     const order=messages.map((_,i)=>i);
     // A legacy relay never advertises this read. Deliver alerts and warnings
     // promptly, even if another request would stall until the poll deadline.
-    let canReadOther=res?.can_read_other===true&&messages.length===100&&lastMessage.size===1&&
+    const canReadOther=res?.can_read_other===true&&messages.length===100&&lastMessage.size===1&&
       !res.delivery_alerts?.length&&!res.cert_warning;
     let grouped=false,held;
     for(const i of order){const m=messages[i];
       if(unavailable.has(m.from_handle)){
         deferred[i]=m.id;
-        if(canReadOther&&i===99&&!out.length&&!bad.length){
+        if(canReadOther&&!backoff&&i===99&&!out.length&&!bad.length){
+          // One-shot has no enclosing deadline. Bound the entire optional
+          // path, including the directory read and any remaining socket retry.
+          if(!signal)extraDeadline=AbortSignal.timeout(2000);
           const snapshot=await read('/v2/inbox',{other_sender:true}).catch(()=>{signal?.throwIfAborted();});
-          const next=otherSender(snapshot,messages);
+          const next=!backoff&&otherSender(snapshot,messages);
           if(next){
             // Keep all other queued IDs deferred. The daemon protects any
             // already-handled replays from eviction without ACKing them.
@@ -148,8 +160,9 @@ export class Home{
         let id;
         try{id=await lookup(m.from_handle);}
         catch(e){
+          if(extraDeadline?.aborted){held=undefined;break;}
           if(signal?.aborted||!retryLookup(e))throw e;
-          if(e.status===429)canReadOther=false;
+          if(e.status===429)backoff=true;
           unavailable.add(m.from_handle);
           deferred[i]=m.id;
           continue;
