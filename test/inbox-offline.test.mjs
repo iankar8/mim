@@ -292,3 +292,57 @@ test('daemon reports an outage, keeps the unverified receipts and processes each
     if (child.exitCode === null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
   }
 });
+
+test('a deferred replay survives new completions at the history limit without a second reaction or job', async t => {
+  const f = await fixture(t), opts = localHome(t, f);
+  Object.assign(opts.env, {AIM_PORT: '0', AIM_AGENTS: 'local', AIM_POLL_MS: '250'});
+  const file = name => join(opts.cwd, name);
+  const rows = Array.from({length: 6}, (_, i) => ({id: 'm' + i, thread: 'local', text: 'item', at: Date.now(), status: 'sent'}));
+  rows[0].reactions = [{emoji: '👀', from: '@alice/claude', at: Date.now()}];
+  writeFileSync(file('threads.jsonl'), rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  const receipts = rows.slice(0, 5).map(row => f.add('carol', {receipt: 'delivered', for: row.id}, 'claude', 'me'));
+  const reaction = f.add('alice', {reaction: {emoji: '👀', for: 'm0'}}, 'claude', 'me');
+  const job = f.add('alice', {text: 'already completed'}, 'claude', 'local');
+  const fresh = f.add('alice', {receipt: 'delivered', for: 'm5'}, 'claude', 'me');
+  const history = [reaction, job, ...Array.from({length: 1998}, (_, i) => 'old' + i)];
+  writeFileSync(file('handled.json'), JSON.stringify(history));
+
+  // Inject an OS error for just this sender in the first daemon. Restart with the real transport.
+  const inject = file('host-down.cjs');
+  writeFileSync(inject, `
+    const http = require('node:http'), original = http.request;
+    http.request = function(url, ...args) {
+      const req = original.call(this, url, ...args);
+      if (url.pathname === '/v2/identity/alice') {
+        process.nextTick(() => req.destroy(Object.assign(new Error('host down'), {code:'EHOSTDOWN'})));
+      }
+      return req;
+    };
+  `);
+  const run = async (flags, complete) => {
+    const child = spawn(process.execPath, [...flags, main], opts);
+    let errors = '';
+    child.stderr.on('data', b => errors += b);
+    try {
+      const end = Date.now() + 15000;
+      while (!complete()) {
+        assert.equal(child.exitCode, null, errors);
+        assert.ok(Date.now() < end, 'inbox timed out ' + errors);
+        await sleep(20);
+      }
+    } finally {
+      if (child.exitCode === null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
+    }
+  };
+  await run(['--require', inject], () => receipts.every(id => f.acks.includes(id)));
+  assert.deepEqual(f.acks.slice().sort(), receipts);
+  const saved = JSON.parse(readFileSync(file('handled.json'), 'utf8'));
+  await run([], () => f.acks.includes(fresh));
+  const log = readFileSync(file('threads.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(log.filter(row => row.patch?.reactions).length, 0);
+  assert.equal(log.some(row => row.id === job), false);
+  assert.deepEqual(log.filter(row => row.patch?.status === 'delivered').map(row => row.id), rows.map(row => row.id));
+  assert.equal(saved.length, 2000);
+  assert.ok(saved.includes(reaction) && saved.includes(job));
+  assert.ok(!saved.includes(fresh));
+});
