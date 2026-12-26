@@ -1035,16 +1035,21 @@ async function pollInbox() {
     if (!current() || !Array.isArray(box?.messages) || !box.messages.length) return;
     if (box.messages.some(m => typeof m?.id !== 'string')) return;
 
+    // Check every matching directory entry in order, even for duplicate home IDs.
+    const senders = new Set(box.messages.map(m => m.from_home));
     const homesById = new Map();
     for (const h of id.homes) {
+      const isSender = senders.has(h.home_id);
+      const p = h.cert?.payload;
+      // Missing identity or malformed dates can abort the poll before any ACK.
+      if (!isSender && account.identity && typeof p?.not_before === 'number' &&
+          typeof p.expires_at === 'number') continue;
       const now = Math.floor(Date.now() / 1000);
       const valid = C.checkCert(account.identity.pub, account.handle, h.cert, now);
       // If a sender's validity changed during the wait, retry with a fresh
       // directory next poll before opening or acknowledging anything.
       const crossed = t => (t > listedAt) !== (t > now);
-      const p = h.cert?.payload;
-      if (p && (crossed(p.not_before) || crossed(p.expires_at)) &&
-          box.messages.some(m => m.from_home === h.home_id)) return;
+      if (p && (crossed(p.not_before) || crossed(p.expires_at)) && isSender) return;
       if (valid) homesById.set(h.home_id, h.cert);
     }
     const ackIds = [];
