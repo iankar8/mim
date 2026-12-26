@@ -598,8 +598,11 @@ export function createHarness({
     });
   }
 
-  async function planRunAsync(run) {
+  // A planner result that arrives after a cancel or a newer pivot must not touch the run.
+  async function planRunAsync(run, gen = run.gen || 0, onPlanned = null) {
     const t0 = performance.now();
+    const stale = () => run.status === 'CANCELLED' || (run.gen || 0) !== gen;
+    if (stale()) return run;
     // Ultra-fast direct path (zero Project/Skill/Worktree overhead; defaults Auto -> claude)
     if (run.force_plan_card === false && !run.requested_project) {
       const reqW = run.requested_worker && run.requested_worker !== 'auto' ? run.requested_worker : null;
@@ -623,6 +626,8 @@ export function createHarness({
       run.jev_source = 'direct';
       run.status = 'AWAITING_GO';
       await persistRun(run);
+      if (stale()) return run;
+      onPlanned?.();
       await go(run.id, { review: 'off' });
       return run;
     }
@@ -678,6 +683,7 @@ export function createHarness({
     const chosenRecipe = recipes.find((r) => r.id === skillPick.recipe) || recipes[0] || { id: 'adversarial-review', title: 'Adversarial Review', cross_model_review: 'auto', max_silent_loops: 2 };
     const matchedSkills = skillIndex.filter((s) => skillPick.skills.includes(s.name));
     const sessions = projDetail ? getTrackSessions(dir, slug) : {};
+    if (stale()) return run;
 
     const bullets = [];
     if (fileScore.files.length) {
@@ -728,14 +734,25 @@ export function createHarness({
       run.status = 'AWAITING_GO';
       run.updated_at = Date.now();
       await persistRun(run);
+      if (stale()) return run;
+      onPlanned?.();
       emit('run.plan_card', { run: summarizeRun(run) });
     } else {
       run.status = 'AWAITING_GO';
       if (run.force_plan_card === false) run.review_mode = 'off';
       await persistRun(run);
+      if (stale()) return run;
+      onPlanned?.();
       await go(run.id, { review: run.review_mode });
     }
     return run;
+  }
+
+  // run id -> promise that settles when a pivot's re-plan is done (before its worker runs).
+  const pivotPlans = new Map();
+
+  async function waitForPivot(runId) {
+    for (let p; (p = pivotPlans.get(runId)); ) await p;
   }
 
   /**
@@ -780,6 +797,7 @@ export function createHarness({
     emit('run.status', { run: summarizeRun(run) });
 
     const planPromise = planRunAsync(run).catch(async (err) => {
+      if (run.gen || run.status === 'CANCELLED') return run;
       run.status = 'FAILED';
       run.error = String(err?.message || err).slice(0, 200);
       run.updated_at = Date.now();
@@ -800,7 +818,17 @@ export function createHarness({
   async function go(runId, { review, workerOverride } = {}) {
     const run = runs.get(runId);
     if (!run) throw new Error(`Run not found: ${runId}`);
+    // A Go sent right after a pivot acts on the new plan. If that plan already
+    // started its worker, don't launch a second one. Without a pending pivot this
+    // stays synchronous, so go() still marks the run active before it yields.
+    if (pivotPlans.has(runId)) {
+      await waitForPivot(runId);
+      if (['RUNNING', 'REVIEWING'].includes(run.status)) throw new Error('Run is still in progress.');
+    }
     if (run.status === 'CANCELLED' || run.status === 'DONE') return summarizeRun(run);
+    // A pivot starts a new attempt; this call then stops without touching the run.
+    const gen = run.gen || 0;
+    const superseded = () => (run.gen || 0) !== gen;
 
     if (workerOverride && workerOverride !== 'auto') {
       run.builder = workerOverride;
@@ -837,6 +865,7 @@ export function createHarness({
     run.updated_at = Date.now();
     await persistRun(run);
     await updateSleepAssertion();
+    if (superseded()) return summarizeRun(run);
     emit('run.status', { run: summarizeRun(run) });
 
     try {
@@ -844,6 +873,7 @@ export function createHarness({
       let execCwd = run.cwd;
       if (isLocalMutating && run.cwd && run.worktree_mode !== 'direct' && (await isGitRepo(run.cwd))) {
         const wt = await createShadowWorktree(run.cwd, run.id);
+        if (superseded()) return summarizeRun(run);
         if (wt.ok) {
           run.worktree = wt;
           execCwd = wt.worktreeDir;
@@ -862,6 +892,7 @@ export function createHarness({
       let lastEnvelope = null;
 
       for (let cycle = 1; cycle <= maxCycles; cycle++) {
+        if (superseded()) return summarizeRun(run);
         if (run.status === 'CANCELLED' || run.status === 'PAUSED') break;
         const packet = buildTaskPacket({
           runId: run.id,
@@ -877,6 +908,7 @@ export function createHarness({
         });
 
         lastEnvelope = buildResultEnvelope(await runner(run.builder, packet, { role: 'builder', cycle, run }));
+        if (superseded()) return summarizeRun(run);
         if (lastEnvelope.session_id && run.project_slug) {
           run.session_id = lastEnvelope.session_id;
           try {
@@ -891,6 +923,7 @@ export function createHarness({
           run.status = 'REVIEWING';
           run.updated_at = Date.now();
           await persistRun(run);
+          if (superseded()) return summarizeRun(run);
           emit('run.status', { run: summarizeRun(run) });
 
           const reviewPacket = buildTaskPacket({
@@ -909,6 +942,8 @@ export function createHarness({
             apiKey: getJevKey(),
             fetchImpl,
           });
+          if (superseded()) return summarizeRun(run);
+          if (run.status === 'CANCELLED' || run.status === 'PAUSED') break;
           run.review_findings = triage.findings;
           run.nits_suppressed += triage.nitsSuppressed;
 
@@ -941,6 +976,7 @@ export function createHarness({
       const preflight = run.worktree
         ? await preflightRebaseCheck(run.worktree.repoDir, run.worktree.worktreeDir, run.worktree.branch, run.worktree.baseBranch)
         : { clean: true, rebased: false, files: [], diffStat: '', patchPreview: '' };
+      if (superseded() || run.status === 'CANCELLED') return summarizeRun(run);
 
       const summaryNote =
         run.silent_loops > 0
@@ -970,6 +1006,7 @@ export function createHarness({
       run.status = 'NEEDS_ME';
       run.updated_at = Date.now();
       await persistRun(run);
+      if (superseded() || run.status === 'CANCELLED') return summarizeRun(run);
       releaseFolderLock(run);
       await updateSleepAssertion();
       emit('run.deliverable', { run: summarizeRun(run) });
@@ -977,6 +1014,8 @@ export function createHarness({
       log({ outcome: 'harness_needs_me', run_id: run.id, project: run.project_slug });
       return summarizeRun(run);
     } catch (err) {
+      // Cancel and pivot already released the lock; a late error must not undo them.
+      if (superseded() || run.status === 'CANCELLED') return summarizeRun(run);
       run.status = 'FAILED';
       run.error = String(err?.message || err).slice(0, 200);
       run.updated_at = Date.now();
@@ -993,6 +1032,9 @@ export function createHarness({
     if (!run) throw new Error(`Run not found: ${runId}`);
     const clean = String(nudge || '').trim();
     if (!clean) throw new Error('Steer text is required.');
+    // A steer sent right after a pivot classifies against the new plan.
+    if (pivotPlans.has(runId)) await waitForPivot(runId);
+    const before = run.status;
 
     const verdict = await classifySteer({
       nudge: clean,
@@ -1001,19 +1043,48 @@ export function createHarness({
       fetchImpl,
     });
 
+    // The run was cancelled or applied while the steer was being classified.
+    if (run.status !== before && (run.status === 'CANCELLED' || run.status === 'DONE')) {
+      return { ok: true, kind: verdict.kind, ms: verdict.ms, source: verdict.source, run: summarizeRun(run) };
+    }
+
     if (verdict.kind === 'abort') {
       await cancel(runId);
       return { ok: true, kind: 'abort', ms: verdict.ms, source: verdict.source, run: summarizeRun(run) };
     }
 
     if (verdict.kind === 'major_pivot') {
+      // Re-plan in the background so a cancel can still reach this run while the
+      // new worker runs. Go, Apply and Steer wait only for the new plan.
       run.status = 'PLANNING';
+      run.gen = (run.gen || 0) + 1;
+      const gen = run.gen;
       run.goal = `${run.goal} (Pivot: ${clean})`;
       run.steers.push({ nudge: clean, kind: 'major_pivot', at: Date.now() });
+      let settle;
+      const planned = new Promise((resolve) => (settle = resolve));
+      const done = () => {
+        if (pivotPlans.get(run.id) === planned) pivotPlans.delete(run.id);
+        settle();
+      };
+      pivotPlans.set(run.id, planned);
       releaseFolderLock(run);
       await updateSleepAssertion();
-      await planRunAsync(run);
-      return { ok: true, kind: 'major_pivot', ms: verdict.ms, source: verdict.source, run: summarizeRun(run) };
+      const ack = { ok: true, kind: 'major_pivot', ms: verdict.ms, source: verdict.source, run: summarizeRun(run) };
+      const ready = planRunAsync(run, gen, done)
+        .catch(async (err) => {
+          if ((run.gen || 0) !== gen || run.status === 'CANCELLED') return run;
+          run.status = 'FAILED';
+          run.error = String(err?.message || err).slice(0, 200);
+          run.updated_at = Date.now();
+          await persistRun(run);
+          emit('run.status', { run: summarizeRun(run) });
+          return run;
+        })
+        .finally(done);
+      // Not enumerable, so replies that spread or serialize the ack leave it out.
+      Object.defineProperty(ack, 'ready', { value: ready });
+      return ack;
     }
 
     // Default: tactical tweak -> live-inject without resetting active worker
@@ -1030,6 +1101,11 @@ export function createHarness({
   async function apply(runId) {
     const run = runs.get(runId);
     if (!run) throw new Error(`Run not found: ${runId}`);
+    // Like Go: wait for a pending pivot's plan, and don't apply while its worker runs.
+    if (pivotPlans.has(runId)) {
+      await waitForPivot(runId);
+      if (['RUNNING', 'REVIEWING'].includes(run.status)) throw new Error('Run is still in progress.');
+    }
     let mergeResult = { ok: true, appliedFiles: [] };
     if (run.worktree) {
       mergeResult = await applyShadowWorktree(
