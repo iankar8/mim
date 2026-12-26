@@ -1162,7 +1162,10 @@ export async function syncProject(dir,rawSlug,{
 }
 
 // --- Silent idle sync selector (0 tokens on quiet days, max 1x/day per active project) ---
-export async function pickIdleSyncCandidate(dir,{homeDir=os.homedir(),cooldownMs=DAY_MS}={}){
+// quiet (optional Map slug->ms): projects found quiet are not re-checked (git + session scans) for recheckMs.
+// The daemon only picks after 900 s idle, so any activity after a quiet check is re-checked on the first idle tick.
+const IDLE_RECHECK_MS=15*60e3;
+export async function pickIdleSyncCandidate(dir,{homeDir=os.homedir(),cooldownMs=DAY_MS,quiet=null,recheckMs=IDLE_RECHECK_MS}={}){
   const cfg=loadProjectsConfig(dir);
   if(cfg.idle_sync===false)return null;
   const active=listProjects(dir,{status:'active',includeLocalOnly:true});
@@ -1170,8 +1173,10 @@ export async function pickIdleSyncCandidate(dir,{homeDir=os.homedir(),cooldownMs
   for(const p of active){
     const st=readSyncState(dir,p.slug);
     if(st.last_synced_at&&now-st.last_synced_at<cooldownMs)continue;
+    if(quiet&&now-(quiet.get(p.slug)||0)<recheckMs)continue;
     const fresh=await checkProjectFreshness(dir,p.slug,{homeDir});
     if(fresh.stale)return {slug:p.slug,stale_sources:fresh.stale_sources};
+    quiet?.set(p.slug,now);
   }
   return null;
 }
