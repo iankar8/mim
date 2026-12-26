@@ -3,7 +3,7 @@ import http from 'node:http';import {execFile} from 'node:child_process';import 
 import {track} from './track.mjs';import * as A from '../client/aim.mjs';import {Home} from '../client/home.mjs';import {getSecret,setSecret,delSecret} from './keychain.mjs';import {adapters,baseAgent,wrap,isSubstantiveMessage,classifyAgentError,parseResetTime,canaryInfo,markCanaryAlive,getBinding,setBinding,listRecentSessionsAsync,getThreadStatsAsync,apiFallbackReply,getExecPolicy,setExecPolicy,buildResumeCommand,resolveSessionTarget,buildSigninCommand} from './adapters.mjs';import {screenAll,screen} from './screen.mjs';import {bus} from './bus.mjs';import {checkUpdate,getPendingUpdate,applyStagedUpdate,shouldAutoApply,getSystemIdleSecondsAsync,isAppRunningAsync,processAnnouncement,dismissAnnouncement,getActiveAnnouncement,VERSION} from './update.mjs';import {phoneChannel} from './phone.mjs';import {createThreads} from './threads.mjs';import {ensureMcpConfig,mcpStatus,removeMcpConfig,ensurePlaybook,removePlaybook,playbookStatus} from './mcp-install.mjs';import {LONG_JOB_THRESHOLD_MS,agentLabel,sanitizeNoticeAction,createNoticeGate,loadProactiveState,dismissSuggestionInDir,pushAgentSuggestion,markCollisionNotified,markCollisionSynced,loadTaskMeta,setTaskMeta,clearTaskDefer,isOnAcPowerAsync,shouldRunIdleQueue,createQuotaWatchdog,createGitDirtyScanner,selectCouncilAgents,detectRepoCollisions,computeSuggestions} from './proactive.mjs';
 import {projectsRoot,ensureProjectsRepo,listProjects,readProject,createProject,updateProjectRaw,applyProjectDelta,getProjectHistory,getProjectDiff,restoreProjectVersion,syncProject,pickIdleSyncCandidate,loadProjectsConfig,saveProjectsConfig,checkProjectFreshness,updateWorkingRules,EMBLEM_SHAPES,EMBLEM_COLORS} from './projects.mjs';
 import {createHarness} from './harness.mjs';
-import {recentSupportErrors} from './support-errors.mjs';
+import {recentReportEvents,recentSupportErrors} from './support-errors.mjs';
 import {httpFetch,connectWs} from './net.mjs';
 const RELAY=process.env.AIM_RELAY||'https://aim2-relay-stage.ian-208.workers.dev',DIR=process.env.AIM_HOME_DIR||path.join(process.env.HOME,'.aim2'),PORT=+(process.env.AIM_PORT||47811),APP_DIR=path.dirname(process.argv[1]);
 const KEY=process.env.AIM_KEY_NS||'mac';mkdirSync(DIR,{recursive:true,mode:0o700});chmodSync(DIR,0o700);
@@ -1401,8 +1401,7 @@ function serve(){http.createServer(async(req,res)=>{
     }catch(e){return send(e.status||502,{error:String(e.message||'pairing failed').slice(0,160)});}
   }
   if(u.pathname==='/api/report'&&req.method==='POST'){const {text}=await readJson(req);
-    const rawEvents=await fsp.readFile(P('events.jsonl'),'utf8').then(s=>s.trim()).catch(()=>'');
-    const recent=rawEvents?rawEvents.split('\n').slice(-60).map(l=>{try{const e=JSON.parse(l);return {t:e.t,outcome:e.outcome,to:e.to,error:e.error?String(e.error).slice(0,120):undefined};}catch{return null}}).filter(Boolean):[];
+    const recent=await recentReportEvents(P('events.jsonl'));
     const snapshot={version:VERSION,agents:Object.keys(adapters),health:healthSummary(),connected:status.connected,last_error:status.last_error,os:process.platform+' '+process.version,recent};
     try{await home.api('/v2/support',{text:String(text||'').slice(0,2000),snapshot});log({outcome:'report_sent'});return send(200,{ok:true});}catch(e){return send(502,{error:String(e.message).slice(0,160)});}}
   if(u.pathname==='/api/react'&&req.method==='POST'){
