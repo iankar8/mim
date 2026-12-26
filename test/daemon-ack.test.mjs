@@ -123,3 +123,34 @@ test('an overlapping poll only ACKs new completions while earlier ACKs are slow'
     release();
     await s.until(() => s.acked.size === 3);
   }));
+
+test('stalled ACKs release all four HTTP sockets so a queued inbox poll can recover', () =>
+  withHome(async s => {
+    let release;
+    s.ackGate = new Promise(resolve => { release = resolve; });
+    try {
+      s.receipts(1);
+      s.start();
+      await s.until(() => s.calls.length === 1);
+      for (let i = 1; i < 4; i++) {
+        s.enqueue('r' + i, {receipt:'delivered', for:'m' + i});
+        s.poll();
+        await s.until(() => s.calls.length === i + 1);
+      }
+      const held = s.calls.slice();
+      assert.deepEqual(held.map(c => c.ids), [['r0'], ['r1'], ['r2'], ['r3']]);
+      // Leave these four responses blocked. Subsequent requests may succeed.
+      s.ackGate = null;
+      s.enqueue('r4', {receipt:'delivered', for:'m4'});
+      s.poll();
+      await s.until(() => s.acked.has('r4') && held.every(c => c.aborted), 29000);
+      assert.equal(s.polls, 5);
+      assert.ok(held.every(c => !c.end));
+      // Some of the four requests may still have been in flight when poll five arrived.
+      if (s.acked.size < 5) s.poll();
+      await s.until(() => s.acked.size === 5);
+      release();
+      await s.until(() => held.every(c => c.end));
+      assert.equal(records(s).filter(row => row.patch?.status === 'delivered').length, 5);
+    } finally { release(); }
+  }));

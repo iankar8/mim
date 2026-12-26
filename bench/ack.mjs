@@ -74,6 +74,7 @@ export async function withHome(run, { ackDelay = 0, delay = 0, rows = 100, agent
       const ids = JSON.parse(Buffer.concat(chunks)).ids;
       call = {at:performance.now(), ids, persisted:inspect && JSON.parse(read('handled.json') || '[]')};
       calls.push(call);
+      res.once('close', () => { if (!res.writableEnded) call.aborted = true; });
       if (state.drop) return req.socket.destroy();
       if (state.ackGate) await state.ackGate;
     } else if (req.url === '/v2/send') {

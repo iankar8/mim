@@ -627,19 +627,17 @@ function flushAcks(){
   pendingAcks.clear();
   for(let i=0;i<ids.length;i+=ACK_PAGE_SIZE)ackBatch(ids.slice(i,i+ACK_PAGE_SIZE));
 }
-function ackBatch(ids){
+async function ackBatch(ids){
   for(const id of ids)acking.add(id);
-  // A stalled response must not suppress redelivery indefinitely. A late response
-  // from an expired batch must not release IDs already in a newer request.
-  let active=true;
-  function release(){
-    if(!active)return;
-    active=false;
-    clearTimeout(timer);
-    for(const id of ids)acking.delete(id);
-  }
-  const timer=setTimeout(release,30000).unref();
-  home.ack(ids).then(release,release);
+  try{await home.ack(ids);}
+  catch{} // The next poll will retry any IDs the relay still has.
+  finally{for(const id of ids)acking.delete(id);}
+}
+function daemonFetch(url,options){
+  // Abort the request itself so stalled ACKs free their sockets well before
+  // a queued inbox poll reaches its 30-second deadline.
+  if(url===RELAY+'/v2/ack')return httpFetch(url,{...options,signal:AbortSignal.timeout(15000)});
+  return httpFetch(url,options);
 }
 let polling=false,lastCertWarnAt=0,lastAutoRenewAt=0;
 const seenDeliveryAlerts=new Set();
@@ -1554,7 +1552,7 @@ setTimeout(()=>{
   go();setInterval(go,3600e3);setInterval(maybeAutoApply,10*60e3);
 },60e3);
 sec=await setup();lastSavedSec=JSON.stringify(sec);threads=createThreads({dir:DIR,handle:sec.handle,onChange:(kind,data)=>pushEvt(kind,data)});threads.seedFromAsks(asks);if(sec.account_token&&process.env.AIM_NO_MCP_AUTOCONFIG!=='1'){try{ensureMcpConfig({agents:Object.keys(adapters),dataDir:DIR,keyNs:KEY,log});}catch{}}if(sec.account_token&&process.env.AIM_AUTO_PLAYBOOK==='1'){try{ensurePlaybook({agents:Object.keys(adapters),dataDir:DIR,log});}catch{}}refreshRoom();status.connect=publicConnect();for(const j of Object.values(load('outgoing.json',{})))status.held.push({id:j.id,kind:'outgoing',from:j.from?sec.handle+'/'+j.from:'',to:j.to_handle+'/'+j.to_agent,file:j.file?String(j.file).replace(process.env.HOME||'~','~'):null,at:Date.now()});
-home=new Home({relay:RELAY,state:sec.home,save:persistHome,fetchImpl:httpFetch});Object.assign(status,{handle:sec.handle,home_id:sec.home.home_id});
+home=new Home({relay:RELAY,state:sec.home,save:persistHome,fetchImpl:daemonFetch});Object.assign(status,{handle:sec.handle,home_id:sec.home.home_id});
 writeFileSync(P('api.json'),JSON.stringify({port:PORT,token:sec.api_token}),{mode:0o600});
 let harness=null;
 const handlePhoneCommand=async(cmd)=>{
