@@ -71,7 +71,9 @@ export function setBinding(agent,id,label=null){
   const b=baseAgent(agent);
   if(b!=='codex'&&b!=='claude'&&b!=='opencode'&&b!=='agy')throw new Error('Only codex, claude, opencode, and agy support thread binding');
   const file=path.join(DIR,b==='codex'?'codex-thread.json':b==='claude'?'claude-session.json':b==='opencode'?'opencode-session.json':'agy-session.json');
-  for(const k of _recentCache.keys())if(k.endsWith('|'+b))_recentCache.delete(k);
+  for(const map of [_recentCache,_recentInflight]){
+    for(const k of map.keys())if(k.endsWith('|'+b))map.delete(k);
+  }
   _statsCache.delete(b);
   if(id===null||id===''){
     if(b==='codex'||b==='opencode'||b==='agy'){rmSync(file,{force:true});return null;}
@@ -136,7 +138,6 @@ async function readHeadAsync(file,maxBytes=24576,buf=null){
   const len=buf?Math.min(maxBytes,buf.length):maxBytes;
   const target=buf||Buffer.allocUnsafe(len);
   try{fh=await fsp.open(file,'r');const {bytesRead}=await fh.read(target,0,len,0);return target.subarray(0,bytesRead).toString('utf8');}
-  catch{return '';}
   finally{if(fh)await fh.close().catch(()=>{});}
 }
 async function mapBounded(items,limit,fn){
@@ -255,23 +256,53 @@ export async function listRecentSessionsAsync(agent,limit=8){
   const b=baseAgent(agent);
   const homeDir=process.env.HOME||os.homedir();
   const ck=`${homeDir}|${b}`;
-  const hit=_recentCache.get(ck);
-  if(hit&&Date.now()-hit.at<RECENT_TTL_MS&&hit.limit>=limit)return hit.items.slice(0,limit);
-  if(_recentInflight.has(ck)){
-    const items=await _recentInflight.get(ck);
-    if(items.length>=limit||hit?.limit>=limit)return items.slice(0,limit);
+  for(;;){
+    const hit=_recentCache.get(ck);
+    if(hit&&Date.now()-hit.at<RECENT_TTL_MS&&hit.limit>=limit)return hit.items.slice(0,limit);
+    let scan=_recentInflight.get(ck);
+    if(!scan){
+      scan={limit};
+      scan.promise=scanRecentSessions(b,homeDir,limit).then(items=>{
+        // Rebinding or a new Codex session supersedes this result for all readers.
+        if(_recentInflight.get(ck)!==scan)return;
+        if(items)_recentCache.set(ck,{at:Date.now(),limit,items});
+        return items||[];
+      }).finally(()=>{
+        if(_recentInflight.get(ck)===scan)_recentInflight.delete(ck);
+      });
+      _recentInflight.set(ck,scan);
+    }
+    const items=await scan.promise;
+    // A short list still covers the requested depth. Wider or invalidated
+    // readers recheck the slot so only one starts the next scan.
+    if(!items||scan.limit<limit)continue;
+    return items.slice(0,limit);
   }
-  const runScan=(async()=>{
+}
+// A null result is uncached, e.g. a missing Claude or Antigravity root.
+async function scanRecentSessions(b,homeDir,limit){
+  // A transient I/O error would otherwise give every reader a partial list.
+  // Retry just the failed operation once across the whole scan.
+  let retried=false;
+  const read=async(fn,...args)=>{
+    try{return await fn(...args);}
+    catch(e){
+      if(retried||!['EIO','EAGAIN','EINTR','ESTALE','EBUSY'].includes(e?.code))throw e;
+      retried=true;
+      return fn(...args);
+    }
+  };
+  const head=(...args)=>read(readHeadAsync,...args).catch(()=>'');
   const found=[];
   if(b==='codex'){
     const root=path.join(homeDir,'.codex','sessions');
-    const indexNames=await fsp.readFile(path.join(homeDir,'.codex','session_index.jsonl'),'utf8').then(parseCodexIndexText).catch(()=>new Map());
+    const indexNames=await read(fsp.readFile,path.join(homeDir,'.codex','session_index.jsonl'),'utf8').then(parseCodexIndexText).catch(()=>new Map());
     const pinnedId=getBinding('codex')?.id||null;
     const mimThreadId=readJsonSafe(path.join(DIR,'codex-mim-thread.json'))?.id||null;
     const scanCap=Math.max(limit*8,64);
     const walk=async(dir,depth)=>{
       if(depth>4||found.length>=scanCap)return;
-      let entries;try{entries=await fsp.readdir(dir,{withFileTypes:true});}catch{return;}
+      let entries;try{entries=await read(fsp.readdir,dir,{withFileTypes:true});}catch{return;}
       entries.sort((a,b)=>b.name.localeCompare(a.name));
       const files=[];
       for(const e of entries){
@@ -284,7 +315,7 @@ export async function listRecentSessionsAsync(agent,limit=8){
         }
       }
       if(files.length)await mapBounded(files,8,async f=>{
-        try{const st=await fsp.stat(f.file);found.push({id:f.id,file:f.file,mtime:st.mtimeMs});}catch{}
+        try{const st=await read(fsp.stat,f.file);found.push({id:f.id,file:f.file,mtime:st.mtimeMs});}catch{}
       });
     };
     await walk(root,0);
@@ -294,9 +325,9 @@ export async function listRecentSessionsAsync(agent,limit=8){
       const x=found[i];
       const indexedTitle=indexNames.get(x.id)||'';
       const isPinned=pinnedId===x.id||mimThreadId===x.id;
-      let meta=parseCodexHead(await readHeadAsync(x.file,4096,headBuf));
+      let meta=parseCodexHead(await head(x.file,4096,headBuf));
       if(!indexedTitle&&!meta.preview&&!meta.canary&&!(isAimWorkdir(meta.workdir)&&!isPinned)){
-        meta=parseCodexHead(await readHeadAsync(x.file,32768,headBuf));
+        meta=parseCodexHead(await head(x.file,32768,headBuf));
       }
       const isWorkCanary=isAimWorkdir(meta.workdir)&&!indexedTitle&&!isPinned;
       if((meta.canary||isWorkCanary)&&!isPinned)continue;
@@ -304,17 +335,16 @@ export async function listRecentSessionsAsync(agent,limit=8){
       const label=indexedTitle||meta.preview||folder||'Codex thread';
       out.push({id:x.id,label,...(folder&&folder!==label?{folder}:{}),updated_at:Math.round(x.mtime),...(meta.workdir?{workdir:meta.workdir}:{})});
     }
-    _recentCache.set(ck,{at:Date.now(),limit,items:out});
     return out;
   }
   if(b==='claude'){
     const root=path.join(homeDir,'.claude','projects');
     const pinnedId=getBinding('claude')?.id||null;
-    let dirs;try{dirs=await fsp.readdir(root,{withFileTypes:true});}catch{return [];}
+    let dirs;try{dirs=await read(fsp.readdir,root,{withFileTypes:true});}catch{return null;}
     const projDirs=[];
     await mapBounded(dirs.filter(d=>d.isDirectory()),8,async d=>{
       const pdir=path.join(root,d.name);
-      try{const st=await fsp.stat(pdir);projDirs.push({name:d.name,pdir,mtime:st.mtimeMs});}catch{}
+      try{const st=await read(fsp.stat,pdir);projDirs.push({name:d.name,pdir,mtime:st.mtimeMs});}catch{}
     });
     projDirs.sort((a,b)=>b.mtime-a.mtime);
     const scanCap=Math.max(limit*6,48);
@@ -328,35 +358,34 @@ export async function listRecentSessionsAsync(agent,limit=8){
         if(found.length>scanCap)found.length=scanCap;
         if(d.mtime<found[scanCap-1].updated_at)break;
       }
-      let files;try{files=await fsp.readdir(d.pdir);}catch{continue;}
+      let files;try{files=await read(fsp.readdir,d.pdir);}catch{continue;}
       const seg=d.name.split('-').filter(Boolean).slice(-2).join('/')||d.name;
       await mapBounded(files,8,async fname=>{
         if(!fname.endsWith('.jsonl'))return;
         const id=fname.slice(0,-6);
         if(!UUID_RE.test(id))return;
         const full=path.join(d.pdir,fname);
-        try{const st=await fsp.stat(full);if(st.isFile())pushTop({id,seg,updated_at:Math.round(st.mtimeMs),_file:full});}catch{}
+        try{const st=await read(fsp.stat,full);if(st.isFile())pushTop({id,seg,updated_at:Math.round(st.mtimeMs),_file:full});}catch{}
       });
     }
     found.sort((a,b)=>b.updated_at-a.updated_at);
     const out=[],cap=Math.min(found.length,scanCap),headBuf=Buffer.allocUnsafe(32768);
     for(let i=0;i<cap&&out.length<limit;i++){
       const item=found[i];
-      let meta=parseClaudeHead(await readHeadAsync(item._file,8192,headBuf));
-      if(!meta.title&&!meta.canary)meta=parseClaudeHead(await readHeadAsync(item._file,32768,headBuf));
+      let meta=parseClaudeHead(await head(item._file,8192,headBuf));
+      if(!meta.title&&!meta.canary)meta=parseClaudeHead(await head(item._file,32768,headBuf));
       const isPinned=pinnedId===item.id;
       if((meta.canary||isAimWorkdir(meta.workdir))&&!isPinned)continue;
       const folder=meta.workdir?path.basename(meta.workdir):item.seg;
       const label=meta.title||folder||item.seg;
       out.push({id:item.id,label,...(folder&&folder!==label?{folder}:{}),updated_at:item.updated_at,...(meta.workdir?{workdir:meta.workdir}:{})});
     }
-    _recentCache.set(ck,{at:Date.now(),limit,items:out});
     return out;
   }
   if(b==='agy'){
     const root=path.join(homeDir,'.gemini','antigravity-cli','brain');
     const pinnedId=getBinding('agy')?.id||null;
-    let dirs;try{dirs=await fsp.readdir(root,{withFileTypes:true});}catch{return [];}
+    let dirs;try{dirs=await read(fsp.readdir,root,{withFileTypes:true});}catch{return null;}
     const scanCap=Math.max(limit*6,48);
     const pushTop=(item)=>{
       found.push(item);
@@ -366,24 +395,20 @@ export async function listRecentSessionsAsync(agent,limit=8){
     await mapBounded(uuidDirs,8,async d=>{
       const pdir=path.join(root,d.name),tlog=path.join(pdir,'.system_generated','logs','transcript.jsonl');
       let mt=0;
-      try{mt=(await fsp.stat(tlog)).mtimeMs;}catch{try{mt=(await fsp.stat(pdir)).mtimeMs;}catch{return;}}
+      try{mt=(await read(fsp.stat,tlog)).mtimeMs;}catch{try{mt=(await read(fsp.stat,pdir)).mtimeMs;}catch{return;}}
       pushTop({id:d.name,tlog,updated_at:Math.round(mt)});
     });
     found.sort((a,b)=>b.updated_at-a.updated_at);
     const out=[],cap=Math.min(found.length,scanCap),headBuf=Buffer.allocUnsafe(16384);
     for(let i=0;i<cap&&out.length<limit;i++){
       const x=found[i];
-      const meta=parseAgyHead(await readHeadAsync(x.tlog,16384,headBuf));
+      const meta=parseAgyHead(await head(x.tlog,16384,headBuf));
       if(meta.canary&&pinnedId!==x.id)continue;
       out.push({id:x.id,label:meta.title||'Antigravity',updated_at:x.updated_at});
     }
-    _recentCache.set(ck,{at:Date.now(),limit,items:out});
     return out;
   }
-  return [];
-  })();
-  _recentInflight.set(ck,runScan);
-  try{return await runScan;}finally{_recentInflight.delete(ck);}
+  return null;
 }
 export async function getThreadStatsAsync(agent){
   const b=getBinding(agent);
@@ -925,7 +950,9 @@ const codex={
       }
       this.lastMode=m.canary?'canary':(fellBack?'fresh_fallback':'fresh');
       if(!m.canary){
-        _recentCache.delete(`${process.env.HOME||os.homedir()}|codex`);
+        const ck=`${process.env.HOME||os.homedir()}|codex`;
+        _recentCache.delete(ck);
+        _recentInflight.delete(ck);
         this.lastSessionId=(await listRecentSessionsAsync('codex',1))[0]?.id||null;
         this.lastWorkdir=wd;
         if(autoQueueEligible&&this.lastSessionId&&UUID_RE.test(this.lastSessionId)&&(await checkCodexApp())){
