@@ -10,13 +10,13 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import * as A from '../client/aim.mjs';
 
-test('owner tasks share a refresh within a page, recover from a drop and ignore stale responses', async t => {
+test('owner tasks share a refresh, recover from transient failures and respect backoff and newer snapshots', async t => {
   await A.ready;
   const sender = A.newDevice(), device = A.newDevice(), identity = A.newIdentity();
   const cert = A.certify(identity, { handle:'test', home_id:'sender', sign_key:sender.sign_pub, box_key:sender.box_pub, agents:['claude'] });
   const titles = {}, acked = new Set();
   const claimedId = i => 't_' + String(1000+i).padStart(8, '0');
-  for (let i=0; i<20; i++) titles[claimedId(i)] = 'Claimed task '+i;
+  for (let i=0; i<60; i++) titles[claimedId(i)] = 'Claimed task '+i;
   let page = [], tasks = [], reads = 0, polls = 0, nextRead;
   function deliver(start, count) {
     tasks = [];
@@ -43,6 +43,7 @@ test('owner tasks share a refresh within a page, recover from a drop and ignore 
     if (req.url === '/v2/identity/test') return send({identity_key:identity.pub, homes:[{home_id:'sender', cert}]});
     if (req.url === '/v2/ack') for (const id of JSON.parse(Buffer.concat(body)).ids) acked.add(id);
     if (req.url === '/v2/task/list') {
+      assert.equal(req.headers.authorization, 'Bearer test');
       reads++;
       const action = nextRead;
       nextRead = undefined;
@@ -150,5 +151,81 @@ esac
   await until('new page after failures', () => applied(20));
   assert.equal(reads, 9);
   assert.deepEqual(await working(), expected());
+
+  nextRead = res => res.writeHead(503).end('{}');
+  deliver(20, 12);
+  await until('transient 503', () => applied(32));
+  assert.equal(reads, 11, 'only one replacement for all 12 owner events');
+  assert.deepEqual(await working(), expected());
+
+  let aborted = false;
+  nextRead = res => res.on('close', () => { aborted = !res.writableEnded; });
+  deliver(32, 12);
+  await until('delivery while the shared read is stalled', () => acked.size === 44);
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'task-titles.json'), 'utf8')), titles);
+  await until('stalled read released and replaced', async () => aborted && await applied(44));
+  assert.equal(reads, 13);
+  assert.deepEqual(await working(), expected());
+
+  const latest = expected();
+  const unavailable = res => { nextRead = unavailable; res.writeHead(503).end('{}'); };
+  nextRead = unavailable;
+  deliver(44, 2);
+  await until('two 503 responses', () => acked.size === 46 && reads >= 15);
+  const failed = polls;
+  await until('no more attempts', () => polls >= failed+2);
+  assert.equal(reads, 15);
+  assert.deepEqual(await working(), latest);
+
+  for (const [start, code, total] of [[46,429,16],[48,503,17]]) {
+    nextRead = res => res.writeHead(code, {'Retry-After':'30'}).end('{}');
+    deliver(start, 2);
+    await until('server backoff', () => acked.size === start+2 && reads >= total);
+    const rejected = polls;
+    await until('respect Retry-After', () => polls >= rejected+2);
+    assert.equal(reads, total);
+    assert.deepEqual(await working(), latest);
+  }
+
+  nextRead = res => { release = () => res.writeHead(503).end('{}'); };
+  deliver(50, 1);
+  await until('superseded page', () => acked.size === 51 && reads === 18);
+  deliver(51, 1);
+  await until('newer successful page', () => applied(52));
+  release();
+  const superseded = polls;
+  await until('superseded 503', () => polls >= superseded+2);
+  assert.equal(reads, 19, 'a superseded read cannot launch a retry');
+  assert.deepEqual(await working(), expected());
+
+  let replacementFailed = false;
+  nextRead = (res, snapshot) => {
+    release = () => res.end(JSON.stringify({tasks:snapshot}));
+    nextRead = backup => {
+      backup.writeHead(503).end('{}');
+      replacementFailed = true;
+    };
+  };
+  deliver(52, 2);
+  await until('failed backup while the first read is slow', () => replacementFailed && acked.size === 54);
+  release();
+  await until('slow original remains viable', () => applied(54));
+  assert.equal(reads, 21);
+  const slow = expected();
+  assert.deepEqual(await working(), slow);
+
+  for (const [start, code, total] of [[54,429,22],[56,503,23]]) {
+    nextRead = res => {
+      res.writeHead(code, code === 503 ? {'Retry-After':'30'} : {});
+      res.write('{"error":');
+      setTimeout(() => res.destroy(), 100);
+    };
+    deliver(start, 2);
+    await until('partial backoff response', () => acked.size === start+2 && reads >= total);
+    const partial = polls;
+    await until('backoff survives a dropped body', () => polls >= partial+3);
+    assert.equal(reads, total, 'backoff headers preclude a replacement');
+    assert.deepEqual(await working(), slow);
+  }
   assert.deepEqual(JSON.parse(readFileSync(join(dir, 'task-titles.json'), 'utf8')), titles);
 });

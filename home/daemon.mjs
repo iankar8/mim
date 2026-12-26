@@ -143,27 +143,69 @@ async function refreshFriends(){if(!sec?.account_token)return;try{const r=await 
     if(f.state==='accepted'&&home){const prev=friendMeta.get(f.handle);if(!prev||Date.now()-prev.checked>5*60e3){home.api('/v2/identity/'+f.handle).then(id=>{const pin=home.pins.store[f.handle];if(!pin||pin===id.identity_key){friendMeta.set(f.handle,{agents:friendAgentsFromId(id,f.handle),checked:Date.now()});capMap(friendMeta,200);}}).catch(()=>{});}}
   }}catch{}}
 const seenReq=new Set();
-let taskRead=0,appliedTaskRead=0,ownerRefreshStarted=false;
-async function refreshTasks(retryOnDrop=false){
+let taskRead=0,appliedTaskRead=0,ownerBatch;
+async function readOwnerTaskList(read,batch){
+  const primary=new AbortController(),backup=new AbortController();
+  let timer,socketTimer,retryable=true;
+  async function get(ms,standby=false){
+    const token=home.st.home_token;
+    const response=await home.f(home.relay+'/v2/task/list',{
+      headers:{'content-type':'application/json',...(token?{authorization:'Bearer '+token}:{})},
+      signal:AbortSignal.any([(standby?backup:primary).signal,AbortSignal.timeout(ms)]),
+      // Count socket occupancy separately from time queued behind ACKs.
+      onSocket:standby?()=>{
+        if(read!==taskRead)backup.abort();
+        else socketTimer??=setTimeout(()=>backup.abort(),1000);
+      }:undefined,
+      // Remember backoff even if the body stalls or the connection drops.
+      onHeaders(status,headers){
+        if(standby)return;
+        retryable=headers['retry-after']==null&&((status>=200&&status<300)||[500,502,503,504].includes(status));
+        if(!retryable)backup.abort();
+      }
+    });
+    if(!response.ok)throw new Error('task list HTTP '+response.status);
+    const value=await response.json();
+    if(!Array.isArray(value?.tasks))throw new Error('missing tasks');
+    return value;
+  }
+  try{
+    const first=get(15000);
+    try{
+      const result=await Promise.race([first,new Promise(resolve=>{timer=setTimeout(resolve,5000);})]);
+      if(result)return result;
+      if(!batch.shared||!retryable||read!==taskRead)return await first;
+    }catch{
+      if(!retryable||read!==taskRead)return;
+      return await get(10000);
+    }
+    // A stalled burst gets one backup. Keep the original viable and occupy
+    // the second HTTPS slot for at most one second. The first success wins.
+    return await Promise.any([first,get(10000,true)]);
+  }finally{
+    clearTimeout(timer);
+    clearTimeout(socketTimer);
+    primary.abort();
+    backup.abort();
+  }
+}
+async function refreshTasks(batch){
   const read=++taskRead;
   try{
-    const r=await home.api('/v2/task/list');
-    if(read<appliedTaskRead)return; // A newer snapshot already reached the tray.
+    const r=batch?await readOwnerTaskList(read,batch):await home.api('/v2/task/list');
+    if(!r||read<appliedTaskRead)return; // A newer snapshot already reached the tray.
     status.working=mapWithTitles(r.tasks.filter(t=>t.state==='claimed'),(t,title)=>({agent:t.claimed_by,task:title,until:t.lease_until}));
     appliedTaskRead=read;
     pushEvt('tasks',{});
-  }catch(e){
-    // Give a shared read one replacement on a disconnect. Respect HTTP errors.
-    if(retryOnDrop&&!e?.status&&read===taskRead)return refreshTasks();
-  }
+  }catch{}
 }
 function refreshOwnerTasks(){
-  // poll dispatches the page synchronously. Start ahead of ACK traffic, then
-  // read all saved titles when the response arrives. Later pages never wait.
-  if(ownerRefreshStarted)return;
-  ownerRefreshStarted=true;
-  queueMicrotask(()=>{ownerRefreshStarted=false;});
-  void refreshTasks(true);
+  // Start ahead of ACK traffic. Siblings dispatched in this turn share
+  // the read. Later pages never have to wait for this page to finish.
+  if(ownerBatch){ownerBatch.shared=true;return;}
+  ownerBatch={shared:false};
+  queueMicrotask(()=>{ownerBatch=undefined;});
+  void refreshTasks(ownerBatch);
 }
 // --- policy ---------------------------------------------------------------
 // What "Include app details" attaches: version, macOS, agent states and the last error codes. No message text, keys or paths.

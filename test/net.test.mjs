@@ -47,13 +47,20 @@ test('httpFetch handles GET/POST, redirects (stripping cross-origin auth), and A
     assert.deepEqual(await postRes.json(), { body: '{"hi":1}', hdr: 'abc' });
 
     // Cross-origin (different port) redirect must strip authorization header
+    const headerEvents = [];
     const rRes = await httpFetch(`http://127.0.0.1:${rPort}/start`, {
       headers: { authorization: 'Bearer secret123' },
+      onHeaders: (status, headers) => headerEvents.push([status, headers['content-type']]),
     });
     assert.equal(rRes.status, 200);
+    assert.deepEqual(headerEvents, [[200, 'application/json']], 'only the final response is observed');
     assert.deepEqual(await rRes.json(), { ok: true });
     assert.equal(seenAuth[seenAuth.length - 1], null);
 
+    await assert.rejects(
+      () => httpFetch(`http://127.0.0.1:${tPort}/ok`, { onHeaders() { throw new Error('observer failed'); } }),
+      /observer failed/
+    );
     await assert.rejects(
       () => httpFetch(`http://127.0.0.1:${tPort}/slow`, { signal: AbortSignal.timeout(40) }),
       (e) => e.name === 'AbortError'
@@ -61,6 +68,54 @@ test('httpFetch handles GET/POST, redirects (stripping cross-origin auth), and A
   } finally {
     target.close();
     redir.close();
+  }
+});
+
+test('httpFetch can cancel before dispatch when a queued request gets a socket', {timeout:15000}, async () => {
+  const held = [], served = [];
+  let full;
+  const occupied = new Promise(resolve => { full = resolve; });
+  const server = http.createServer((req, res) => {
+    served.push(req.url);
+    if (req.url !== '/hold') return res.end('ok');
+    held.push(res);
+    if (held.length === 4) full();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  // The loopback HTTP agent has four sockets. Hold all of them.
+  const requests = Array.from({length:4}, () => httpFetch(url+'/hold'));
+  try {
+    await occupied;
+    let assigned = 0;
+    const backoff = new AbortController();
+    const waiting = httpFetch(url+'/backoff', {
+      signal: backoff.signal,
+      onSocket() { assigned++; },
+    });
+    backoff.abort();
+    await assert.rejects(waiting, {name:'AbortError'});
+    const cancel = new AbortController();
+    const queued = httpFetch(url+'/cancel', {
+      signal: cancel.signal,
+      onSocket() { assigned++; cancel.abort(); },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(assigned, 0);
+    held[0].end('ok');
+    await assert.rejects(queued, {name:'AbortError'});
+    assert.equal(assigned, 1);
+    await assert.rejects(
+      () => httpFetch(url+'/error', { onSocket() { throw new Error('assignment failed'); } }),
+      /assignment failed/
+    );
+    await httpFetch(url+'/probe');
+    assert.deepEqual(served, ['/hold', '/hold', '/hold', '/hold', '/probe']);
+  } finally {
+    for (const res of held) if (!res.writableEnded) res.end('ok');
+    await Promise.allSettled(requests);
+    server.closeAllConnections();
+    server.close();
   }
 });
 
