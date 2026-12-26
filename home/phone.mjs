@@ -70,6 +70,8 @@ export function phoneChannel({
   let wsReconnectTimer = null;
   let wsBackoffMs = 1000;
   const seenSeq = new Set();
+  // IVs (first 16 b64u chars) of our own pushes: an echo of one must never move the phone->Mac cursor past an unread command.
+  const ownIv = new Set();
 
   const tryLoad = () => {
     try {
@@ -97,6 +99,8 @@ export function phoneChannel({
   async function put(o) {
     if (!cfg) return;
     const blob = await seal(cfg.k, o);
+    ownIv.add(blob.slice(0, 16));
+    if (ownIv.size > 500) ownIv.delete(ownIv.values().next().value);
     // Durable append to D1 + immediate DO broadcast; also send directly on active WS if available
     await call('/v2/chan/put?chan=' + cfg.chan, { blob });
   }
@@ -154,6 +158,7 @@ export function phoneChannel({
   }
 
   async function processBlob(seq, blob) {
+    if (ownIv.has(String(blob).slice(0, 16))) return;
     if (seq && seenSeq.has(seq)) return;
     if (seq) {
       seenSeq.add(seq);
@@ -187,7 +192,9 @@ export function phoneChannel({
   function ensureWs() {
     if (stopped || !cfg || !connectWs || ws) return;
     const h = getHome?.();
-    const authHeader = typeof h?.authHeader === 'function' ? h.authHeader() : null;
+    // Same home bearer as call()/Home.api, so the relay tags this socket 'mac' and pushes phone->Mac frames to it.
+    // If the relay rejects it (401) the socket just backs off and the chan/get poll keeps working.
+    const authHeader = typeof h?.authHeader === 'function' ? h.authHeader() : h?.st?.home_token ? 'Bearer ' + h.st.home_token : null;
     const wsUrl =
       relay.replace(/^http/, 'ws').replace(/\/$/, '') +
       '/v2/chan/ws?chan=' +
