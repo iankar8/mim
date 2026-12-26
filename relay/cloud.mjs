@@ -261,6 +261,10 @@ function wrapOwn(from, text) {
 }
 
 export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey, wakeAgent, fail, AGENT }) {
+  function touchCloudHome(tokenHash) {
+    return db.prepare('UPDATE cloud_homes SET last_used=? WHERE token_hash=?').bind(now(), tokenHash).run();
+  }
+
   async function loadCloudBySecret(secret) {
     if (!secret || secret.length < 16 || secret.length > 120) return null;
     await ensureTables(db);
@@ -275,12 +279,14 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
     if (!st.pending) st.pending = {};
     if (!Array.isArray(st.replied)) st.replied = [];
     if (!st.task_titles) st.task_titles = {};
-    await db.prepare('UPDATE cloud_homes SET last_used=? WHERE token_hash=?').bind(now(), th).run();
+    await touchCloudHome(th);
     await db.prepare('UPDATE homes SET last_seen=? WHERE home_id=?').bind(now(), row.home_id).run();
-    return { token_hash: th, handle: row.handle, agent: row.agent, home_id: row.home_id, cert: row.cert, device, state: st };
+    return { token_hash: th, handle: row.handle, agent: row.agent, home_id: row.home_id, cert: row.cert, device, state: st, savedState: row.state_json };
   }
 
   async function saveCloudState(ctx) {
+    // A failed save can be followed by another tool in the same MCP batch.
+    ctx.stateSynced = false;
     // Keep pending & replied bounded so D1 state_json stays tiny.
     const pKeys = Object.keys(ctx.state.pending || {});
     if (pKeys.length > 100) {
@@ -294,8 +300,15 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
     if (tKeys.length > 200) {
       for (const k of tKeys.slice(0, tKeys.length - 200)) delete ctx.state.task_titles[k];
     }
-    await db.prepare('UPDATE cloud_homes SET state_json=?, last_used=? WHERE token_hash=?')
-      .bind(JSON.stringify(ctx.state), now(), ctx.token_hash).run();
+    const json = JSON.stringify(ctx.state);
+    if (json === ctx.savedState) {
+      await touchCloudHome(ctx.token_hash);
+    } else {
+      await db.prepare('UPDATE cloud_homes SET state_json=?, last_used=? WHERE token_hash=?')
+        .bind(json, now(), ctx.token_hash).run();
+      ctx.savedState = json;
+    }
+    ctx.stateSynced = true;
   }
 
   async function getAccountIdentity(handle) {
@@ -460,7 +473,10 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
       }
     }
 
-    await saveCloudState(ctx);
+    // Empty polls cannot change state. Check defaults and bounds on the first
+    // pass, then keep liveness fresh without rewriting a stale snapshot.
+    if (results.length || !ctx.stateSynced) await saveCloudState(ctx);
+    else await touchCloudHome(ctx.token_hash);
     for (const id of ackNow) {
       await db.prepare('UPDATE messages SET acked=1, envelope=? WHERE id=? AND to_home=?')
         .bind('', `${id}:${ctx.home_id}`, ctx.home_id).run();

@@ -102,7 +102,7 @@ test('pure-JS relay/crypto.mjs is 100% wire-compatible with libsodium client/aim
   assert.throws(() => A.open(macDev, envCloudToMac, macDev.sign_pub));
 });
 
-test('Cloud Home Bridge: provision, MCP (Duet), REST (Instinct), safety guardrails, and revoke', async () => {
+test('Cloud Home Bridge: provision, MCP (Duet), REST (Instinct), safety guardrails, and revoke', async (suite) => {
   await A.ready;
   const db = makeD1();
   const pings = [];
@@ -256,6 +256,90 @@ test('Cloud Home Bridge: provision, MCP (Duet), REST (Instinct), safety guardrai
 
   // 6) REST endpoint (/a/<secret>/*) works cleanly for Instinct + tasks
   const restPath = new URL(act.rest_url).pathname;
+  await suite.test('idle wait preserves a concurrent task title and keeps both timestamps current', async (test) => {
+    const state = JSON.parse(db.sq.prepare('SELECT state_json FROM cloud_homes').get().state_json);
+    for (let i = 0; i < 200; i++) state.task_titles['t_' + String(i).padStart(16, '0')] = 'x'.repeat(200);
+    db.sq.prepare('UPDATE cloud_homes SET state_json=?').run(JSON.stringify(state));
+    db.sq.exec(`
+      CREATE TEMP TABLE saves (json TEXT);
+      CREATE TEMP TRIGGER track_state AFTER UPDATE OF state_json ON cloud_homes
+      BEGIN INSERT INTO saves VALUES (NEW.state_json); END;
+    `);
+    test.after(() => db.sq.exec('DROP TRIGGER track_state; DROP TABLE saves;'));
+    let clock = t * 1000;
+    const pause = Promise.withResolvers();
+    let sleeps = 0;
+    test.mock.method(Date, 'now', () => clock);
+    test.mock.method(globalThis, 'setTimeout', (resume, ms) => {
+      clock += ms;
+      if (++sleeps === 1) pause.resolve(resume);
+      else queueMicrotask(resume);
+    });
+    const waiting = call('GET', `${restPath}/wait?timeout_s=45`);
+    const resume = await Promise.race([pause.promise, waiting]);
+    assert.equal(typeof resume, 'function');
+    const task = await (await call('POST', `${restPath}/task`, { to_agent: 'codex', title: 'New title' })).json();
+    assert.equal(task.ok, true);
+    resume();
+    const box = await (await waiting).json();
+    assert.equal(box.ready, false);
+    assert.equal(sleeps, 30);
+    const stored = db.sq.prepare('SELECT state_json, last_used, last_seen FROM cloud_homes JOIN homes USING(home_id)').get();
+    const titles = JSON.parse(stored.state_json).task_titles;
+    assert.equal(titles[task.id], task.title);
+    assert.equal(Object.keys(titles).length, 200);
+    assert.equal(stored.last_used, t + 45);
+    assert.equal(stored.last_seen, t + 45);
+    assert.equal(db.sq.prepare('SELECT COUNT(*) AS n FROM saves').get().n, 1, 'only the new task writes state');
+  });
+
+  await suite.test('task arriving mid-wait must persist before acknowledgement, even after a failed save', async (test) => {
+    const task = { id: 't_1234abcd', title: 'Incoming' };
+    const envelope = A.seal(macDev, { handle: 'ian', agent: 'codex', home: 'h_mac1' },
+      { handle: 'ian', agent: 'duet' }, setup.box_key, { task });
+    const msg = 'm_task:' + act.home_id;
+    test.mock.method(globalThis, 'setTimeout', (resume) => {
+      db.sq.prepare('INSERT INTO messages(id,from_handle,from_home,to_handle,to_agent,to_home,envelope,created_at,expires_at,acked) VALUES(?,?,?,?,?,?,?,?,?,0)')
+        .run(msg, 'ian', 'h_mac1', 'ian', 'duet', act.home_id, JSON.stringify(envelope), t, t + 3600);
+      db.sq.exec(`CREATE TEMP TRIGGER drop_save BEFORE UPDATE OF state_json ON cloud_homes
+        BEGIN SELECT RAISE(FAIL, 'D1 write interrupted'); END;`);
+      queueMicrotask(resume);
+    });
+    await assert.rejects(call('GET', `${restPath}/wait?timeout_s=2`), /D1 write interrupted/);
+    const ack = () => db.sq.prepare('SELECT acked FROM messages WHERE id=?').get(msg).acked;
+    assert.equal(ack(), 0);
+    db.sq.exec('DROP TRIGGER drop_save');
+    const retried = await (await call('GET', `${restPath}/wait?timeout_s=2`)).json();
+    assert.equal(retried.ready, true);
+    assert.equal(retried.new_tasks[0].id, task.id);
+    assert.equal(JSON.parse(db.sq.prepare('SELECT state_json FROM cloud_homes').get().state_json).task_titles[task.id], task.title);
+    assert.equal(ack(), 1);
+  });
+
+  await suite.test('an empty inbox retries a failed state save in the same MCP batch', async (test) => {
+    db.sq.exec(`
+      CREATE TEMP TABLE failures (n INTEGER);
+      CREATE TEMP TRIGGER interrupt_once BEFORE UPDATE OF state_json ON cloud_homes
+      WHEN instr(NEW.state_json, 'Retry in batch') AND NOT EXISTS (SELECT 1 FROM failures)
+      BEGIN
+        INSERT INTO failures VALUES (1);
+        SELECT RAISE(FAIL, 'D1 write interrupted');
+      END;
+    `);
+    test.after(() => db.sq.exec('DROP TRIGGER interrupt_once; DROP TABLE failures;'));
+    const tool = (id, name, args = {}) => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
+    const res = await call('POST', mcpPath, [
+      tool(1, 'aim_inbox'),
+      tool(2, 'aim_task_create', { to_agent: 'codex', title: 'Retry in batch' }),
+      tool(3, 'aim_inbox'),
+    ]);
+    const replies = await res.json();
+    assert.deepEqual(replies.map(r => r.result.isError), [false, true, false]);
+    assert.match(replies[1].result.content[0].text, /D1 write interrupted/);
+    const tasks = await (await call('GET', `${restPath}/tasks`)).json();
+    assert.ok(tasks.tasks.some(task => task.title === 'Retry in batch'));
+  });
+
   const rAgents = await call('GET', `${restPath}/agents`);
   assert.equal(rAgents.status, 200);
   const agentsJson = await rAgents.json();
