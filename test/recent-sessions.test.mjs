@@ -749,3 +749,119 @@ test('a recovered stat failure leaves the next group its own retry', async t => 
   assert.equal(dirs.callCount(), 4);
   assert.equal(attempts, 2);
 });
+
+for (const [agent, where, code, failures] of [
+  ['codex', 'folder', 'ENOENT', 1], ['codex', 'folder', 'ETIMEDOUT', 1],
+  ['codex', 'root', 'ETIMEDOUT', 1], ['claude', 'folder', 'EACCES', 1],
+  ['claude', 'root', 'ENOENT', 1], ['agy', 'root', 'ETIMEDOUT', 1],
+  ['codex', 'root', 'ETIMEDOUT', 2], ['codex', 'solo', 'ETIMEDOUT', 2],
+  ['codex', 'folder', 'deleted', 0], ['claude', 'folder', 'deleted', 0], ['agy', 'root', 'deleted', 0],
+]) {
+  test(agent + ' late directory read in ' + where + ', ' + code + ' x' + failures, async t => {
+    const {dir, recent} = await fixture(t, agent);
+    const root = join(dir, {codex: '.codex/sessions', claude: '.claude/projects', agy: '.gemini/antigravity-cli/brain'}[agent]);
+    function seed() {
+      if (agent === 'codex') sessions(dir, 2);
+      for (const i of [1, 2]) {
+        const folder = i === 2 ? 'new' : 'old';
+        if (agent === 'codex') {
+          if (where === 'solo' && i === 1) {
+            rmSync(join(root, 'rollout-' + id(i) + '.jsonl'));
+            continue;
+          }
+          mkdirSync(join(root, folder), {recursive: true});
+          renameSync(join(root, 'rollout-' + id(i) + '.jsonl'), join(root, folder, id(i) + '.jsonl'));
+        } else otherSession(dir, agent, i, folder);
+      }
+    }
+    seed();
+    const target = where === 'root' ? root : join(root, 'new');
+    const read = fs.readdir;
+    let roots = 0, attempts = 0, waiting, active = true;
+    spy(t, 'readdir', async (folder, ...args) => {
+      if (folder === root) roots++;
+      if (active && roots >= 2 && folder === target) {
+        attempts++;
+        if (code === 'deleted' && attempts === 1) rmSync(target, {recursive: true});
+        if (attempts <= failures) throw Object.assign(new Error(code), {code});
+      }
+      const entries = await read(folder, ...args);
+      if (folder === root && roots === 1) waiting = burst(i => recent(agent, i % 2 ? 8 : 1));
+      return entries;
+    });
+    assert.deepEqual((await recent(agent)).map(s => s.id), where === 'solo' ? [id(2)] : [id(2), id(1)]);
+    const expected = failures === 1 ? id(2) : where === 'folder' ? id(1) : undefined;
+    for (const list of await waiting) assert.equal(list[0]?.id, expected);
+    assert.equal(attempts, 2);
+    active = false;
+    if (code === 'deleted') seed();
+    assert.equal((await recent(agent))[0].id, id(2));
+    assert.equal(roots, where === 'root' ? 4 : 3);
+  });
+}
+
+test('a new reader during a missing directory recheck can see the restored root', async t => {
+  const {dir, recent} = await fixture(t, 'agy');
+  const read = fs.readdir;
+  let first, second;
+  const dirs = spy(t, 'readdir', async (...args) => {
+    try { return await read(...args); }
+    catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      if (!first) first = recent('agy', 1);
+      else if (!second) {
+        otherSession(dir, 'agy', 2);
+        second = recent('agy', 1);
+      }
+      throw e;
+    }
+  });
+  assert.deepEqual(await recent('agy'), []);
+  assert.deepEqual(await first, []);
+  assert.equal((await second)[0].id, id(2));
+  assert.equal((await recent('agy'))[0].id, id(2));
+  assert.equal(dirs.callCount(), 3);
+});
+
+for (const [order, code] of [
+  ['wide first', 'ENOENT'], ['latest first', 'ETIMEDOUT'], ['wide only', 'ETIMEDOUT'],
+  ['during wide', null], ['after cached latest', 'ENOENT'],
+]) {
+  test('a wider follow-up sees a new session, ' + order, async t => {
+    const {dir, recent, setBinding, codex} = await fixture(t);
+    const root = sessions(dir, 1);
+    const day = join(root, 'new');
+    setBinding('codex', 'auto');
+    let now = Date.now(), roots = 0, failed = false, wide, latest;
+    t.mock.method(Date, 'now', () => now);
+    const read = fs.readdir;
+    spy(t, 'readdir', async (folder, ...args) => {
+      // In reverse order the latest reader takes its own snapshot before the wider list.
+      const widePass = order === 'latest first' ? 3 : 2;
+      if (folder === day && roots === widePass && code && !failed) {
+        failed = true;
+        throw Object.assign(new Error(code), {code});
+      }
+      const entries = await read(folder, ...args);
+      if (folder === root && ++roots === 1) {
+        mkdirSync(day);
+        writeFileSync(join(day, id(2) + '.jsonl'), '');
+        if (order === 'latest first') latest = codex.threadAsync();
+        if (order !== 'after cached latest') wide = recent('codex');
+        if (order === 'wide first') latest = codex.threadAsync();
+      } else if (folder === root && roots === 2 && order === 'during wide') {
+        latest = codex.threadAsync();
+      }
+      return entries;
+    });
+    assert.equal(await codex.threadAsync(), id(1));
+    if (order === 'after cached latest') wide = recent('codex');
+    assert.deepEqual((await wide).map(s => s.id), [id(2), id(1)]);
+    if (order !== 'wide only' && order !== 'after cached latest') assert.equal(await latest, id(2));
+    assert.equal(failed, !!code);
+    now += 24999;
+    assert.equal(await codex.threadAsync(), id(2));
+    now++;
+    assert.equal(await codex.threadAsync(), id(2));
+  });
+}

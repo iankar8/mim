@@ -262,7 +262,12 @@ export async function listRecentSessionsAsync(agent,limit=8){
   let firstPass=true,retriedNarrower=false,previous;
   for(;;){
     const hit=_recentCache.get(ck);
-    if(hit&&Date.now()-hit.at<RECENT_TTL_MS&&hit.limit>=limit)return hit.items.slice(0,limit);
+    if(hit&&Date.now()-hit.at<RECENT_TTL_MS){
+      if(hit.limit>=limit)return hit.items.slice(0,limit);
+      // Follow latest must join the wider scan, even if it cannot be cached.
+      _recentCache.delete(ck);
+      previous??={limit};
+    }
     let scan=_recentInflight.get(ck);
     // Readers joining after a snapshot starts can share one later pass.
     // Earlier readers can finish without waiting for later arrivals.
@@ -289,16 +294,21 @@ export async function listRecentSessionsAsync(agent,limit=8){
     if(items&&scan.rootExhausted)return [];
     // A short list still covers the requested depth. Wider or invalidated
     // readers recheck the slot so only one starts the next scan.
-    if(!items||scan.limit<limit){previous=undefined;continue;}
+    if(!items){previous=undefined;continue;}
+    if(scan.limit<limit){
+      // Widening is a recheck too. Carry known misses, but read the index afresh.
+      previous={limit,failedLookups:scan.failedLookups};
+      continue;
+    }
     if(late&&scan.refresh){
       // A failed pass cannot supply titles. Count its recheck as the retry below.
-      previous=scan.incomplete?{limit:scan.limit,failedStats:scan.failedStats}:scan;
+      previous=scan.incomplete?{limit:scan.limit,failedLookups:scan.failedLookups}:scan;
       retriedNarrower=!!scan.incomplete;
       continue;
     }
-    // A latest-session lookup waiting on a failed, empty list can still
-    // share one lookup at its own depth, as it could before coalescing.
-    if(scan.incomplete&&!items.length&&scan.limit>limit&&!retriedNarrower){
+    // A latest-session lookup can recover an empty failure at its own depth.
+    // Once a directory recheck fails, a third scan could cache a false empty list.
+    if(scan.incomplete&&!items.length&&scan.limit>limit&&!retriedNarrower&&!scan.failedDirectoryRecheck){
       retriedNarrower=true;
       previous=undefined;
       continue;
@@ -319,19 +329,23 @@ async function scanRecentSessions(b,homeDir,scan,previous){
       try{return await fn(...args);}
       catch(e){
         const transient=['EIO','EAGAIN','EINTR','ESTALE','EBUSY','EMFILE','ENFILE'].includes(e?.code);
-        // A new stat failure on a late pass can hide the newest session.
+        // A new directory or metadata failure on a late pass can hide the newest session.
         // Spend the shared retry only on misses the previous pass didn't confirm.
-        const statFailure=fn===fsp.stat&&!transient;
-        let recheckStat=false;
-        if(previous&&statFailure){
+        const directory=fn===fsp.readdir||fn===rootEntries;
+        const lookupFailure=!transient&&(fn===fsp.stat||directory);
+        let retryLookup=false;
+        if(previous&&lookupFailure){
           const file=args[0];
-          recheckStat=!e?.code||previous.failedStats?.get(file)!==e.code;
-          // A consistently absent Antigravity log uses its directory timestamp.
-          const optional=b==='agy'&&e?.code==='ENOENT'&&file.endsWith('transcript.jsonl');
-          if(recheckStat||!optional)scan.incomplete=true;
+          retryLookup=!e?.code||previous.failedLookups?.get(file)!==e.code;
+          // Consistently missing roots and optional Antigravity logs keep their normal fallback.
+          const optional=e?.code==='ENOENT'&&(fn===rootEntries||(b==='agy'&&file.endsWith('transcript.jsonl')));
+          if(retryLookup||!optional)scan.incomplete=true;
         }
-        if((transient||recheckStat)&&!retried){retried=true;continue;}
-        if(statFailure)(scan.failedStats??=new Map()).set(args[0],e?.code);
+        if((transient||retryLookup)&&!retried){retried=true;continue;}
+        if(lookupFailure){
+          (scan.failedLookups??=new Map()).set(args[0],e?.code);
+          if(previous&&directory)scan.failedDirectoryRecheck=true;
+        }
         if(fn===rootEntries&&scan.shared&&attempt>=2&&transient){
           if(attempt<4)continue;
           scan.rootExhausted=true;
