@@ -4,10 +4,12 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
-import { ensureDeliveryAlertsTable, formatAlertMessage } from '../relay/cloud.mjs';
+import * as cloudHelpers from '../relay/cloud.mjs';
+const { ensureDeliveryAlertsTable, formatAlertMessage, findAckedCopy } = cloudHelpers;
 
 const read = (name) => readFileSync(new URL('../relay/' + name, import.meta.url), 'utf8');
 const schema = read('schema.sql'), worker = read('worker.js'), cloud = read('cloud.mjs');
+const migration = read('migrations/0002_messages_unwiped.sql');
 const index = schema.match(/CREATE INDEX IF NOT EXISTS idx_messages_unwiped [^;]+;/)?.[0];
 const WIPE = "UPDATE messages SET envelope=? WHERE acked=1 AND envelope<>''";
 const T = 1750000000;
@@ -21,7 +23,7 @@ function cleanupFor(sq, log) {
   const start = worker.indexOf('async function wakeAlertedHomes('), end = worker.indexOf('async function sha(', start);
   assert.ok(start >= 0 && end > start);
   const cleanup = runInNewContext(worker.slice(start, end) + '\ncleanup', {
-    now: () => T, ensureDeliveryAlertsTable, formatAlertMessage, sealWakeKey: async (e, k) => 'v1:' + k,
+    now: () => T, findAckedCopy, ensureDeliveryAlertsTable, formatAlertMessage, sealWakeKey: async (e, k) => 'v1:' + k,
     wakeAgent: async (...a) => { log.push(['wake', ...a.slice(1, 4)]); return 200; },
   });
   const DB = {
@@ -52,14 +54,18 @@ function fixture(steps, legacy) {
     const kind = i % 6, c = i % 7 === 0 ? T - 90000 : T - (i * 293) % 80000;
     const id = (kind === 5 ? 'm_fan' + Math.floor(i / 12) : (i % 25 === 0 ? 'cc_m_' : 'm_') + i) + ':h_' + (i % 4);
     const acked = kind <= 2 || (kind === 5 && Math.floor(i / 6) % 2) ? 1 : 0;
-    msg.run(id, 'ian', 'h_a', 'ian', 'codex', 'h_' + (i % 4), acked && i % legacy ? '' : cipher, c, kind === 4 ? T - 5 : T + 3600, acked);
+    msg.run(id, 'ian', 'h_a', 'ian', 'codex', 'h_' + (i % 4), acked && (!legacy || i % legacy) ? '' : cipher, c, kind === 4 ? T - 5 : T + 3600, acked);
   }
   for (let i = 0; i < 50; i++) sq.prepare('INSERT INTO rate VALUES(?,?,?)').run('u' + (i % 3), 'send', T - i * 7200);
   for (const step of steps) sq.exec(step);
   return sq;
 }
-// Deployment states: fresh schema, existing DB without stats, existing DB with stats plus the scoped ANALYZE the schema comment asks for.
-const states = { 'no stats': [[], [index]], 'stats, index, scoped ANALYZE': [['ANALYZE'], ['ANALYZE', index, 'ANALYZE idx_messages_unwiped']], 'index then ANALYZE': [['ANALYZE'], [index, 'ANALYZE']] };
+const states = {
+  'no stats': [[], [index]],
+  'migration without prior stats': [[], [migration]],
+  'migration after ANALYZE': [['ANALYZE'], ['ANALYZE', migration]],
+  'index then ANALYZE': [['ANALYZE'], [index, 'ANALYZE']],
+};
 
 const dump = (sq) => Object.fromEntries(['messages', 'delivery_alerts', 'rate', 'wakes', 'chan_msgs', 'wake_log']
   .map((t) => [t, sq.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all()]));
@@ -80,12 +86,43 @@ test('the index changes no other message plan in any deployment state and applie
   assert.ok(index);
   assert.ok(messageSql.includes(WIPE) && messageSql.length >= 15, `found ${messageSql.length} message statements`);
   for (const [name, [baseSteps, fixSteps]] of Object.entries(states)) {
-    const before = fixture(baseSteps, 200), after = fixture([...fixSteps, index], 200);
+    const before = fixture(baseSteps, 200), after = fixture([...fixSteps, fixSteps.includes(migration) ? migration : index], 200);
     for (const sql of messageSql) {
       if (sql === WIPE) continue;
       assert.equal(plan(after, sql), plan(before, sql), `${name}: ${sql}`);
     }
     before.close(); after.close();
+  }
+});
+
+test('a failed upgrade can roll back, and rerunning the migration repairs a CREATE-only install', () => {
+  // Model the transaction supplied by D1. Explicit transaction statements do not belong in the migration.
+  assert.equal(migration.replace(/^--.*$/gm, '').trim(), index + '\nANALYZE idx_messages_unwiped;');
+  const otherPlans = (sq) => messageSql.filter((sql) => sql !== WIPE).map((sql) => plan(sq, sql));
+  const stats = (sq) => sq.prepare("SELECT stat FROM sqlite_stat1 WHERE idx='idx_messages_unwiped'").get();
+  for (const legacy of [0, 200, 3]) {
+    const sq = fixture(['ANALYZE'], legacy);
+    const original = otherPlans(sq), originalWipe = plan(sq, WIPE), n = unwiped(sq);
+    sq.exec('BEGIN');
+    sq.exec(index);
+    sq.exec('ROLLBACK');
+    assert.equal(plan(sq, WIPE), originalWipe);
+    assert.deepEqual(otherPlans(sq), original);
+
+    // A manual CREATE without statistics can change the plan of the alert copy lookup.
+    sq.exec(index);
+    assert.equal(stats(sq), undefined);
+    for (let pass = 0; pass < 2; pass++) {
+      sq.exec(migration);
+      assert.equal(Number(stats(sq).stat.split(' ')[0]), n);
+      assert.match(plan(sq, WIPE), /SEARCH messages USING INDEX idx_messages_unwiped/);
+      assert.deepEqual(otherPlans(sq), original);
+    }
+    sq.exec('DROP INDEX idx_messages_unwiped');
+    assert.equal(plan(sq, WIPE), originalWipe);
+    assert.deepEqual(otherPlans(sq), original);
+    assert.equal(unwiped(sq), n);
+    sq.close();
   }
 });
 
@@ -105,7 +142,7 @@ test('cleanup() makes identical changes with and without the index, including th
       sq.prepare('INSERT OR IGNORE INTO messages(id,from_handle,from_home,to_handle,to_agent,to_home,envelope,created_at,expires_at,acked) VALUES(?,?,?,?,?,?,?,?,?,0)')
         .run('m_new:h_1', 'ian', 'h_a', 'ian', 'codex', 'h_1', 'cipher', T, T + 600);
       sq.prepare('UPDATE messages SET acked=1,envelope=? WHERE id=? AND to_home=?').run('', 'm_new:h_1', 'h_1');
-      if (steps.includes(index)) assert.equal(sq.prepare("SELECT count(*) n FROM messages INDEXED BY idx_messages_unwiped WHERE acked=1 AND envelope<>''").get().n, 0);
+      if (steps.includes(index) || steps.includes(migration)) assert.equal(sq.prepare("SELECT count(*) n FROM messages INDEXED BY idx_messages_unwiped WHERE acked=1 AND envelope<>''").get().n, 0);
       sq.exec("UPDATE messages SET envelope='legacy-cipher' WHERE id='m_new:h_1'");
       log.length = 0;
       await run();
