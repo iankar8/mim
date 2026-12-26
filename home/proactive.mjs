@@ -151,6 +151,8 @@ export function createNoticeGate({
     if(inQuietHours(cur,quietHours))return {flushed:0,reason:'quiet_hours'};
     let idle=null;
     try{idle=await getIdleSeconds();}catch{idle=null;}
+    // Another notice or tick may have flushed this queue while we waited.
+    if(!queued.length)return {flushed:0};
     if(typeof idle==='number'&&idle>awayThresholdS)return {flushed:0,reason:'still_away'};
     const batch=queued.splice(0,queued.length);
     seenIds.clear();

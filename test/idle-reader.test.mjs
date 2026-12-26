@@ -60,6 +60,24 @@ test('10 concurrent notifications share one narrow ioreg spawn, even with a foll
   assert.deepEqual(seen, [['-r', '-c', 'IOHIDSystem', '-d', '1']]);
 });
 
+test('simultaneous notices on return flush the away backlog just once', async () => {
+  const shown = [];
+  let idle = 1900;
+  const gate = createNoticeGate({
+    emitNotice: (id, title) => shown.push(title),
+    getIdleSeconds: async () => idle,
+    quietHours: 'off',
+  });
+  await gate.notify('a', 'First');
+  await gate.notify('b', 'Second');
+  idle = 0;
+  await Promise.all(Array.from({ length: 100 }, (_, i) => gate.notify(String(i), 'Update')));
+  assert.equal(gate.queuedCount(), 0);
+  assert.equal(shown.length, 101);
+  assert.equal(shown[0], 'While you were away (2)');
+  assert.ok(shown.slice(1).every(title => title === 'Update'));
+});
+
 test('a return to the keyboard invalidates idle eligibility even during a notice or another probe', { skip: !darwin }, async () => {
   seen.length = 0;
   idleSeconds = 1900;
