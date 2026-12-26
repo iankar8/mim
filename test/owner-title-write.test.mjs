@@ -72,6 +72,13 @@ test('owner task titles are saved together before ACK and retried intact after a
       rename(from,to);
       fs.appendFileSync('writes','x');
     };
+    // Observe issue order in the client, independent of which socket the server reads first.
+    const http = require('node:http'), end = http.ClientRequest.prototype.end;
+    http.ClientRequest.prototype.end = function(...args) {
+      if (this.path==='/v2/task/list') fs.appendFileSync('request-order','L');
+      if (this.path==='/v2/ack') fs.appendFileSync('request-order','A');
+      return end.apply(this,args);
+    };
     require('node:module').syncBuiltinESMExports();
   `);
   const writes = () => readFileSync(join(dir,'writes'),'utf8').length;
@@ -174,11 +181,16 @@ test('owner task titles are saved together before ACK and retried intact after a
     const before = snapshots.length, replacements = writes();
     const receipt = signed(first+'-r',{receipt:'delivered',for:'old'});
     const tasks = [task(first+'-a',a,'A '+first),task(first+'-b',b,'B '+first)];
+    writeFileSync(join(dir,'request-order'),'');
     page = first==='receipt' ? [receipt,...tasks] : [tasks[0],receipt,tasks[1]];
     await until('mixed '+first, () => page.every(row => acked.has(row.id)));
     expected[a]='A '+first; expected[b]='B '+first;
     assert.equal(writes(),replacements+1);
     assert.equal(snapshots.length-before,postsForThree);
+    // Only an earlier receipt can start an unbatched ACK before the list.
+    const earlier = first==='receipt' && postsForThree===3 ? 1 : 0;
+    assert.equal(readFileSync(join(dir,'request-order'),'utf8'),
+      'A'.repeat(earlier)+'L'+'A'.repeat(postsForThree-earlier));
     for (const snap of snapshots.slice(before)) {
       if (tasks.some(row=>snap.ids.includes(row.id))) assert.deepEqual(JSON.parse(snap.titles),expected);
     }

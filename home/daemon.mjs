@@ -153,7 +153,7 @@ async function refreshFriends(){if(!sec?.account_token)return;try{const r=await 
 const seenReq=new Set();
 let taskRead=0,appliedTaskRead=0;
 async function readOwnerTaskList(read,batch){
-  const primary=new AbortController(),backup=new AbortController();
+  const primary=batch.primary,backup=new AbortController();
   let timer,socketTimer,primaryWaiting,standbyWaiting,retryable=true;
   async function get(ms,controller,standby=false){
     const token=home.st.home_token;
@@ -198,7 +198,7 @@ async function readOwnerTaskList(read,batch){
       },batch.shared?10000:0);
       if(!retryable||read!==taskRead)return await first;
     }catch{
-      if(!retryable||read!==taskRead)return;
+      if(!retryable||batch.failed||read!==taskRead)return;
       return await get(10000,backup);
     }
     // Keep a slow original viable for at most one normal inbox interval.
@@ -214,7 +214,7 @@ async function refreshTasks(batch){
   const read=++taskRead;
   try{
     const r=batch?await readOwnerTaskList(read,batch):await home.api('/v2/task/list');
-    if(!r||read<appliedTaskRead)return; // A newer snapshot already reached the tray.
+    if(!r||batch?.failed||read<appliedTaskRead)return; // A newer snapshot already reached the tray.
     status.working=mapWithTitles(r.tasks.filter(t=>t.state==='claimed'),(t,title)=>({agent:t.claimed_by,task:title,until:t.lease_until}));
     appliedTaskRead=read;
     pushEvt('tasks',{});
@@ -222,10 +222,12 @@ async function refreshTasks(batch){
 }
 // poll dispatches the page synchronously. Only verified owner tasks reach
 // this queue. Keep duplicate deliveries busy until the atomic save finishes.
+let ownerRead;
 const ownerTasks=[];
 function flushOwnerTasks(){
   if(!ownerTasks.length)return;
-  const batch=ownerTasks.splice(0);
+  const batch=ownerTasks.splice(0),read=ownerRead;
+  ownerRead=undefined;
   try{
     let titles;
     try{titles=JSON.parse(readFileSync(P('task-titles.json'),'utf8'));}
@@ -235,13 +237,13 @@ function flushOwnerTasks(){
     save('task-titles.json',titles);
   }catch{
     // Leave the whole batch on the relay. Never replace an unreadable file.
+    read.failed=true;
+    read.primary.abort();
     status.last_error='Could not save owner task titles';
     return;
   }finally{
     for(const {m} of batch)busy.delete(m.id);
   }
-  // Start the list before owner ACKs. Shared reads get an earlier standby.
-  void refreshTasks({shared:batch.length>1});
   for(const {m,meta,id} of batch){
     log({...meta,outcome:'owner_todo_received',task_id:id});
     done(m);
@@ -343,8 +345,12 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
     return done(m);}
   if(m.body?.task&&m.to.agent==='me'){const t=m.body.task;if(!own||!/^t_[a-z0-9]{8,40}$/.test(t?.id||'')){log({...meta,outcome:'task_rejected'});return done(m);}
     const title=String(t.title||'').slice(0,200);
-    // Direct retries outside poll still need to flush.
-    if(!ownerTasks.length)queueMicrotask(flushOwnerTasks);
+    if(!ownerRead){
+      // Reserve the list request before competing ACKs. A failed save cancels it.
+      ownerRead={shared:false,primary:new AbortController()};
+      queueMicrotask(flushOwnerTasks);
+      void refreshTasks(ownerRead);
+    }else ownerRead.shared=true;
     busy.add(m.id);
     ownerTasks.push({m,meta,id:t.id,title});
     return;}
