@@ -81,7 +81,20 @@ async function contextHome(a={}){
 // No local home (on-demand computers like Grok's VM, or the home is stopped): do the same thing in-process with one-shot calls.
 const probe=async()=>{try{const {port,tok}=readApiInfo();const r=await httpFetch(`http://127.0.0.1:${port}/api/status`,{headers:{'x-aim-token':tok},signal:AbortSignal.timeout(2000)});return r.status<500;}catch{return false;}};
 // A home that is installed here but not answering is usually mid-restart: wait for it (up to ~25 s) rather than racing it with a one-shot call.
-const homeUp=async()=>{if(await probe())return true;if(!(await fsp.access(path.join(DIR,'api.json')).then(()=>true,()=>false)))return false;for(let i=0;i<12;i++){await new Promise(r=>setTimeout(r,2000));if(await probe())return true;}return false;};
+const homeUp=async()=>{
+  const start=performance.now();
+  if(await probe())return true;
+  if(!(await fsp.access(path.join(DIR,'api.json')).then(()=>true,()=>false)))return false;
+  // Split just the first 2 s wait on a quick failure. Keep the full 24 s
+  // restart guard and avoid extra retries if the home is already slow.
+  const quick=150;
+  const delays=performance.now()-start<quick?[quick,2000-quick]:[2000];
+  for(const ms of [...delays,...Array(11).fill(2000)]){
+    await new Promise(r=>setTimeout(r,ms));
+    if(await probe())return true;
+  }
+  return false;
+};
 async function viaOnce(n,a={}){const {runOnce}=await import('./once-core.mjs'),o={ns:KEY,agent:AGENT,dir:DIR},r=(c,x)=>runOnce(c,x,o).then(v=>{delete v.code;return {via:'once',...v};});
   if(n==='aim_projects'){const P=await import('./projects.mjs');return {ok:true,via:'disk',projects:P.listProjects(DIR,{status:a.status||'active',parent:a.parent||null,includeLocalOnly:true})};}
   if(n==='aim_project_read'){const P=await import('./projects.mjs');try{return {ok:true,via:'disk',...await P.readProject(DIR,a.slug,{includeParent:a.include_parent!==false,includeChildren:a.include_children!==false,includeHistory:!!a.include_history,includeLocalOnly:true})};}catch(e){return {error:String(e.message||e)};}}
