@@ -4,6 +4,7 @@ import { Send } from 'lucide-react';
 import { Button } from '@/components/kit/button';
 import { ago, api, apiFailed, supportLabel, token } from '../types';
 import type { St } from '../types';
+import { createRefresher } from '../refresh';
 import { SelectMenu } from './SelectMenu';
 
 // "Message Ian": the one built-in contact. Text only, one thread. Replies arrive as plain text and never reach an agent.
@@ -19,20 +20,34 @@ export function SupportView({ s, setMsg }: { s: St; setMsg: (m: string) => void 
   const [busy, setBusy] = useState(false);
   const box = useRef<HTMLDivElement>(null);
 
-  async function load() {
-    const r = await api<SupportState>('/api/support');
-    if (r.http === 200 && !r.error) setData(r as unknown as SupportState);
-  }
+  const [support] = useState(() => createRefresher<SupportState>({
+    load: async (signal) => {
+      const r = await api<SupportState>('/api/support', undefined, { signal });
+      return r.http === 200 && !r.error && Array.isArray(r.messages) ? r : undefined;
+    },
+    apply: setData,
+  }));
   useEffect(() => {
-    void load();
-    const t = setInterval(() => void load(), 30000);
+    support.open();
+    void support.run();
+    const t = setInterval(support.poll, 30000);
     let es: EventSource | null = null;
     try {
       es = new EventSource('/api/stream?t=' + encodeURIComponent(token));
-      es.addEventListener('chat', () => void load());
+      es.addEventListener('chat', support.invalidate);
+      let disconnected = false;
+      es.addEventListener('error', () => { disconnected = true; });
+      es.addEventListener('open', () => {
+        if (disconnected) support.invalidate();
+        disconnected = false;
+      });
     } catch {}
-    return () => { clearInterval(t); es?.close(); };
-  }, []);
+    return () => {
+      clearInterval(t);
+      es?.close();
+      support.close();
+    };
+  }, [support]);
   useEffect(() => { const b = box.current; if (b) b.scrollTop = b.scrollHeight; }, [data?.messages?.length]);
 
   const me = '@' + s.handle + '/me';
@@ -48,7 +63,7 @@ export function SupportView({ s, setMsg }: { s: St; setMsg: (m: string) => void 
       const r = await api('/api/support/send', { text, include_context: withContext, ...(isSupport ? { to: replyTo } : {}) });
       if (apiFailed(r)) { setMsg(String(r.error ?? 'Could not send message.')); return; }
       setText(''); setWithContext(false); setMsg(isSupport ? `Sent to @${replyTo}.` : 'Sent. Ian usually replies within a day.');
-      void load();
+      void support.run();
     } finally {
       setBusy(false);
     }
