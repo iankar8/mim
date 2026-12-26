@@ -63,6 +63,8 @@ export class Home{
       // A cache hit skips network I/O. Let the daemon service other work between opens.
       if(cached)await yieldToEventLoop();
       let h=cached&&performance.now()<cached.until&&verifiedHome(cached.id,m);
+      // A slow certificate check can cross the deadline before the envelope opens.
+      if(h&&performance.now()>=cached.until)h=null;
       if(!h){
         identities.delete(m.from_handle);
         const id=await this.api('/v2/identity/'+m.from_handle);
@@ -71,7 +73,8 @@ export class Home{
         // Skip one-off senders and retain only homes represented in this page.
         if(!last){
           const homes=id.homes.filter(x=>inboxHomes.has(x?.home_id));
-          identities.set(m.from_handle,{id:{identity_key:id.identity_key,homes},until:performance.now()+1000});
+          // Limit reuse to a short burst. Hits must not extend this revocation window.
+          identities.set(m.from_handle,{id:{identity_key:id.identity_key,homes},until:performance.now()+200});
         }
       }
       const p=A.open(this.st.device,m.envelope,h.cert.payload.sign_key);if(p.from.handle!==m.from_handle||p.from.home!==m.from_home||p.to.agent!==m.to_agent||p.to.handle!==this.st.handle)throw new Error('routing mismatch');
