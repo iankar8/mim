@@ -1025,17 +1025,33 @@ async function refreshTasks() {
 async function pollInbox() {
   if (!state?.webHome?.home_token || document.hidden) return;
   try {
-    const id = await api('/v2/identity/' + encodeURIComponent(state.handle));
+    const account = state, home = account.webHome;
+    const current = () => state === account && state.webHome === home;
+    const id = await api('/v2/identity/' + encodeURIComponent(account.handle));
+    // Keep the directory first. Reading the inbox also consumes delivery alerts.
+    if (!current() || !Array.isArray(id?.homes) || id.homes.some(h => typeof h?.home_id !== 'string')) return;
+    const listedAt = Math.floor(Date.now() / 1000);
+    const box = await api('/v2/inbox', undefined, home.home_token);
+    if (!current() || !Array.isArray(box?.messages) || !box.messages.length) return;
+    if (box.messages.some(m => typeof m?.id !== 'string')) return;
+
     const homesById = new Map();
-    for (const h of id.homes || []) {
-      if (C.checkCert(state.identity.pub, state.handle, h.cert)) homesById.set(h.home_id, h.cert);
+    for (const h of id.homes) {
+      const now = Math.floor(Date.now() / 1000);
+      const valid = C.checkCert(account.identity.pub, account.handle, h.cert, now);
+      // If a sender's validity changed during the wait, retry with a fresh
+      // directory next poll before opening or acknowledging anything.
+      const crossed = t => (t > listedAt) !== (t > now);
+      const p = h.cert?.payload;
+      if (p && (crossed(p.not_before) || crossed(p.expires_at)) &&
+          box.messages.some(m => m.from_home === h.home_id)) return;
+      if (valid) homesById.set(h.home_id, h.cert);
     }
-    const box = await api('/v2/inbox', undefined, state.webHome.home_token);
     const ackIds = [];
     let changed = false;
     state.messages = state.messages || [];
     state.taskMeta = state.taskMeta || {};
-    for (const m of box.messages || []) {
+    for (const m of box.messages) {
       ackIds.push(m.id);
       const cert = homesById.get(m.from_home);
       if (!cert) continue;
@@ -1072,8 +1088,8 @@ async function pollInbox() {
         changed = true;
       } catch {}
     }
-    if (ackIds.length) await api('/v2/ack', { ids: ackIds }, state.webHome.home_token).catch(() => {});
-    if (changed) {
+    if (ackIds.length) await api('/v2/ack', { ids: ackIds }, home.home_token).catch(() => {});
+    if (changed && current()) {
       state.messages = state.messages.slice(-100);
       saveState();
       renderFeed();
