@@ -659,9 +659,17 @@ async function poll(){if(polling)return;polling=true;try{const {messages=[],reje
 // --- live connection with reconnect ---------------------------------------
 let reconnectTimer=null;
 function scheduleReconnect(){if(reconnectTimer)return;reconnectTimer=setTimeout(()=>{reconnectTimer=null;connect();},5000);}
+// A live wake that lands mid-poll is owed ONE follow-up read (dropping it left the new message for the 30 s poll).
+// Only after a clean poll (failures, timeouts and deferrals keep their backoff), and after acks already in flight land (max 3 s) so the relay page can advance.
+let wakeOwed=false;const acksInFlight=new Set();
+async function wakePoll(){if(wakeOwed)return;if(!polling)return poll();wakeOwed=true;const before=status.last_poll;
+  try{while(polling)await new Promise(r=>setTimeout(r,50));if(status.last_poll===before||status.last_error)return;
+    if(acksInFlight.size)await new Promise(r=>{const t=setTimeout(r,3000);Promise.allSettled([...acksInFlight]).then(()=>{clearTimeout(t);r();});});}
+  finally{wakeOwed=false;}
+  return poll();}
 function connect(){let ws;try{ws=connectWs(RELAY.replace(/^http/,'ws')+'/v2/live',{headers:{authorization:'Bearer '+home.st.home_token}});}catch(e){return scheduleReconnect();}
   const onDown=()=>{if(status.connected)log({outcome:'disconnected'});status.connected=false;scheduleReconnect();};
-  ws.onopen=()=>{status.connected=true;poll();};ws.onmessage=()=>poll();ws.onclose=ws.onerror=onDown;}
+  ws.onopen=()=>{status.connected=true;poll();};ws.onmessage=()=>wakePoll();ws.onclose=ws.onerror=onDown;}
 // --- certificate renewal (24h certs, renew every 6h) ----------------------
 async function renew(){if(!sec.identity)return;try{await Home.renewAll({relay:RELAY,accountToken:sec.account_token,identity:sec.identity,handle:sec.handle,fetchImpl:httpFetch,agentsFor:{[sec.home.home_id]:Object.keys(adapters)}});status.cert_renewed=Date.now();}catch(e){status.last_error='renew: '+e.message;}}
 // --- local API for the menu bar app ---------------------------------------
@@ -1565,6 +1573,7 @@ harness=createHarness({
 });
 fsp.readdir(P('outbox-files')).then(async files=>{const cut=Date.now()-864e5;for(const f of files){const fp=path.join(P('outbox-files'),f);try{if((await fsp.stat(fp)).mtimeMs<cut)await fsp.rm(fp,{force:true});}catch{}}}).catch(()=>{});setTimeout(()=>refreshCodexThreadStatsBg(true),5000).unref();{let last=Date.now();setInterval(()=>{const now=Date.now(),lag=now-last-1000;last=now;if(lag>3000)log({outcome:'event_loop_stall',ms:lag});},1000).unref();}serve();connect();renew();canaries();phone=phoneChannel({relay:RELAY,store:{get:()=>getSecret(KEY+'_phone'),set:v=>setSecret(KEY+'_phone',v),del:()=>delSecret(KEY+'_phone')},getHome:()=>home,held:()=>status.held,decide,onCommand:handlePhoneCommand,getSnapshot:()=>harness.getSnapshot(),connectWs,log,every:+(process.env.AIM_PHONE_EVERY_MS||4000)});
 setInterval(poll,+(process.env.AIM_POLL_MS||30000));
+{const ack=home.ack.bind(home);home.ack=ids=>{const p=ack(ids);acksInFlight.add(p);p.finally(()=>acksInFlight.delete(p)).catch(()=>{});return p;};} // every ack goes through here (wakePoll waits on these)
 // Watchdog: a home that cannot complete a relay check-in for WATCHDOG_S exits so its supervisor restarts it.
 // Grant a 60s grace window after macOS sleep/wake wall-clock jumps so waking laptops don't kill & wipe daemon state.
 const WD=+(process.env.AIM_WATCHDOG_S||150)*1000,bootAt=Date.now();
