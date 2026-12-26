@@ -15,15 +15,15 @@ const author = crypto.newDevice();
 const device = crypto.newDevice();
 const handle = 'fixture';
 const start = 1800000000;
-const sign = (id, at = start) => ({
+const sign = (id, at = start, sender = author) => ({
   home_id: id,
   cert: crypto.certify(identity, {
-    handle, home_id: id, agents: ['agent'], sign_key: author.sign_pub, box_key: author.box_pub,
+    handle, home_id: id, agents: ['agent'], sign_key: sender.sign_pub, box_key: sender.box_pub,
   }, 60, at),
 });
 const homes = [sign('one'), sign('two')];
-const message = (id, body) => ({
-  id, from_home: 'one', envelope: crypto.seal(author, {handle, home: 'one', agent: 'agent'},
+const message = (id, body, home = 'one', sender = author) => ({
+  id, from_home: home, envelope: crypto.seal(sender, {handle, home, agent: 'agent'},
     {handle, agent: 'me'}, device.box_pub, body),
 });
 const item = message('m1', {text: 'Hello'});
@@ -67,7 +67,7 @@ test('hidden and signed-out pages stay idle; empty polls keep relay order withou
     checks: [], opened: 0, acks: [], saves: 0, renders: 0});
 });
 
-test('each nonempty poll checks every home and handles text, tasks, reactions, receipts and replay', async () => {
+test('each poll rechecks the sender once for text, tasks, reactions, receipts and replay', async () => {
   const p = page();
   const messages = [item, message('m2', {task: {id: 'task', title: 'A'}}),
     message('m3', {reaction: {for: item.id, emoji: 'ok'}}), message('m4', {receipt: {}})];
@@ -76,7 +76,7 @@ test('each nonempty poll checks every home and handles text, tasks, reactions, r
   await p.poll();
   p.relay.ack = () => ({});
   await p.poll();
-  assert.deepEqual(p.log.checks, ['one', 'two', 'one', 'two']);
+  assert.deepEqual(p.log.checks, ['one', 'one']);
   assert.equal(p.log.opened, 8);
   assert.deepEqual(p.log.acks, [messages.map(m => m.id), messages.map(m => m.id)]);
   assert.equal(p.session.messages.length, 1);
@@ -85,6 +85,56 @@ test('each nonempty poll checks every home and handles text, tasks, reactions, r
   assert.equal(p.session.taskMeta.task.title, 'A');
   assert.equal(p.log.saves, 2);
   assert.equal(p.log.renders, 2);
+});
+
+test('mixed senders use every matching roster entry in order and the last valid key', async () => {
+  const p = page();
+  const next = crypto.newDevice();
+  const rotated = sign('one', start, next);
+  const invalid = {...homes[0], cert: {...homes[0].cert, sig: 'bad'}};
+  p.relay.roster = () => ({homes: [homes[0], sign('unused'), homes[1], rotated, invalid]});
+  const messages = [message('m2', {text: 'Second'}, 'two'), item,
+    message('m3', {text: 'New key'}, 'one', next), {...item, id: 'unknown', from_home: 'absent'},
+    {...item, id: 'missing', from_home: null}];
+  p.relay.inbox = () => ({messages});
+  await p.poll();
+  assert.deepEqual(p.log.checks, ['one', 'two', 'one', 'one']);
+  assert.equal(p.log.opened, 3);
+  assert.deepEqual(p.log.acks, [messages.map(m => m.id)]);
+  assert.deepEqual(p.session.messages.map(m => m.id), ['m2', 'm3']);
+
+  p.relay.roster = () => ({homes: [invalid, ...homes]});
+  p.relay.inbox = () => ({messages: [item]});
+  await p.poll();
+  assert.deepEqual(p.log.checks, ['one', 'two', 'one', 'one', 'one', 'one']);
+  assert.deepEqual(p.session.messages.map(m => m.id), ['m2', 'm3', 'm1']);
+});
+
+test('unknown and missing senders keep the existing rejection and acknowledgement policy', async () => {
+  const p = page();
+  p.relay.inbox = () => ({messages: [{id: 'unknown', from_home: 'absent'}, {id: 'missing'}]});
+  await p.poll();
+  assert.deepEqual(p.log.checks, []);
+  assert.equal(p.log.opened, 0);
+  assert.deepEqual(p.log.acks, [['unknown', 'missing']]);
+  assert.equal(p.log.saves, 0);
+
+  const broken = page();
+  broken.session.identity = null;
+  broken.relay.inbox = p.relay.inbox;
+  await broken.poll();
+  assert.deepEqual(broken.log.acks, []);
+});
+
+test('an unreadable timestamp on an unrelated home still leaves the inbox pending', async () => {
+  const p = page();
+  const cert = sign('two', start + 61).cert;
+  cert.payload.expires_at = {toString: null};
+  p.relay.roster = () => ({homes: [homes[0], {home_id: 'two', cert}]});
+  p.relay.inbox = () => { p.relay.now = start + 1; return {messages: [item]}; };
+  await p.poll();
+  assert.equal(p.log.opened, 0);
+  assert.deepEqual(p.log.acks, []);
 });
 
 test('unavailable or malformed responses do not cause an acknowledgement and the next poll recovers', async () => {
@@ -148,7 +198,7 @@ test('unrelated certificate expiry does not block a valid sender', async () => {
   p.relay.roster = () => ({homes: [sign('one', start + 10), sign('two')]});
   p.relay.inbox = () => { p.relay.now = start + 60; return {messages: [item]}; };
   await p.poll();
-  assert.deepEqual(p.log.checks, ['one', 'two']);
+  assert.deepEqual(p.log.checks, ['one']);
   assert.deepEqual(p.log.acks, [['m1']]);
   assert.equal(p.session.messages[0].text, 'Hello');
 });
