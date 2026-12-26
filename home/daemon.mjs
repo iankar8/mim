@@ -674,6 +674,25 @@ async function readJson(req,maxBytes=65536){
   try{const parsed=JSON.parse(raw);return parsed&&typeof parsed==='object'&&!Array.isArray(parsed)?parsed:{};}
   catch{const e=new Error('invalid json');e.status=400;throw e;}
 }
+// Queued HTTP/1.1 responses do not own the socket yet. Share one close listener per pipeline.
+const queuedWaits=new WeakMap();
+function watchQueuedWait(socket,cancel){
+  let group=queuedWaits.get(socket);
+  if(!group){
+    const callbacks=new Set();
+    const close=()=>{for(const stop of callbacks)stop();};
+    group={callbacks,close};
+    queuedWaits.set(socket,group);
+    socket.once('close',close);
+  }
+  group.callbacks.add(cancel);
+  return ()=>{
+    if(group.callbacks.delete(cancel)&&group.callbacks.size===0){
+      socket.off('close',group.close);
+      queuedWaits.delete(socket);
+    }
+  };
+}
 // --- cached status metadata (avoids sync disk reads on every /api/status or /api/tray poll) ---
 let _statusMeta={at:0,val:null},_codexThreadStats={at:0,val:null,inflight:false};
 const STATUS_META_TTL_MS=30000,THREAD_STATS_TTL_MS=30000;
@@ -1390,19 +1409,20 @@ function serve(){http.createServer(async(req,res)=>{
     if(pending(agent))return send(200,{ready:true});
     const ms=Math.min(Math.max(+timeout_s||30,1),300)*1000;
     const ready=await new Promise(resolve=>{
-      // req closes on a fully read POST. A queued HTTP/1.1 response may not have its socket yet.
-      const connection=res.socket?res:socket;
+      let unwatch;
       const finish=value=>{
         clearTimeout(timer);
         bus.off('arrive',arrive);
-        connection.off('close',cancel);
+        if(unwatch)unwatch();else res.off('close',cancel);
         resolve(value);
       };
       const arrive=name=>{if(name===agent)finish(true);};
       const cancel=()=>finish();
       const timer=setTimeout(()=>finish(false),ms);
       bus.on('arrive',arrive);
-      connection.once('close',cancel);
+      // req closes on a fully read POST, even while its response is healthy.
+      if(res.socket)res.once('close',cancel);
+      else unwatch=watchQueuedWait(socket,cancel);
       if(disconnected())cancel();
     });
     if(ready!==undefined&&!disconnected())return send(200,{ready});

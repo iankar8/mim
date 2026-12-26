@@ -21,9 +21,11 @@ if (process.env.MIM_WAIT_PROBE === '1') {
     return timer;
   };
   global.clearTimeout = timer => { timers.delete(timer); clear(timer); };
-  let requests = 0, late = 0;
+  let requests = 0, late = 0, warnings = 0, pipeline;
+  process.on('warning', warning => { if (warning.name === 'MaxListenersExceededWarning') warnings++; });
   subscribe('http.server.request.start', ({request, response, socket}) => {
     if (request.url !== '/api/wait') return;
+    if (request.headers['x-test-pipeline']) pipeline = socket;
     requests++;
     const end = response.end;
     response.end = function(...args) {
@@ -40,7 +42,8 @@ if (process.env.MIM_WAIT_PROBE === '1') {
   });
   process.on('message', agent => {
     if (agent) bus.emit('arrive', agent);
-    setImmediate(() => process.send({requests, late, listeners:bus.listenerCount('arrive'), timers:timers.size}));
+    setImmediate(() => process.send({requests, late, listeners:bus.listenerCount('arrive'), timers:timers.size,
+      warnings, closeListeners:pipeline?.listenerCount('close')}));
   });
 } else test('POST /api/wait releases disconnected callers and preserves healthy waits', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'mim-wait-'));
@@ -107,14 +110,39 @@ if (process.env.MIM_WAIT_PROBE === '1') {
   }
   assert.equal((await probe()).listeners, 0);
 
+  // Watch the same keep-alive connection with one active response, a full pipeline and then one again.
+  const raw = 'POST /api/wait HTTP/1.1\r\nHost: 127.0.0.1:'+port+
+    '\r\nx-aim-token: local\r\nx-test-pipeline: 1\r\nContent-Length: '+body.length+'\r\n\r\n'+body;
+  const pipeline = connect(port, '127.0.0.1');
+  t.after(() => pipeline.destroy());
+  await once(pipeline, 'connect');
+  let data = '';
+  pipeline.on('data', chunk => { data += chunk; });
+  pipeline.write(raw);
+  await until(async () => (await probe()).listeners === 1);
+  const single = await probe();
+  pipeline.write(raw.repeat(63));
+  await until(async () => (await probe()).listeners === 64);
+  const queued = await probe();
+  assert.equal(queued.closeListeners, single.closeListeners+1);
+  assert.equal(queued.warnings, 0);
+  await probe('bench');
+  await until(() => data.split('{"ready":true}').length-1 === 64);
+  pipeline.write(raw);
+  await until(async () => (await probe()).listeners === 1);
+  assert.equal((await probe()).closeListeners, single.closeListeners);
+  pipeline.write(raw.repeat(63));
+  await until(async () => (await probe()).listeners === 64);
+  pipeline.destroy();
+  await until(async () => (await probe()).listeners === 0);
+  assert.equal((await probe()).timers, 0);
+
   const live = post().then(r => r.json());
   await Promise.race([
     until(async () => (await probe()).listeners === 1),
     live.then(value => assert.fail('unexpected early answer '+JSON.stringify(value)))
   ]);
   // Disconnect in the body, then disconnect one active and one queued HTTP/1.1 response.
-  const raw = 'POST /api/wait HTTP/1.1\r\nHost: 127.0.0.1:'+port+
-    '\r\nx-aim-token: local\r\nContent-Length: '+body.length+'\r\n\r\n'+body;
   for (const partial of [true,false]) {
     const before = await probe();
     const socket = connect(port, '127.0.0.1');
@@ -144,4 +172,5 @@ if (process.env.MIM_WAIT_PROBE === '1') {
   assert.equal(done.listeners, 0);
   assert.equal(done.timers, 0);
   assert.equal(done.late, 0);
+  assert.equal(done.warnings, 0);
 });
