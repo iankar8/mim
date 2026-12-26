@@ -87,8 +87,6 @@ export async function ensureDeliveryAlertsTable(db) {
     )`
   ).run();
   await db.prepare('ALTER TABLE delivery_alerts ADD COLUMN message TEXT').run().catch(() => {});
-  // Inbox polls seek both OR arms of pullDeliveryAlerts instead of scanning; best effort so a failed build keeps today's scan.
-  await db.prepare('CREATE INDEX IF NOT EXISTS idx_delivery_alerts_pull ON delivery_alerts(to_home,acked,handle)').run().catch(() => {});
   if (db && typeof db === 'object') alertsReadyDbs.add(db);
 }
 
@@ -117,8 +115,12 @@ export function certWarning(certOrJson, t = Math.floor(Date.now() / 1000)) {
 
 export async function pullDeliveryAlerts(db, handle, homeId) {
   await ensureDeliveryAlertsTable(db);
+  // Match the pending-only index in both OR branches. The same query works before
+  // the offline migration and after rollback. Break timestamp ties in insertion order.
   const { results } = await db.prepare(
-    'SELECT id,kind,msg_id,task_id,to_agent,age_s,created_at,message FROM delivery_alerts WHERE acked=0 AND (to_home=? OR (to_home IS NULL AND handle=?)) ORDER BY created_at,rowid LIMIT 20'
+    `SELECT id,kind,msg_id,task_id,to_agent,age_s,created_at,message FROM delivery_alerts
+     WHERE (acked IS 0 AND to_home=?) OR (acked IS 0 AND to_home IS NULL AND handle=?)
+     ORDER BY created_at,rowid LIMIT 20`
   ).bind(homeId, handle).all();
   if (results.length) {
     await db.batch(results.map((r) => db.prepare('UPDATE delivery_alerts SET acked=1 WHERE id=?').bind(r.id)));

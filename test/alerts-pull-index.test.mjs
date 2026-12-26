@@ -3,18 +3,21 @@
 // (home-targeted and handle-wide) instead of scanning the table, and return exactly what the old full scan returned:
 // created_at order, ties in insertion (rowid) order, the same 20 rows when a page boundary splits a tie group.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ensureDeliveryAlertsTable, pullDeliveryAlerts } from '../relay/cloud.mjs';
 
-function d1(sq, seen = [], failIndex = false) {
+const migration = readFileSync(new URL('../relay/migrations/0001_delivery_alerts_pending.sql', import.meta.url), 'utf8');
+const rollback = 'DROP INDEX IF EXISTS idx_delivery_alerts_pending';
+
+function d1(sq, seen = []) {
   const wrap = (sql, binds = []) => ({
     bind: (...b) => wrap(sql, b),
     first: async () => (seen.push(sql), sq.prepare(sql).get(...binds) ?? null),
     all: async () => (seen.push(sql), { results: sq.prepare(sql).all(...binds).map((r) => ({ ...r })) }),
     run: async () => {
       seen.push(sql);
-      if (failIndex && /^CREATE INDEX/.test(sql)) throw new Error('D1_ERROR: simulated index build failure');
       return { meta: { changes: sq.prepare(sql).run(...binds).changes } };
     },
     _exec: () => sq.prepare(sql).run(...binds),
@@ -24,7 +27,7 @@ function d1(sq, seen = [], failIndex = false) {
 
 const legacyTable = `CREATE TABLE delivery_alerts(id TEXT PRIMARY KEY, handle TEXT NOT NULL, to_home TEXT, kind TEXT NOT NULL, msg_id TEXT, task_id TEXT, to_agent TEXT, age_s INTEGER, created_at INTEGER NOT NULL, acked INTEGER NOT NULL DEFAULT 0, message TEXT)`;
 // The pre-index query, run on an index-free copy: the oracle for "same rows, same order as before".
-const oldQuery = 'SELECT id FROM delivery_alerts WHERE acked=0 AND (to_home=? OR (to_home IS NULL AND handle=?)) ORDER BY created_at LIMIT 20';
+const oldQuery = 'SELECT id,kind,msg_id,task_id,to_agent,age_s,created_at,message FROM delivery_alerts WHERE acked=0 AND (to_home=? OR (to_home IS NULL AND handle=?)) ORDER BY created_at LIMIT 20';
 
 function seed(sq) {
   const put = sq.prepare('INSERT INTO delivery_alerts(id,handle,to_home,kind,created_at,acked) VALUES(?,?,?,?,?,?)');
@@ -49,6 +52,22 @@ function seed(sq) {
 
 const planOf = (sq, sql) => sq.prepare('EXPLAIN QUERY PLAN ' + sql).all('h1', 'ann').map((r) => r.detail).join(' | ');
 
+test('a first poll before migration creates the same table as the migration, without an index build', async (t) => {
+  const sq = new DatabaseSync(':memory:');
+  const migrated = new DatabaseSync(':memory:');
+  t.after(() => { sq.close(); migrated.close(); });
+  const seen = [];
+  assert.deepEqual(await pullDeliveryAlerts(d1(sq, seen), 'ann', 'h1'), []);
+  assert.equal(seen.some((s) => /CREATE INDEX/i.test(s)), false);
+  migrated.exec(migration);
+  const columns = (db) => db.prepare('PRAGMA table_info(delivery_alerts)').all();
+  assert.deepEqual(columns(sq), columns(migrated));
+  const indexCount = () => sq.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='idx_delivery_alerts_pending'").get().n;
+  assert.equal(indexCount(), 0);
+  sq.exec(migration);
+  assert.equal(indexCount(), 1);
+});
+
 for (const upgraded of [false, true]) for (const analyze of [false, true]) test(`pullDeliveryAlerts seeks both OR arms and matches the old scan (${upgraded ? 'existing table' : 'fresh table'}, ${analyze ? 'with' : 'without'} ANALYZE)`, async (t) => {
   const sq = new DatabaseSync(':memory:');
   const ref = new DatabaseSync(':memory:');
@@ -56,19 +75,24 @@ for (const upgraded of [false, true]) for (const analyze of [false, true]) test(
   const seen = [];
   const db = d1(sq, seen);
   if (upgraded) sq.exec(legacyTable);
-  else await ensureDeliveryAlertsTable(db);
+  else sq.exec(migration); // also works before the first Worker request
   ref.exec(legacyTable);
   const want = seed(sq);
   seed(ref);
-  if (upgraded) await ensureDeliveryAlertsTable(db); // index built on a populated table
+  sq.exec(migration); // populated upgrade or reapplication
+  await ensureDeliveryAlertsTable(db);
+  assert.equal(seen.some((s) => /CREATE INDEX/i.test(s)), false);
   if (analyze) sq.exec('ANALYZE');
 
+  // A mixed-version worker using the old query should keep the original tied rows.
+  assert.doesNotMatch(planOf(sq, oldQuery), /idx_delivery_alerts_pending/);
+  assert.deepEqual(sq.prepare(oldQuery).all('h1', 'ann'), ref.prepare(oldQuery).all('h1', 'ann'));
   const page1 = await pullDeliveryAlerts(db, 'ann', 'h1');
-  const select = seen.find((s) => /^SELECT .* FROM delivery_alerts WHERE acked=0/.test(s));
+  const select = seen.find((s) => /^SELECT .* FROM delivery_alerts/.test(s));
   const plan = planOf(sq, select);
   assert.doesNotMatch(plan, /SCAN delivery_alerts/, plan);
   assert.match(plan, /MULTI-INDEX OR/, plan);
-  assert.equal(plan.match(/SEARCH delivery_alerts USING INDEX idx_delivery_alerts_pull/g)?.length, 2, plan);
+  assert.equal(plan.match(/SEARCH delivery_alerts USING INDEX idx_delivery_alerts_pending/g)?.length, 2, plan);
 
   const page2 = await pullDeliveryAlerts(db, 'ann', 'h1');
   const page3 = await pullDeliveryAlerts(db, 'ann', 'h1');
@@ -94,20 +118,46 @@ for (const upgraded of [false, true]) for (const analyze of [false, true]) test(
   assert.deepEqual(seen.slice(before).filter((s) => !s.startsWith('SELECT')), []);
 });
 
-test('a failed index build does not break the poll (falls back to the scan, same rows)', async (t) => {
+test('a failed offline migration leaves polls on the scan without a build or retry', async (t) => {
   const sq = new DatabaseSync(':memory:');
   t.after(() => sq.close());
   sq.exec(legacyTable);
   const want = seed(sq);
   const seen = [];
-  const db = d1(sq, seen, true);
+  sq.exec('PRAGMA query_only=ON');
+  assert.throws(() => sq.exec(migration), /readonly/);
+  sq.exec('PRAGMA query_only=OFF');
+  const db = d1(sq, seen);
   const page1 = await pullDeliveryAlerts(db, 'ann', 'h1');
-  assert.ok(seen.some((s) => /^CREATE INDEX/.test(s)), 'index build was attempted');
-  assert.equal(sq.prepare("SELECT count(*) c FROM sqlite_master WHERE type='index' AND name='idx_delivery_alerts_pull'").get().c, 0);
+  assert.equal(seen.some((s) => /CREATE INDEX/i.test(s)), false);
+  assert.equal(sq.prepare("SELECT count(*) c FROM sqlite_master WHERE type='index' AND name='idx_delivery_alerts_pending'").get().c, 0);
   assert.deepEqual(page1.map((a) => a.id), ['da_early', ...want.slice(0, 19)]);
   assert.deepEqual((await pullDeliveryAlerts(db, 'ann', 'h1')).map((a) => a.id), want.slice(19));
   // not retried on every poll within the isolate
   const before = seen.length;
   await pullDeliveryAlerts(db, 'ann', 'h1');
   assert.deepEqual(seen.slice(before).filter((s) => /^CREATE/.test(s)), []);
+});
+
+test('a deployment and rollback can split a tied page without losing or reordering alerts', async (t) => {
+  const sq = new DatabaseSync(':memory:');
+  t.after(() => sq.close());
+  sq.exec(legacyTable.replace(', message TEXT', '')); // predates the lazy message-column upgrade
+  const want = seed(sq);
+  const seen = [];
+  const db = d1(sq, seen);
+  await ensureDeliveryAlertsTable(db);
+  assert.equal(seen.some((s) => /CREATE INDEX/i.test(s)), false);
+  const expected = sq.prepare(oldQuery).all('h1', 'ann').map(r => r.id);
+  sq.exec(migration);
+  assert.deepEqual((await pullDeliveryAlerts(db, 'ann', 'h1')).map(r => r.id), expected);
+  sq.exec(rollback);
+  sq.exec(rollback);
+  const next = sq.prepare(oldQuery).all('h1', 'ann').map(r => r.id);
+  assert.deepEqual(next, want.slice(19));
+  // The new Worker still runs after the drop. Cold isolates must leave the index dropped.
+  assert.deepEqual((await pullDeliveryAlerts(d1(sq, seen), 'ann', 'h1')).map(r => r.id), next);
+  assert.equal(seen.some((s) => /CREATE INDEX/i.test(s)), false);
+  assert.match(planOf(sq, oldQuery), /SCAN delivery_alerts/);
+  assert.deepEqual(sq.prepare(oldQuery).all('h1', 'ann'), []);
 });
