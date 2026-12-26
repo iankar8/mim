@@ -8,6 +8,7 @@ import { api, apiFailed, DARK_MOODS, friendsOn, navItems, qs, supportLabel, TEST
 import type { ChatMsg, DarkMood, St, Tab, Task, ToastAction, ToastState } from './types';
 import { healthText } from './agents';
 import { closePanel, playSound, postNative } from './sounds';
+import { createRefresher } from './refresh';
 import { Sidebar } from './components/Sidebar';
 import { ActivityView } from './components/ActivityView';
 import { AppSkeleton } from './components/Skeleton';
@@ -278,72 +279,80 @@ function App(): ReactElement {
     else pendingDeleteIdsRef.current.delete(id);
   }, []);
 
-  const loadTasks = useCallback(
-    () =>
-      api<{ tasks?: Task[] }>('/api/task/list', {})
-        .then((v) => {
-          if (!v.tasks) return;
-          const hidden = pendingDeleteIdsRef.current;
-          setTasks(hidden.size ? v.tasks.filter((t) => !hidden.has(t.id)) : v.tasks);
-        })
-        .catch(() => {}),
-    [],
-  );
+  const [refreshers] = useState(() => ({
+    tasks: createRefresher<Task[]>({
+      preserveSlowReads: true,
+      load: (signal, onRateLimit) =>
+        api<{ tasks?: Task[] }>('/api/task/list', {}, { signal, onRateLimit }).then((v) =>
+          Array.isArray(v.tasks) ? v.tasks : undefined,
+        ),
+      apply: (tasks) => {
+        const hidden = pendingDeleteIdsRef.current;
+        setTasks(hidden.size ? tasks.filter((t) => !hidden.has(t.id)) : tasks);
+      },
+    }),
+    messages: createRefresher<ChatMsg[]>({
+      load: (signal) =>
+        api<{ messages?: ChatMsg[] }>('/api/threads/all', undefined, { signal }).then((v) =>
+          v.http === 200 && Array.isArray(v.messages) ? v.messages : undefined,
+        ),
+      apply: (messages) => setMessages(messages),
+    }),
+    status: createRefresher({
+      load: (signal) =>
+        api<St>('/api/status', undefined, { signal }).then((v) =>
+          v.http === 200 && Array.isArray(v.held) ? v : undefined,
+        ),
+      apply: (v) => {
+        setS(v);
+        setErr('');
+        setGone((g) => {
+          const ids = new Set(v.held.map((x) => x.id));
+          const kept = Object.fromEntries(Object.entries(g).filter(([id]) => ids.has(id)));
+          return Object.keys(kept).length === Object.keys(g).length ? g : kept;
+        });
+      },
+      onFail: () => setErr('MIM is not answering.'),
+    }),
+  }));
 
-  const loadMessages = useCallback(
-    () =>
-      api<{ messages?: ChatMsg[] }>('/api/threads/all')
-        .then((v) => {
-          if (v.http === 200 && Array.isArray(v.messages)) setMessages(v.messages);
-        })
-        .catch(() => {}),
-    [],
-  );
-
-  const loadStatus = useCallback(
-    () =>
-      api<St>('/api/status')
-        .then((v) => {
-          if (v.http === 200) {
-            setS(v);
-            setErr('');
-            setGone((g) => {
-              const ids = new Set(v.held.map((x) => x.id));
-              const kept = Object.fromEntries(Object.entries(g).filter(([id]) => ids.has(id)));
-              return Object.keys(kept).length === Object.keys(g).length ? g : kept;
-            });
-          } else {
-            setErr('MIM is not answering.');
-          }
-        })
-        .catch(() => setErr('MIM is not running.')),
-    [],
-  );
+  const loadTasks = refreshers.tasks.run;
+  const loadMessages = refreshers.messages.run;
+  const loadStatus = refreshers.status.run;
 
   useEffect(() => {
+    const { tasks, messages, status } = refreshers;
+    tasks.open();
+    messages.open();
+    status.open();
     const loadAll = () => {
-      void loadStatus();
-      void loadTasks();
-      void loadMessages();
+      void status.poll();
+      void tasks.poll();
+      void messages.poll();
     };
     loadAll();
     const fallback = setInterval(loadAll, 45000);
     let es: EventSource | null = null;
     try {
       es = new EventSource('/api/stream?t=' + encodeURIComponent(token));
+      let disconnected = false;
+      es.addEventListener('error', () => { disconnected = true; });
+      es.addEventListener('open', () => {
+        if (!disconnected) return;
+        disconnected = false;
+        messages.invalidate();
+        status.invalidate();
+        tasks.invalidate();
+      });
       es.addEventListener('chat', () => {
-        void loadMessages();
-        void loadStatus();
+        messages.invalidate();
+        status.invalidate();
       });
-      es.addEventListener('status', () => {
-        void loadStatus();
-      });
-      es.addEventListener('held', () => {
-        void loadStatus();
-      });
+      es.addEventListener('status', () => status.invalidate());
+      es.addEventListener('held', () => status.invalidate());
       es.addEventListener('tasks', () => {
-        void loadTasks();
-        void loadStatus();
+        tasks.invalidate();
+        status.invalidate();
       });
       es.addEventListener('suggestions', () => {
         window.dispatchEvent(new CustomEvent('aim-suggestions-refresh'));
@@ -352,8 +361,11 @@ function App(): ReactElement {
     return () => {
       clearInterval(fallback);
       es?.close();
+      tasks.close();
+      messages.close();
+      status.close();
     };
-  }, [loadMessages, loadStatus, loadTasks]);
+  }, [refreshers]);
 
   useEffect(() => {
     if (!toast) return;
