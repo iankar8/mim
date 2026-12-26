@@ -261,7 +261,8 @@ export async function listRecentSessionsAsync(agent,limit=8){
     const hit=_recentCache.get(ck);
     if(hit&&Date.now()-hit.at<RECENT_TTL_MS&&hit.limit>=limit)return hit.items.slice(0,limit);
     let scan=_recentInflight.get(ck);
-    if(!scan){
+    if(scan)scan.shared=true;
+    else{
       scan={limit};
       scan.promise=scanRecentSessions(b,homeDir,scan).then(items=>{
         // Rebinding or a new Codex session supersedes this result for all readers.
@@ -274,6 +275,7 @@ export async function listRecentSessionsAsync(agent,limit=8){
       _recentInflight.set(ck,scan);
     }
     const items=await scan.promise;
+    if(items&&scan.rootExhausted)return [];
     // A short list still covers the requested depth. Wider or invalidated
     // readers recheck the slot so only one starts the next scan.
     if(!items||scan.limit<limit)continue;
@@ -289,20 +291,24 @@ export async function listRecentSessionsAsync(agent,limit=8){
 // A null result is uncached, e.g. a missing Claude or Antigravity root.
 async function scanRecentSessions(b,homeDir,scan){
   const {limit}=scan;
-  // A transient I/O error would otherwise give every reader a partial list.
-  // Retry just the failed operation once across the whole scan.
+  const rootEntries=dir=>fsp.readdir(dir,{withFileTypes:true});
+  // A normal scan retries one failed operation. When multiple readers
+  // share an unavailable root, spend at most one more pair of attempts
+  // on that directory alone, without rereading the index for every caller.
   let retried=false;
   const read=async(fn,...args)=>{
-    try{return await fn(...args);}
-    catch(e){
-      if(e?.code==='EACCES'||e?.code==='EPERM'){scan.incomplete=true;throw e;}
-      if(!['EIO','EAGAIN','EINTR','ESTALE','EBUSY','EMFILE','ENFILE'].includes(e?.code))throw e;
-      // Keep a best-effort result for waiting readers, but a later lookup
-      // must be able to recover without waiting for the cache to expire.
-      if(retried){scan.incomplete=true;throw e;}
-      retried=true;
+    for(let attempt=1;;attempt++){
       try{return await fn(...args);}
-      catch(retryError){scan.incomplete=true;throw retryError;}
+      catch(e){
+        const transient=['EIO','EAGAIN','EINTR','ESTALE','EBUSY','EMFILE','ENFILE'].includes(e?.code);
+        if(transient&&!retried){retried=true;continue;}
+        if(fn===rootEntries&&scan.shared&&attempt>=2&&transient){
+          if(attempt<4)continue;
+          scan.rootExhausted=true;
+        }
+        if(attempt>1||transient||e?.code==='EACCES'||e?.code==='EPERM')scan.incomplete=true;
+        throw e;
+      }
     }
   };
   const head=(...args)=>read(readHeadAsync,...args).catch(()=>'');
@@ -315,7 +321,7 @@ async function scanRecentSessions(b,homeDir,scan){
     const scanCap=Math.max(limit*8,64);
     const walk=async(dir,depth)=>{
       if(depth>4||found.length>=scanCap)return;
-      let entries;try{entries=await read(fsp.readdir,dir,{withFileTypes:true});}catch{return;}
+      let entries;try{entries=depth===0?await read(rootEntries,dir):await read(fsp.readdir,dir,{withFileTypes:true});}catch{return;}
       entries.sort((a,b)=>b.name.localeCompare(a.name));
       const files=[];
       for(const e of entries){
@@ -353,7 +359,7 @@ async function scanRecentSessions(b,homeDir,scan){
   if(b==='claude'){
     const root=path.join(homeDir,'.claude','projects');
     const pinnedId=getBinding('claude')?.id||null;
-    let dirs;try{dirs=await read(fsp.readdir,root,{withFileTypes:true});}catch{return null;}
+    let dirs;try{dirs=await read(rootEntries,root);}catch{return null;}
     const projDirs=[];
     await mapBounded(dirs.filter(d=>d.isDirectory()),8,async d=>{
       const pdir=path.join(root,d.name);
@@ -398,7 +404,7 @@ async function scanRecentSessions(b,homeDir,scan){
   if(b==='agy'){
     const root=path.join(homeDir,'.gemini','antigravity-cli','brain');
     const pinnedId=getBinding('agy')?.id||null;
-    let dirs;try{dirs=await read(fsp.readdir,root,{withFileTypes:true});}catch{return null;}
+    let dirs;try{dirs=await read(rootEntries,root);}catch{return null;}
     const scanCap=Math.max(limit*6,48);
     const pushTop=(item)=>{
       found.push(item);
