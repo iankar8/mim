@@ -6,6 +6,7 @@ import { StatusPill } from '@/components/kit/status-pill';
 import { DigitRoller } from '@/components/kit/digit-roller';
 import { api, apiFailed, token } from '../types';
 import type { St } from '../types';
+import { createRefresher } from '../refresh';
 import { ag } from '../agents';
 import { playSound } from '../sounds';
 
@@ -15,23 +16,31 @@ export function PillView(): ReactElement {
   const [dismissedIds, setDismissedIds] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
-    const load = () =>
-      api<St>('/api/tray')
-        .then((v) => {
-          if (v.http === 200) setS(v);
-        })
-        .catch(() => {});
-    load();
-    const t = setInterval(load, 20000);
+    const tray = createRefresher<St>({
+      load: async (signal) => {
+        const v = await api<St>('/api/tray', undefined, { signal });
+        return v.http === 200 && Array.isArray(v.held) && Array.isArray(v.working) ? v : undefined;
+      },
+      apply: setS,
+    });
+    void tray.run();
+    const t = setInterval(tray.poll, 20000);
     let es: EventSource | null = null;
     try {
       es = new EventSource('/api/stream?t=' + encodeURIComponent(token));
-      es.addEventListener('status', load);
-      es.addEventListener('held', load);
+      es.addEventListener('status', tray.invalidate);
+      es.addEventListener('held', tray.invalidate);
+      let disconnected = false;
+      es.addEventListener('error', () => { disconnected = true; });
+      es.addEventListener('open', () => {
+        if (disconnected) tray.invalidate();
+        disconnected = false;
+      });
     } catch {}
     return () => {
       clearInterval(t);
       es?.close();
+      tray.close();
     };
   }, []);
 
