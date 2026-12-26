@@ -224,6 +224,7 @@ async function refreshTasks(batch){
 // this queue. Keep duplicate deliveries busy until the atomic save finishes.
 const ownerTasks=[];
 function flushOwnerTasks(){
+  if(!ownerTasks.length)return;
   const batch=ownerTasks.splice(0);
   try{
     let titles;
@@ -239,7 +240,7 @@ function flushOwnerTasks(){
   }finally{
     for(const {m} of batch)busy.delete(m.id);
   }
-  // Only shared reads get a standby. Start the list request before owner ACKs.
+  // Start the list before owner ACKs. Shared reads get an earlier standby.
   void refreshTasks({shared:batch.length>1});
   for(const {m,meta,id} of batch){
     log({...meta,outcome:'owner_todo_received',task_id:id});
@@ -342,6 +343,7 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
     return done(m);}
   if(m.body?.task&&m.to.agent==='me'){const t=m.body.task;if(!own||!/^t_[a-z0-9]{8,40}$/.test(t?.id||'')){log({...meta,outcome:'task_rejected'});return done(m);}
     const title=String(t.title||'').slice(0,200);
+    // Direct retries outside poll still need to flush.
     if(!ownerTasks.length)queueMicrotask(flushOwnerTasks);
     busy.add(m.id);
     ownerTasks.push({m,meta,id:t.id,title});
@@ -761,7 +763,9 @@ async function poll(){if(polling)return;polling=true;try{const {messages=[],reje
     }
     notice('da_'+al.id,title,body,null,{urgent:true});
   }
-  for(const m of messages)process_(m);}catch(e){status.last_error=String(e.message).slice(0,160);}finally{polling=false;}}
+  for(const m of messages)process_(m);
+  // Save verified tasks before any receipt's queued ACK can flush.
+  flushOwnerTasks();}catch(e){status.last_error=String(e.message).slice(0,160);}finally{polling=false;}}
 // --- live connection with reconnect ---------------------------------------
 let reconnectTimer=null;
 function scheduleReconnect(){if(reconnectTimer)return;reconnectTimer=setTimeout(()=>{reconnectTimer=null;connect();},5000);}

@@ -22,11 +22,12 @@ test('owner task titles are saved together before ACK and retried intact after a
     const cert = A.certify(identity, {handle, home_id:'sender', sign_key:sender.sign_pub, box_key:sender.box_pub, agents:['claude']});
     directories[handle] = {identity_key:identity.pub, homes:[{home_id:'sender',cert}]};
   }
-  function task(id, key, title, to='me', handle='test') {
+  function signed(id, body, to='me', handle='test') {
     const envelope = A.seal(sender, {handle,agent:'claude',home:'sender'},
-      {handle:'test',agent:to}, device.box_pub, {task:{id:key,title}});
+      {handle:'test',agent:to}, device.box_pub, body);
     return {id,from_handle:handle,from_home:'sender',to_agent:to,envelope};
   }
+  const task = (id,key,title,to,handle) => signed(id,{task:{id:key,title}},to,handle);
   const acked = new Set(), snapshots = [];
   let page = [], polls = 0, lists = 0;
   const relay = createServer(async (req,res) => {
@@ -112,6 +113,7 @@ test('owner task titles are saved together before ACK and retried intact after a
   start();
   await until('first owner page', () => acked.size===3 && lists===1);
   const expected = {[a]:'Last title',[b]:'x'.repeat(200)};
+  const postsForThree = snapshots.length;
   assert.equal(writes(),1);
   assert.deepEqual(disk(),expected);
   for (const snap of snapshots) assert.deepEqual(JSON.parse(snap.titles),expected);
@@ -165,4 +167,20 @@ test('owner task titles are saved together before ACK and retried intact after a
   expected[b]='Read recovered';
   assert.deepEqual(disk(),expected);
   assert.equal(writes(),5);
+
+  // Interleaving a receipt must not split a batch when ACK batching is enabled.
+  // Without batching, both pages still send one ACK per completed message.
+  for (const first of ['receipt','owner']) {
+    const before = snapshots.length, replacements = writes();
+    const receipt = signed(first+'-r',{receipt:'delivered',for:'old'});
+    const tasks = [task(first+'-a',a,'A '+first),task(first+'-b',b,'B '+first)];
+    page = first==='receipt' ? [receipt,...tasks] : [tasks[0],receipt,tasks[1]];
+    await until('mixed '+first, () => page.every(row => acked.has(row.id)));
+    expected[a]='A '+first; expected[b]='B '+first;
+    assert.equal(writes(),replacements+1);
+    assert.equal(snapshots.length-before,postsForThree);
+    for (const snap of snapshots.slice(before)) {
+      if (tasks.some(row=>snap.ids.includes(row.id))) assert.deepEqual(JSON.parse(snap.titles),expected);
+    }
+  }
 });
