@@ -234,5 +234,40 @@ esac
     assert.equal(reads, total, 'backoff headers preclude a replacement');
     assert.deepEqual(await working(), slow);
   }
+
+  // Hold two of four HTTP sockets so the singleton and its backup
+  // face the same queue pressure as the two-socket HTTPS agent.
+  const held = [];
+  for (let i=0; i<2; i++) {
+    nextRead = res => held.push(res);
+    await api('task/close', {id:tasks[0].id});
+    await until('occupied socket', () => held.length === i+1);
+  }
+  let originalClosed = false, backupClosed = false;
+  nextRead = (res, snapshot) => {
+    res.on('close', () => { originalClosed = !res.writableEnded; });
+    release = () => res.end(JSON.stringify({tasks:snapshot}));
+    nextRead = standby => {
+      standby.on('close', () => { backupClosed = !standby.writableEnded; });
+    };
+  };
+  const started = performance.now();
+  deliver(58, 1);
+  const original = expected();
+  await until('poll needs a socket', () => acked.size === 59 && reads === 27 && (originalClosed || backupClosed));
+  assert.ok(performance.now()-started >= 14000, 'a singleton skips the five-second backup');
+  assert.equal(backupClosed, true, 'the backup yields to the waiting poll');
+  assert.equal(originalClosed, false, 'the first response is still viable');
+
+  for (const res of held) res.writeHead(503).end('{}');
+  nextRead = unavailable;
+  deliver(59, 1);
+  await until('both newer attempts failed', () => acked.size === 60 && reads === 29);
+  await wait(1100); // Cross a demand check after the failed refresh.
+  assert.equal(originalClosed, false, 'a failed refresh does not supersede the original');
+  release();
+  await until('slow singleton still updates the tray', async () => (await working())[0] === original[0]);
+  assert.deepEqual(await working(), original);
+  assert.equal(reads, 29);
   assert.deepEqual(JSON.parse(readFileSync(join(dir, 'task-titles.json'), 'utf8')), titles);
 });

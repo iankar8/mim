@@ -146,8 +146,7 @@ const seenReq=new Set();
 let taskRead=0,appliedTaskRead=0,ownerBatch;
 async function readOwnerTaskList(read,batch){
   const primary=new AbortController(),backup=new AbortController();
-  let timer,socketTimer,primaryWaiting,retryable=true;
-  const shared=()=>batch.shared&&retryable&&read===taskRead;
+  let timer,socketTimer,primaryWaiting,standbyWaiting,retryable=true;
   async function get(ms,controller,standby=false){
     const token=home.st.home_token;
     const response=await home.f(home.relay+'/v2/task/list',{
@@ -159,6 +158,7 @@ async function readOwnerTaskList(read,batch){
         if(controller===primary){primaryWaiting=waiting;return;}
         if(!standby)return;
         if(read!==taskRead)return backup.abort();
+        if(!batch.shared){standbyWaiting=waiting;return;}
         clearInterval(socketTimer);
         socketTimer=setInterval(()=>{if(read!==taskRead||waiting())backup.abort();},1000);
       },
@@ -168,7 +168,7 @@ async function readOwnerTaskList(read,batch){
         retryable=headers['retry-after']==null&&((status>=200&&status<300)||[500,502,503,504].includes(status));
         if(!retryable)backup.abort();
       }
-    }).finally(()=>{if(standby)clearInterval(socketTimer);});
+    }).finally(()=>{if(standby){standbyWaiting=undefined;clearInterval(socketTimer);}});
     if(!response.ok)throw new Error('task list HTTP '+response.status);
     const value=await response.json();
     if(!Array.isArray(value?.tasks))throw new Error('missing tasks');
@@ -177,15 +177,18 @@ async function readOwnerTaskList(read,batch){
   try{
     const first=get(30000,primary);
     try{
-      const result=await Promise.race([first,new Promise(resolve=>{timer=setTimeout(resolve,5000);})]);
+      // The first GET has already started. Let this turn finish marking siblings.
+      await Promise.resolve();
+      const result=await Promise.race([first,new Promise(resolve=>{timer=setTimeout(resolve,batch.shared?5000:15000);})]);
       if(result)return result;
-      // From the original 15s cutoff, keep a shared read alive only
-      // while it is current and other traffic has a socket.
+      // After 15s, retain a spare socket until a newer list actually succeeds.
       timer=setTimeout(function yieldIfBusy(){
-        if(!shared()||primaryWaiting?.())primary.abort();
-        else timer=setTimeout(yieldIfBusy,1000);
-      },10000);
-      if(!shared())return await first;
+        // A singleton's standby yields first. Recheck the original on the next tick.
+        if(standbyWaiting&&(read!==taskRead||standbyWaiting()))backup.abort();
+        else if(!retryable||read<appliedTaskRead||primaryWaiting?.())return primary.abort();
+        timer=setTimeout(yieldIfBusy,batch.shared?1000:100);
+      },batch.shared?10000:0);
+      if(!retryable||read!==taskRead)return await first;
     }catch{
       if(!retryable||read!==taskRead)return;
       return await get(10000,backup);
