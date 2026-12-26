@@ -262,24 +262,28 @@ function extractSummary(body){
   return '';
 }
 
-function scanAllSlugs(dir){
+function scanAllSlugs(dir,parent=null){
   const root=projectsRoot(dir);
+  // Keep the directory-entry checks (including symlink exclusion) even for
+  // scoped reads. A child can still exist without its parent's PROJECT.md.
+  const scope=typeof parent==='string'?parent.split('/',1)[0]:parent;
   const found=[];
   let topEntries=[];
   try{topEntries=readdirSync(root,{withFileTypes:true});}catch{return [];}
   for(const ent of topEntries){
     if(!ent.isDirectory()||ent.name.startsWith('.'))continue;
     if(!SLUG_SEG.test(ent.name)||RESERVED_SEG.has(ent.name))continue;
+    if(parent&&ent.name!==scope)continue;
     const pDir=path.join(root,ent.name);
-    if(existsSync(path.join(pDir,'PROJECT.md')))found.push(ent.name);
+    if((!parent||parent===ent.name)&&existsSync(path.join(pDir,'PROJECT.md')))found.push(ent.name);
     let subEntries=[];
     try{subEntries=readdirSync(pDir,{withFileTypes:true});}catch{subEntries=[];}
     for(const sub of subEntries){
       if(!sub.isDirectory()||sub.name.startsWith('.')||sub.name==='artifacts')continue;
       if(!SLUG_SEG.test(sub.name)||RESERVED_SEG.has(sub.name))continue;
-      if(existsSync(path.join(pDir,sub.name,'PROJECT.md'))){
-        found.push(`${ent.name}/${sub.name}`);
-      }
+      const slug=`${ent.name}/${sub.name}`;
+      if(parent&&parent!==ent.name&&parent!==slug)continue;
+      if(existsSync(path.join(pDir,sub.name,'PROJECT.md')))found.push(slug);
     }
   }
   return found.sort();
@@ -505,7 +509,7 @@ export function regenerateIndex(dir){
 }
 
 export function listProjects(dir,{status='active',parent=null,includeLocalOnly=true}={}){
-  const slugs=scanAllSlugs(dir);
+  const slugs=scanAllSlugs(dir,parent);
   const all=[];
   for(const slug of slugs){
     const rec=readRawMeta(dir,slug);
@@ -513,7 +517,6 @@ export function listProjects(dir,{status='active',parent=null,includeLocalOnly=t
     const priv=effectivePrivacy(dir,slug);
     if(!includeLocalOnly&&priv==='local_only')continue;
     if(status!=='all'&&rec.meta.status!==status)continue;
-    if(parent&&rec.parent!==parent&&rec.slug!==parent)continue;
     const sync=quickStaleFromState(dir,slug);
     const defEmblem=defaultEmblemFor(rec.parent||rec.slug);
     const fullSync=readSyncState(dir,slug);
