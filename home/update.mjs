@@ -90,9 +90,8 @@ export function dismissAnnouncement({id,dataDir,log=()=>{}}={}){
 }
 
 // HID idle seconds. Narrow query (~4 KB vs ~300 KB for the whole registry walk); falls back to the full query (sticky) if a Mac's
-// narrow output lacks HIDIdleTime. Short memo (null too, so a broken ioreg isn't retried per call) + one shared in-flight call so a
-// notice burst costs one spawn; callers' idle thresholds are 120 s and up.
-export function createIdleReader({bin='/usr/sbin/ioreg',ttlMs=2000,now=()=>performance.now(),platform=process.platform}={}){
+// narrow output lacks HIDIdleTime. Only passive notification callers opt into sharing a sample.
+export function createIdleReader({bin='/usr/sbin/ioreg',ttlMs=0,now=()=>performance.now(),platform=process.platform}={}){
   let memo=null,inflight=null,narrowOk=true;
   const run=args=>new Promise(res=>{
     execFile(bin,args,{encoding:'utf8',timeout:3000},(err,out)=>{
@@ -110,6 +109,9 @@ export function createIdleReader({bin='/usr/sbin/ioreg',ttlMs=2000,now=()=>perfo
   };
   return function getIdleSeconds(){
     if(platform!=='darwin')return Promise.resolve(null);
+    // A keypress resets the idle clock immediately. Updates, deferred tasks and project
+    // sync must take a fresh sample even if an earlier call is still running.
+    if(ttlMs<=0)return read().catch(()=>null);
     if(memo){const age=now()-memo.at;if(age>=0&&age<ttlMs)return Promise.resolve(memo.v);}
     if(inflight)return inflight;
     const at=now();// stamp at spawn start, so a served value is never more than ttlMs old

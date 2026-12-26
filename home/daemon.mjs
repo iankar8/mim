@@ -69,7 +69,7 @@ function setAgent(name,state,extra={}){const {suppressNotice,...cleanExtra}=extr
 let lastSavedSec='';
 function persistHome(){sec.home=home.st;const j=JSON.stringify(sec);if(j===lastSavedSec)return;setSecret(KEY,sec);lastSavedSec=j;}
 const emitNotice=(id,title,body,action=null)=>{const cleanAction=sanitizeNoticeAction(action);status.notices.unshift({id,title,body:String(body).slice(0,140),at:Date.now(),...(cleanAction?{action:cleanAction}:{})});status.notices.length=Math.min(status.notices.length,20);pushEvt('status',{notice:id});};
-const noticeGate=createNoticeGate({emitNotice,getIdleSeconds:getSystemIdleSecondsAsync,quietHours:process.env.AIM_QUIET_HOURS??'22:00-07:30'});
+const noticeGate=createNoticeGate({emitNotice,quietHours:process.env.AIM_QUIET_HOURS??'22:00-07:30'});
 const notice=(id,title,body,action=null,opts={})=>{void noticeGate.notify(id,title,body,action,opts);};
 const quotaWatchdog=createQuotaWatchdog({dir:DIR});
 const gitDirtyScanner=createGitDirtyScanner();

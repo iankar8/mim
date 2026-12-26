@@ -34,17 +34,49 @@ const reset = (mode = 'ok') => { rmSync(LOG, { force: true }); process.env.IOREG
 // Patch execFile (live ESM binding; other binaries pass through) so the default (absolute /usr/sbin/ioreg) export can be observed.
 const cp = createRequire(import.meta.url)('node:child_process');
 const realExecFile = cp.execFile, seen = [];
+let idleSeconds = 123;
 cp.execFile = function (file, args, ...rest) {
-  if (file === '/usr/sbin/ioreg') { seen.push(args); const cb = rest.find(f => typeof f === 'function'); setTimeout(() => cb(null, args.includes('-r') ? NARROW_OUT : FULL_OUT), 50); return; }
+  if (file === '/usr/sbin/ioreg') {
+    seen.push(args);
+    const cb = rest.find(f => typeof f === 'function');
+    const snapshot = (args.includes('-r') ? NARROW_OUT : FULL_OUT).replace('123456789012', String(idleSeconds * 1e9));
+    setTimeout(() => cb(null, snapshot), 50);
+    return;
+  }
   return realExecFile.call(this, file, args, ...rest);
 };
 syncBuiltinESMExports();
-const { createIdleReader, getSystemIdleSecondsAsync } = await import('../home/update.mjs');
+test.after(() => { cp.execFile = realExecFile; syncBuiltinESMExports(); });
+const { createIdleReader, getSystemIdleSecondsAsync, shouldAutoApply } = await import('../home/update.mjs');
+const { createNoticeGate, shouldRunIdleQueue } = await import('../home/proactive.mjs');
 
-test('default getSystemIdleSecondsAsync: 10 concurrent callers share one narrow ioreg spawn', { skip: !darwin }, async () => {
-  const vals = await Promise.all(Array.from({ length: 10 }, () => getSystemIdleSecondsAsync()));
-  assert.deepEqual(vals, Array(10).fill(123));
+test('10 concurrent notifications share one narrow ioreg spawn, even with a follow-up inside the TTL', { skip: !darwin }, async () => {
+  seen.length = 0;
+  idleSeconds = 123;
+  const gate = createNoticeGate({ emitNotice: assert.fail, quietHours: 'off', awayThresholdS: 120 });
+  const vals = await Promise.all(Array.from({ length: 10 }, (_, i) => gate.notify(String(i), 'Update')));
+  assert.deepEqual(vals, Array(10).fill({status:'queued', reason:'away'}));
+  assert.equal((await gate.notify('extra', 'Update')).reason, 'away');
   assert.deepEqual(seen, [['-r', '-c', 'IOHIDSystem', '-d', '1']]);
+});
+
+test('a return to the keyboard invalidates idle eligibility even during a notice or another probe', { skip: !darwin }, async () => {
+  seen.length = 0;
+  idleSeconds = 1900;
+  const gate = createNoticeGate({ emitNotice: assert.fail, quietHours: 'off', awayThresholdS: 120 });
+  const notice = gate.notify('before', 'Update');
+  const before = getSystemIdleSecondsAsync();
+  idleSeconds = 0;
+  const during = getSystemIdleSecondsAsync();
+  assert.equal((await notice).reason, 'away');
+  assert.equal(await before, 1900);
+  for (const seconds of [await during, await getSystemIdleSecondsAsync()]) {
+    assert.equal(seconds, 0);
+    const pending = {staged_at: Date.now() - 26 * 3600e3};
+    assert.equal(shouldAutoApply({pending, idleSeconds:seconds, appRunning:true}).apply, false);
+    assert.equal(shouldRunIdleQueue({idleSeconds:seconds, onAcPower:true}).run, false);
+  }
+  assert.equal(seen.length, 4);
 });
 
 test('PATH shim: concurrent burst = 1 spawn; memo serves within TTL; one fresh spawn after TTL', async () => {
@@ -56,6 +88,15 @@ test('PATH shim: concurrent burst = 1 spawn; memo serves within TTL; one fresh s
   t += 1999; assert.equal(await idle(), 123); assert.equal(calls().length, 1);
   t += 1; assert.equal(await idle(), 123); assert.deepEqual(calls(), ['-r -c IOHIDSystem -d 1', '-r -c IOHIDSystem -d 1']);
   t -= 60000; assert.equal(await idle(), 123); assert.equal(calls().length, 3, 'backward clock jump must not pin the memo');
+});
+
+test('PATH shim: by default fresh probes never share a result, even after a failure', async () => {
+  reset('fail');
+  const idle = createIdleReader({ bin: 'ioreg', platform: 'darwin' });
+  assert.equal(await idle(), null);
+  process.env.IOREG_MODE = 'ok';
+  assert.deepEqual(await Promise.all([idle(), idle()]), [123, 123]);
+  assert.deepEqual(calls(), ['-r -c IOHIDSystem -d 1', '-c IOHIDSystem', '-r -c IOHIDSystem -d 1', '-r -c IOHIDSystem -d 1']);
 });
 
 test('PATH shim: memo age counts from spawn start, so a slow probe is never served past the TTL', async () => {
