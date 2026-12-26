@@ -89,16 +89,34 @@ export function dismissAnnouncement({id,dataDir,log=()=>{}}={}){
   return {ok:true,dismissed:target};
 }
 
-export function getSystemIdleSecondsAsync(){
-  if(process.platform!=='darwin')return Promise.resolve(null);
-  return new Promise(res=>{
-    execFile('/usr/sbin/ioreg',['-c','IOHIDSystem'],{encoding:'utf8',timeout:3000},(err,out)=>{
+// HID idle seconds. Narrow query (~4 KB vs ~300 KB for the whole registry walk); falls back to the full query (sticky) if a Mac's
+// narrow output lacks HIDIdleTime. Short memo (null too, so a broken ioreg isn't retried per call) + one shared in-flight call so a
+// notice burst costs one spawn; callers' idle thresholds are 120 s and up.
+export function createIdleReader({bin='/usr/sbin/ioreg',ttlMs=2000,now=()=>performance.now(),platform=process.platform}={}){
+  let memo=null,inflight=null,narrowOk=true;
+  const run=args=>new Promise(res=>{
+    execFile(bin,args,{encoding:'utf8',timeout:3000},(err,out)=>{
       if(err)return res(null);
       const m=/"HIDIdleTime"\s*=\s*(\d+)/.exec(String(out||''));
       res(m?Math.floor(Number(m[1])/1e9):null);
     });
   });
+  const FULL=['-c','IOHIDSystem'],NARROW=['-r','-c','IOHIDSystem','-d','1'];
+  const read=async()=>{
+    if(!narrowOk)return run(FULL);
+    const v=await run(NARROW);if(v!==null)return v;
+    const f=await run(FULL);if(f!==null)narrowOk=false;
+    return f;
+  };
+  return function getIdleSeconds(){
+    if(platform!=='darwin')return Promise.resolve(null);
+    if(memo){const age=now()-memo.at;if(age>=0&&age<ttlMs)return Promise.resolve(memo.v);}
+    if(inflight)return inflight;
+    const at=now();// stamp at spawn start, so a served value is never more than ttlMs old
+    return inflight=read().catch(()=>null).then(v=>{memo={v,at};inflight=null;return v;});
+  };
 }
+export const getSystemIdleSecondsAsync=createIdleReader();
 
 export function isAppRunningAsync(){
   if(process.platform!=='darwin')return Promise.resolve(false);
