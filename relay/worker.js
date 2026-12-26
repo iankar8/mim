@@ -213,17 +213,36 @@ async function ensureDownloadsTable(db){
 }
 function fail(s,m){const e=new Error(m);e.status=s;throw e;}
 const inboxMessage=r=>({id:r.id.split(':')[0],from_handle:r.from_handle,from_home:r.from_home,to_agent:r.to_agent,envelope:JSON.parse(r.envelope),created_at:r.created_at});
-async function otherInboxSender(db,home,t){
+async function otherInboxSender(db,home,t,batch){
   // The live index is ordered by expiry, not creation. Read one extra key
   // to detect a partial snapshot. Never choose a sender from a partial one.
   const {results:rows}=await db.prepare('SELECT id,from_handle,created_at FROM messages INDEXED BY idx_messages_inbox WHERE to_home=? AND acked=0 AND expires_at>? ORDER BY expires_at,rowid LIMIT 201').bind(home,t).all();
   if(rows.length<=100||rows.length>200)return {};
   // Preserve the inbox scan's tie order when several messages arrive in a second.
   rows.sort((a,b)=>a.created_at-b.created_at);
-  const first=rows[0].from_handle;
-  if(!rows.slice(0,100).every(r=>r.from_handle===first))return {};
-  const next=rows.find(r=>r.from_handle!==first);
-  if(!next||rows.some(r=>r.id!==r.id.split(':')[0]+':'+home))return {};
+  const blocked=new Set(rows.slice(0,100).map(r=>r.from_handle));
+  if(blocked.size>(batch?2:1)||rows.some(r=>r.id!==r.id.split(':')[0]+':'+home))return {};
+  const pending=rows.filter(r=>!blocked.has(r.from_handle)),next=pending[0];
+  if(!next)return {};
+  if(batch){
+    // Skip only blocked senders. Never pass another sender or send the
+    // client more than one new directory to check in this poll.
+    const wanted=[];
+    for(const r of pending){
+      if(r.from_handle!==next.from_handle||wanted.length===20)break;
+      wanted.push(r);
+    }
+    // Drive both primary-key lookups from at most 20 IDs. A plain IN
+    // filter can scan the whole inbox. Preserve a large first envelope,
+    // but bound the entire batch to 64 KiB whenever there are extras.
+    const {results:found}=await db.prepare(`WITH sizes AS (
+      SELECT w.key AS pos,m.id,SUM(length(CAST(m.envelope AS BLOB))) OVER (ORDER BY w.key) AS bytes
+      FROM json_each(?) w CROSS JOIN messages m ON m.id=w.value WHERE m.to_home=? AND m.acked=0 AND m.expires_at>?
+    ) SELECT m.* FROM sizes s CROSS JOIN messages m ON m.id=s.id WHERE s.pos=0 OR s.bytes<=65536 ORDER BY s.pos`)
+      .bind(JSON.stringify(wanted.map(r=>r.id)),home,now()).all();
+    if(!found.length||found.some((r,i)=>r.id!==wanted[i].id||r.from_handle!==next.from_handle||r.created_at!==wanted[i].created_at))return {};
+    return {others:found.map(inboxMessage),ids:rows.map(r=>r.id.split(':')[0])};
+  }
   const row=await db.prepare('SELECT * FROM messages WHERE id=? AND to_home=? AND acked=0 AND expires_at>?').bind(next.id,home,now()).first();
   if(!row||row.from_handle!==next.from_handle||row.created_at!==next.created_at)return {};
   return {other:inboxMessage(row),held:rows.filter(r=>r!==next).map(r=>r.id.split(':')[0])};
@@ -394,12 +413,13 @@ async function handle(req,env,ctx){
    // This optional read must not consume delivery alerts or change last_seen.
    if(m==='POST'){
      if(body.other_sender!==true)fail(400,'Bad inbox request');
-     return J(await otherInboxSender(db,who.home.home_id,t));
+     return J(await otherInboxSender(db,who.home.home_id,t,body.batch===true));
    }
    await db.prepare('UPDATE homes SET last_seen=? WHERE home_id=?').bind(t,who.home.home_id).run();const {results}=await db.prepare('SELECT * FROM messages WHERE to_home=? AND acked=0 AND expires_at>? ORDER BY created_at LIMIT 100').bind(who.home.home_id,t).all();
    const delivery_alerts=await pullDeliveryAlerts(db,who.handle,who.home.home_id);
-   const can_read_other=results.length===100&&results.every(r=>r.from_handle===results[0].from_handle);
-   return J({messages:results.map(inboxMessage),cert_warning:certWarning(who.home.cert,t),delivery_alerts,...(can_read_other?{can_read_other}: {})});}
+   const senders=results.length===100?new Set(results.map(r=>r.from_handle)).size:0;
+   return J({messages:results.map(inboxMessage),cert_warning:certWarning(who.home.cert,t),delivery_alerts,
+     ...(senders===1?{can_read_other:true}:{}),...(senders===1||senders===2?{can_read_batch:true}:{})});}
  if(p==='/v2/ack'&&m==='POST'){if(!who.home)fail(401,'Home sign-in required');const ids=Array.isArray(body.ids)?body.ids:[];if(ids.length)await db.batch(ids.map(id=>db.prepare('UPDATE messages SET acked=1,envelope=? WHERE id=? AND to_home=?').bind('',id+':'+who.home.home_id,who.home.home_id)));return J({ok:true});}
  // Artifacts: ciphertext only (the key travels inside the sealed message). Sender must be allowed to message the recipient.
  if(p==='/v2/blob'&&m==='POST'){if(!who.home)fail(401,'Home sign-in required');const to=u.searchParams.get('to')||'';if(!HANDLE.test(to))fail(400,'Bad handle');

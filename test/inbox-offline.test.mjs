@@ -854,3 +854,189 @@ test('a transport that ignores cancellation cannot keep the daemon waiting for a
     if (child.exitCode === null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
   }
 });
+
+function batchRelay(f) {
+  f.add('carol');
+  for (let i = 1; i < 100; i++) f.messages.push({...f.messages[0], id: 'front' + i});
+  const messages = f.messages.slice();
+  const b = {messages, polls: 0, posts: 0};
+  f.stall = (req, res) => {
+    if (b.interrupt?.(req, res)) return true;
+    if (req.url === '/v2/identity/carol' || req.url === '/v2/identity/bob') {
+      res.writeHead(503);
+      res.end('{}');
+    } else if (req.url !== '/v2/inbox') return false;
+    else if (req.method === 'POST') {
+      b.posts++;
+      const rows = f.messages.filter(m => !f.acks.includes(m.id));
+      const others = rows.filter(m => m.from_handle === 'alice').slice(0, 20).map(m => ({...m, created_at: 1}));
+      const body = {ids: rows.map(m => m.id), others: structuredClone(others)};
+      b.mutate?.(body);
+      res.end(JSON.stringify(body));
+    } else {
+      b.polls++;
+      res.end(JSON.stringify({messages, can_read_batch: true, ...b.flags}));
+    }
+    return true;
+  };
+  return b;
+}
+
+test('a second outage on row 100 can extend only a complete ordered snapshot with one verified sender', async t => {
+  const f = await fixture(t), b = batchRelay(f);
+  b.messages[99].from_handle = 'bob';
+  const ids = b.messages.map(m => m.id);
+  const first = f.add('alice');
+  f.messages.push({...b.messages[0], id: 'held'});
+  const second = f.add('alice');
+  const home = new Home({relay: f.relay, state: f.state, fetchImpl: httpFetch});
+  const invalid = [
+    s => s.ids.reverse(), s => s.ids.push(first), s => s.ids.pop(), s => s.others.reverse(),
+    s => s.others[0].created_at++, s => s.others[0].id = ids[0], s => s.others[0].from_handle = 'bob',
+    s => s.others[1].from_handle = 'david', s => delete s.others[1].envelope, s => s.others[1] = null,
+    s => s.others[0].envelope.ct = '💬'.repeat(17000),
+    s => s.others = Array.from({length: 21}, () => s.others[0]),
+    s => s.ids.push(...Array.from({length: 98}, (_, i) => 'overflow' + i))
+  ];
+  for (b.mutate of invalid) {
+    const box = await home.inbox();
+    assert.deepEqual(box.messages, []);
+    assert.deepEqual(box.rejected, []);
+    assert.deepEqual(box.deferred, ids);
+    assert.deepEqual(f.lookups, []);
+  }
+  assert.equal(b.posts, invalid.length);
+  b.mutate = s => { s.others[1].to_agent = 'wrong'; };
+  const checked = await home.inbox();
+  assert.deepEqual(checked.messages.map(m => m.id), [first]);
+  assert.deepEqual(checked.rejected.map(m => [m.id, m.error]), [[second, 'routing mismatch']]);
+  assert.deepEqual(checked.deferred, [...ids, 'held']);
+  assert.deepEqual(f.lookups.splice(0), ['alice']);
+  b.mutate = null;
+  for (b.flags of [{delivery_alerts: [{id: 'once'}]}, {cert_warning: {status: 'expired'}}]) {
+    const box = await home.inbox();
+    assert.deepEqual(box.deferred, ids);
+    assert.deepEqual(box.delivery_alerts, b.flags.delivery_alerts ?? []);
+    assert.deepEqual(box.cert_warning, b.flags.cert_warning ?? null);
+  }
+  assert.equal(b.posts, invalid.length + 1);
+  assert.deepEqual(f.acks, []);
+});
+
+test('a batch cannot add lookups after a stale directory or apply a suffix after timeout', async t => {
+  const f = await fixture(t), b = batchRelay(f), ids = b.messages.map(m => m.id);
+  const fresh = f.add('alice'), delayed = f.add('alice'), tail = f.add('alice');
+  f.messages.push({...b.messages[0], id: 'held'});
+  const home = new Home({relay: f.relay, state: f.state, fetchImpl: httpFetch});
+  let clock = 0, checks = 0, controller, snapshot;
+  t.mock.method(performance, 'now', () => clock);
+  const check = home.pins.check.bind(home.pins);
+  t.mock.method(home.pins, 'check', (...args) => {
+    if (++checks === 2) {
+      clock += 201;
+      controller?.abort(new Error('poll deadline'));
+    }
+    return check(...args);
+  });
+  const first = await home.inbox();
+  assert.deepEqual(first.messages.map(m => m.id), [fresh]);
+  assert.deepEqual(first.deferred, [...ids, delayed, tail, 'held']);
+  assert.deepEqual(first.rejected, []);
+  assert.deepEqual(f.lookups.splice(0), ['alice']);
+  checks = 0;
+  controller = new AbortController();
+  await assert.rejects(home.inbox({signal: controller.signal, onPage: read => { snapshot = read; }}), /poll deadline/);
+  const partial = snapshot();
+  assert.deepEqual(partial.messages, []);
+  assert.deepEqual(partial.rejected, []);
+  assert.deepEqual(partial.deferred, [...ids, fresh, delayed, tail, 'held']);
+  assert.deepEqual(f.acks, []);
+});
+
+test('interrupted batch responses and directory backoff leave all unprocessed rows available', async t => {
+  const f = await fixture(t), b = batchRelay(f), ids = b.messages.map(m => m.id);
+  const extra = [f.add('alice'), f.add('alice')];
+  for (const fetchImpl of [httpFetch, fetch]) {
+    const home = new Home({relay: f.relay, state: f.state, fetchImpl});
+    for (const path of ['/v2/inbox', '/v2/identity/alice']) {
+      let calls = 0;
+      b.interrupt = (req, res) => {
+        if (req.url !== path || (req.method === 'GET' && path === '/v2/inbox')) return false;
+        calls++;
+        res.writeHead(path === '/v2/inbox' ? 200 : 429, {'content-length': 1000});
+        res.write('{"partial":');
+        setTimeout(() => req.socket.destroy(), 10);
+        return true;
+      };
+      const lost = await home.inbox();
+      assert.deepEqual(lost.messages, []);
+      assert.deepEqual(lost.rejected, []);
+      assert.deepEqual(lost.deferred, path === '/v2/inbox' ? ids : [...ids, ...extra]);
+      assert.equal(calls, 1);
+      assert.deepEqual(f.acks, []);
+    }
+    b.interrupt = null;
+    assert.deepEqual((await home.inbox()).messages.map(m => m.id), extra);
+  }
+});
+
+test('one-shot keeps simultaneous waiting rows and ACKs a verified reply once during a batch outage', async t => {
+  const f = await fixture(t), b = batchRelay(f), opts = localHome(t, f);
+  const first = f.add('alice', {text: 'first'}), reply = f.add('alice', {in_reply_to: 'prior', text: 'reply'});
+  const last = f.add('alice', {text: 'last'});
+  const run = async () => JSON.parse((await promisify(execFile)(process.execPath, [main, 'once', 'inbox'],
+    {...opts, timeout: 8000})).stdout);
+  for (const poll of [1, 2]) {
+    const box = await run();
+    assert.deepEqual(box.waiting.map(m => m.id), [first, last]);
+    assert.deepEqual(box.replies_to_you.map(m => m.id), poll === 1 ? [reply] : []);
+    assert.equal(box.deferred, 100);
+    assert.equal(box.rejected, 0);
+    assert.deepEqual(f.acks, [reply]);
+    assert.equal(existsSync(join(opts.cwd, 'once.lock')), false);
+  }
+  assert.equal(b.posts, 2);
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(join(opts.cwd, 'once-pending.json')))), [first, last]);
+});
+
+test('a full history protects late and hidden batch replays without ACKing busy or deferred rows', async t => {
+  const f = await fixture(t), b = batchRelay(f), opts = localHome(t, f);
+  Object.assign(opts.env, {AIM_PORT: '0', AIM_AGENTS: 'local', AIM_POLL_MS: '200'});
+  const file = name => join(opts.cwd, name);
+  const targets = Array.from({length: 17}, (_, i) => ({id: 'm' + i, thread: 'local', text: 'item', at: Date.now(), status: 'sent'}));
+  targets[0].reactions = [{emoji: '👀', from: '@alice/claude', at: Date.now()}];
+  writeFileSync(file('threads.jsonl'), targets.map(m => JSON.stringify(m)).join('\n') + '\n');
+  const fresh = targets.map(row => f.add('alice', {receipt: 'delivered', for: row.id}, 'claude', 'me'));
+  const busy = f.add('alice', {text: 'waiting', attachment: {blob: 'paused'}}, 'claude', 'local');
+  const reaction = f.add('alice', {reaction: {emoji: '👀', for: 'm0'}}, 'claude', 'me');
+  const job = f.add('alice', {text: 'already done'}, 'claude', 'local');
+  const hidden = f.add('carol', {text: 'still unavailable'}, 'claude', 'local');
+  writeFileSync(file('handled.json'), JSON.stringify([reaction, job, hidden, ...Array.from({length: 1997}, (_, i) => 'old' + i)]));
+  let attempts = 0;
+  b.interrupt = req => {
+    if (req.url !== '/v2/blob/paused') return false;
+    attempts++;
+    return true; // Hold the attachment open until the test daemon stops.
+  };
+  const child = spawn(process.execPath, [main], opts);
+  try {
+    const end = Date.now() + 15000;
+    while (b.posts < 4 || !fresh.every(id => f.acks.includes(id)) || !attempts) {
+      assert.equal(child.exitCode, null);
+      assert.ok(Date.now() < end, 'batch did not progress through repeated polls');
+      await sleep(20);
+    }
+    assert.equal(attempts, 1);
+    assert.deepEqual(f.acks.filter(id => id !== reaction && id !== job).sort(), fresh.slice().sort());
+    const saved = JSON.parse(readFileSync(file('handled.json')));
+    assert.equal(saved.length, 2000);
+    assert.ok([reaction, job, hidden, ...fresh].every(id => saved.includes(id)));
+    assert.equal(saved.includes(busy), false);
+    const rows = readFileSync(file('threads.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(rows.some(row => row.patch?.reactions || row.id === job), false);
+    assert.deepEqual(rows.filter(row => row.patch?.status === 'delivered' && row.id !== busy).map(row => row.id),
+      targets.map(m => m.id));
+  } finally {
+    if (child.exitCode === null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
+  }
+});
