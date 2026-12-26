@@ -11,6 +11,60 @@ function readApiInfo(){
 }
 const Q=path.join(DIR,'queue',AGENT);
 async function rdAsync(d){try{const fs=(await fsp.readdir(d)).filter(f=>f.endsWith('.json'));return (await Promise.all(fs.map(f=>fsp.readFile(path.join(d,f),'utf8').then(s=>JSON.parse(s)).catch(()=>null)))).filter(Boolean);}catch{return [];}}
+// Task backlogs are unbounded. Share a small file budget across overlapping
+// aim_inbox and aim_wait calls so a full directory does not exhaust descriptors.
+const TASK_READ_LIMIT=8, waitingReaders=[];
+let freeReaders=TASK_READ_LIMIT;
+async function readTaskFile(file){
+  if(freeReaders)freeReaders--;
+  else await new Promise(resolve=>waitingReaders.push(resolve));
+  try{return await fsp.readFile(file,'utf8');}catch{return null;}
+  finally{
+    const resume=waitingReaders.shift();
+    if(resume)resume();
+    else freeReaders++;
+  }
+}
+function taskVersion(st){
+  return [st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].join('/');
+}
+async function takeTasks(dir){
+  let files;
+  try{files=(await fsp.readdir(dir)).filter(f=>f.endsWith('.json'));}catch{return [];}
+  const bodies=new Array(files.length),versions=[];
+  let next=0;
+  async function worker(){
+    while(next<files.length){
+      const i=next++,file=path.join(dir,files[i]);
+      try{versions[i]=taskVersion(await fsp.stat(file,{bigint:true}));}catch{}
+      bodies[i]=await readTaskFile(file);
+    }
+  }
+  await Promise.all(Array.from({length:Math.min(files.length,TASK_READ_LIMIT)},worker));
+  const rows=[],seen=path.join(dir,'seen');
+  for(let i=0;i<files.length;i++){
+    const body=bodies[i];
+    bodies[i]=null;
+    let task;
+    try{task=JSON.parse(body);}catch{continue;}
+    if(!task)continue;
+    if(!rows.length)await fsp.mkdir(seen,{recursive:true});
+    rows.push(task);
+    const name=files[i],file=path.join(dir,name);
+    if(name!==task.id+'.json')continue;
+    // Run now can rewrite this ID. Check at dispatch, after any slow reads
+    // or earlier moves. A writer can still race the rename itself.
+    try{
+      const current=taskVersion(statSync(file,{bigint:true}));
+      if(current!==versions[i]){
+        if(await readTaskFile(file)!==body)continue;
+        if(taskVersion(statSync(file,{bigint:true}))!==current)continue;
+      }
+      await fsp.rename(file,path.join(seen,name));
+    }catch{} // Leave unverified or unmoved files pending.
+  }
+  return rows;
+}
 const api=async(p,body,method='POST')=>{const {port,tok}=readApiInfo();
   const r=await httpFetch(`http://127.0.0.1:${port}${p}`,{method,headers:{'x-aim-token':tok,...(body!==undefined?{'content-type':'application/json'}:{})},...(body!==undefined?{body:JSON.stringify(body)}:{})});return {status:r.status,...await r.json()};};
 const apiGet=async(p)=>{const {port,tok}=readApiInfo();
@@ -112,7 +166,7 @@ async function callHome(n,a){
   if(n==='aim_task_release')return api('/api/task/release',{agent:AGENT,id:a.id});
   if(n==='aim_suggest')return api('/api/suggestions/push',{from:AGENT,label:a.label,subtitle:a.subtitle,kind:a.kind,to:a.to,title:a.title,text:a.text,notify:a.notify});
   if(n==='aim_inbox'){const R=path.join(Q,'replies'),rs=await rdAsync(R);if(rs.length){await fsp.mkdir(path.join(R,'seen'),{recursive:true});for(const r of rs)await fsp.rename(path.join(R,r.in_reply_to+'.json'),path.join(R,'seen',r.in_reply_to+'.json')).catch(()=>{});}
-    const TD=path.join(Q,'tasks'),ts=await rdAsync(TD);if(ts.length){await fsp.mkdir(path.join(TD,'seen'),{recursive:true});for(const t of ts)await fsp.rename(path.join(TD,t.id+'.json'),path.join(TD,'seen',t.id+'.json')).catch(()=>{});}
+    const ts=await takeTasks(path.join(Q,'tasks'));
     let recent_thread=[];
     try{const {port,tok}=readApiInfo();
       const tr=await httpFetch(`http://127.0.0.1:${port}/api/threads/${encodeURIComponent(AGENT)}?limit=5`,{headers:{'x-aim-token':tok},signal:AbortSignal.timeout(3000)}).then(r=>r.ok?r.json():null);
