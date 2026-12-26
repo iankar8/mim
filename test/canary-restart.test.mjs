@@ -1,29 +1,50 @@
 // A daemon restart must not re-ask the LLM if a real canary passed recently for the same CLI version;
 // a failed, expired or other-version record must still canary at once.
+import fs from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
+import {spawn} from 'node:child_process';
+import {createServer} from 'node:http';
+import {once} from 'node:events';
+import {setTimeout as wait} from 'node:timers/promises';
+import {fileURLToPath} from 'node:url';
 import test from 'node:test';import assert from 'node:assert/strict';
-import {mkdtempSync,writeFileSync,mkdirSync,chmodSync,readFileSync,existsSync,rmSync} from 'node:fs';import os from 'node:os';import path from 'node:path';
+import {mkdtempSync,writeFileSync,mkdirSync,chmodSync,readFileSync,existsSync,rmSync,symlinkSync,unlinkSync} from 'node:fs';import os from 'node:os';import path from 'node:path';
 const T=mkdtempSync(path.join(os.tmpdir(),'aim-canrestart-'));mkdirSync(path.join(T,'bin'));mkdirSync(path.join(T,'home'));
 const LOG=path.join(T,'calls.log');
 writeFileSync(path.join(T,'bin','claude'),`#!/bin/sh
-if [ "$1" = "--version" ]; then echo "\${FAKE_VER:-2.1.0 (Claude Code)}"; exit 0; fi
+if [ "$1" = "--version" ]; then echo version >> "${LOG}.versions"; echo "\${FAKE_VER:-2.1.0 (Claude Code)}"; exit 0; fi
 IN=$(cat); echo llm >> "${LOG}"
-if [ -n "$FAKE_FAIL" ]; then echo '{"is_error":true,"result":"Not logged in · Please run /login"}'; exit 1; fi
+if [ "$FAKE_FAIL" = "quota" ]; then echo '{"is_error":true,"result":"usage limit reached"}'; exit 1; fi
+if [ -n "$FAKE_FAIL" ] || [ -f "$HOME/deny" ]; then echo '{"is_error":true,"result":"Not logged in · Please run /login"}'; exit 1; fi
+printf '{"counter":%d}' "$$" > "$HOME/.claude.json"
 N=$(printf '%s' "$IN" | grep -o 'number [0-9]*' | head -1 | grep -o '[0-9]*')
+if [ -f "$HOME/wrong" ] && [ "$N" -ge 100 ]; then N=0; fi
 echo "{\\"is_error\\":false,\\"result\\":\\"$N\\",\\"usage\\":{}}"`);chmodSync(path.join(T,'bin','claude'),0o755);
-process.env.PATH=path.join(T,'bin')+':'+process.env.PATH;process.env.AIM_HOME_DIR=path.join(T,'home');process.env.AIM_AGENTS='claude';
+const home=path.join(T,'home'),bin=path.join(T,'bin');
+writeFileSync(path.join(bin,'security'),`#!/bin/sh
+case "$1:$5" in
+find-generic-password:fixture) /bin/cat "$HOME/secrets/fixture.json";;
+find-generic-password:*) exit 44;;
+*) exit 0;;
+esac
+`,{mode:0o700});
+Object.assign(process.env,{HOME:home,PATH:bin+':/usr/bin:/bin',AIM_HOME_DIR:home,AIM_AGENTS:'claude'});
+for(const k of ['CLAUDE_CONFIG_DIR','AIM_AGENT_PREFIX','FAKE_VER','FAKE_FAIL','ANTHROPIC_MODEL','AIM_CLAUDE_LEAN'])delete process.env[k];
 delete process.env.AIM_CANARY_EVERY_MS;
 const SF=path.join(T,'home','canary-state.json');
 const llmCalls=()=>existsSync(LOG)?readFileSync(LOG,'utf8').split('\n').filter(Boolean).length:0;
 let gen=0;const boot=async()=>(await import('../home/adapters.mjs?restart='+(++gen))).adapters.claude; // fresh module = fresh in-memory canary cache, like a daemon restart
+test.beforeEach(()=>rmSync(SF,{force:true}));
 test.after(()=>rmSync(T,{recursive:true,force:true}));
 
 test('restart reuses a recent canary pass for the same CLI version',async()=>{
-  assert.equal(await (await boot()).health(),true);assert.equal(llmCalls(),1,'first boot runs one real canary');
+  const start=llmCalls();assert.equal(await (await boot()).health(),true);assert.equal(llmCalls(),start+1,'first boot runs one real canary');
   const rec=JSON.parse(readFileSync(SF,'utf8')).claude;assert.equal(rec.ok,true);assert.ok(rec.at>0&&rec.key);
   for(let i=0;i<4;i++)assert.equal(await (await boot()).health(),true);
-  assert.equal(llmCalls(),1,'4 restarts within the canary interval send no LLM prompt');
+  assert.equal(llmCalls(),start+1,'4 restarts within the canary interval send no LLM prompt');
 });
 test('a new CLI version, an expired pass or a saved failure canaries at once',async()=>{
+  await (await boot()).health();
   process.env.FAKE_VER='2.2.0 (Claude Code)';const n0=llmCalls();
   assert.equal(await (await boot()).health(),true);assert.equal(llmCalls(),n0+1,'version change re-canaries');
   assert.equal(await (await boot()).health(),true);assert.equal(llmCalls(),n0+1,'and the new pass is reused');
@@ -39,6 +60,166 @@ test('a new CLI version, an expired pass or a saved failure canaries at once',as
   delete process.env.FAKE_VER;
 });
 test('a pass stamped in the future (clock moved back) is not trusted',async()=>{
-  const s=JSON.parse(readFileSync(SF,'utf8'));s.claude={...s.claude,ok:true,at:Date.now()+3600e3};writeFileSync(SF,JSON.stringify(s));
+  const ad=await boot();assert.equal(await ad.health(),true);
+  const s=JSON.parse(readFileSync(SF,'utf8'));s.claude.at=Date.now()+3600e3;writeFileSync(SF,JSON.stringify(s));
   const n0=llmCalls();await (await boot()).health();assert.equal(llmCalls(),n0+1);
+  assert.equal(JSON.parse(readFileSync(SF,'utf8')).claude.key,s.claude.key,'same version and key');
+});
+
+test('same version with a different PATH, executable or settings needs a new answer',async t=>{
+  const prev=process.env.PATH;
+  t.after(()=>{process.env.PATH=prev;delete process.env.CLAUDE_CONFIG_DIR;});
+  const other=path.join(T,'other'),link=path.join(other,'claude');
+  mkdirSync(other);symlinkSync(path.join(bin,'claude'),link);
+  const ad=await boot();await ad.health();let calls=llmCalls();
+  const probe=async a=>{assert.equal(await a.health(),true);assert.equal(llmCalls(),++calls);};
+  process.env.PATH=other+':'+prev;
+  await probe(await boot());
+  writeFileSync(path.join(other,'other-cli'),readFileSync(path.join(bin,'claude')),{mode:0o700});
+  unlinkSync(link);symlinkSync('other-cli',link);
+  const running=await boot();await probe(running);
+  const cfg=path.join(home,'.claude');mkdirSync(cfg);
+  writeFileSync(path.join(cfg,'settings.json'),'{"model":"small"}');await probe(running);
+  writeFileSync(path.join(cfg,'settings.local.json'),'{"model":"other"}');await probe(await boot());
+  process.env.CLAUDE_CONFIG_DIR=other;await probe(await boot());
+  assert.equal(await (await boot()).health(),true);assert.equal(llmCalls(),calls);
+});
+
+const task={own:true,from:{handle:'fixture',agent:'me'},text:'Test the local runner'};
+test('a failed task invalidates a warm pass in memory and on disk before any restart',async t=>{
+  t.after(()=>{delete process.env.FAKE_FAIL;});
+  await (await boot()).health();const ad=await boot();
+  process.env.FAKE_FAIL='1';
+  const n=llmCalls();assert.equal(await ad.health(),true);assert.equal(llmCalls(),n);
+  await assert.rejects(ad.run(task),/Not logged in/);
+  assert.equal(JSON.parse(readFileSync(SF,'utf8')).claude.ok,false);
+  assert.equal(await ad.health(),false);assert.equal(llmCalls(),n+2,'task and fresh check');
+  assert.equal(await (await boot()).health(),false);assert.equal(llmCalls(),n+3);
+});
+
+test('a failed local self-test cannot reuse a pass when a cooldown ends without restarting',async t=>{
+  t.after(()=>{delete process.env.FAKE_FAIL;});
+  const ad=await boot();assert.equal(await ad.health(),true);
+  process.env.FAKE_FAIL='quota';
+  await assert.rejects(ad.run({...task,id:'st_fixture',canary:true}),/usage limit/);
+  assert.equal(JSON.parse(readFileSync(SF,'utf8')).claude.ok,false);
+  const n=llmCalls();assert.equal(await ad.health(),false);assert.equal(llmCalls(),n+1);
+});
+
+test('failed cache replacement cannot mask a successful answer or leave a stale pass',async t=>{
+  const ad=await boot();assert.equal(await ad.health(),true);
+  const rename=fs.renameSync;
+  const stub=t.mock.method(fs,'renameSync',(src,dst)=>{
+    if(dst===SF)throw new Error('fixture replacement failure');
+    return rename(src,dst);
+  });
+  syncBuiltinESMExports();
+  try{
+    process.env.FAKE_VER='changed';assert.equal(await ad.health(),true);
+    assert.equal(JSON.parse(readFileSync(SF,'utf8')).claude.ok,true);
+    process.env.FAKE_FAIL='quota';await assert.rejects(ad.run(task),/usage limit/);
+    assert.equal(existsSync(SF),false);
+  }finally{
+    stub.mock.restore();syncBuiltinESMExports();delete process.env.FAKE_VER;delete process.env.FAKE_FAIL;
+  }
+});
+
+test('an older version probe or answer cannot restore a pass after a failure',async t=>{
+  t.after(()=>{delete process.env.FAKE_FAIL;});
+  const ad=await boot();await ad.health();
+  const warm=ad.health();ad.invalidateCanary();
+  assert.equal(await warm,null);assert.equal(JSON.parse(readFileSync(SF,'utf8')).claude.ok,false);
+  const realRun=ad.run.bind(ad);
+  let started,finish;
+  const gate=new Promise(resolve=>{started=resolve;});
+  ad.run=m=>m.canary?new Promise(resolve=>{finish=()=>resolve(m.text.match(/number (\d+)/)[1]);started();}):realRun(m);
+  const old=ad.health();await gate;
+  process.env.FAKE_FAIL='1';await assert.rejects(ad.run(task),/Not logged in/);
+  finish();assert.equal(await old,null);assert.equal(JSON.parse(readFileSync(SF,'utf8')).claude.ok,false);
+  assert.equal(await (await boot()).health(),false);
+});
+
+test('daemon ignores a pass saved with an expired cooldown and healthy polls never renew it',async()=>{
+  const sec=path.join(home,'secrets');mkdirSync(sec);
+  writeFileSync(path.join(sec,'fixture.json'),JSON.stringify({handle:'fixture',api_token:'fixture',home:{handle:'fixture',home_id:'local',home_token:'fixture',agents:[]}}));
+  await (await boot()).health();const n=llmCalls();
+  writeFileSync(path.join(home,'agent-health.json'),JSON.stringify({claude:{code:'out_of_usage',at:Date.now(),until:Date.now()-1}}));
+  const versions=()=>readFileSync(LOG+'.versions','utf8').trim().split('\n').length;
+  const v=versions();
+  const child=spawn(process.execPath,[fileURLToPath(new URL('../home/main.mjs',import.meta.url))],{
+    cwd:home,stdio:'ignore',env:{HOME:home,PATH:process.env.PATH,AIM_HOME_DIR:home,AIM_KEY_NS:'fixture',AIM_AGENTS:'claude',
+      AIM_PORT:'0',AIM_RELAY:'http://127.0.0.1:1',AIM_NO_UPDATE:'1',AIM_NO_TRACK:'1',AIM_NO_RELAUNCH:'1',
+      AIM_NO_MCP_AUTOCONFIG:'1',AIM_PROJECTS_IDLE_SYNC:'0',AIM_SELFTEST:'0',AIM_CANARIES_MS:'75',AIM_CANARY_EVERY_MS:'900'}});
+  const until=async fn=>{
+    const end=Date.now()+6000;
+    while(!fn()){assert.equal(child.exitCode,null);assert.ok(Date.now()<end,'daemon did not recheck');await wait(20);}
+  };
+  try{
+    await until(()=>llmCalls()>n||versions()>v+1);
+    assert.equal(llmCalls(),n+1,'first poll after cooldown ignores the old pass');
+    await until(()=>JSON.parse(readFileSync(SF,'utf8')).claude.ok===true);
+    writeFileSync(path.join(home,'deny'),'1');
+    await until(()=>JSON.parse(readFileSync(SF,'utf8')).claude.ok===false);
+    assert.equal(llmCalls(),n+2,'one recovery and one due check');
+  }finally{
+    if(child.exitCode===null&&!child.signalCode){const exit=once(child,'exit');child.kill();await exit;}
+    rmSync(path.join(home,'deny'),{force:true});
+  }
+});
+
+test('a nonempty wrong local self-test answer invalidates a pass and cannot report recovery',async t=>{
+  const A=await import('../client/aim.mjs');await A.ready;
+  const dir=mkdtempSync(path.join(T,'roundtrip-')),device=A.newDevice(),identity=A.newIdentity();
+  const local={handle:'fixture',home_id:'local',agents:['claude','local']};
+  const cert=A.certify(identity,{...local,sign_key:device.sign_pub,box_key:device.box_pub});
+  mkdirSync(path.join(dir,'secrets'));mkdirSync(path.join(dir,'queue/local'),{recursive:true});
+  writeFileSync(path.join(dir,'secrets/fixture.json'),JSON.stringify({...local,api_token:'fixture',account_token:'fixture',home:{...local,home_token:'fixture',device}}));
+  writeFileSync(path.join(dir,'queue/local/canary-state.json'),JSON.stringify({ok:true,at:Date.now()}));
+  // Only this disposable home sees the sealed questions and replies.
+  const messages=[];let question;
+  const relay=createServer(async(req,res)=>{
+    let body={ok:true,homes:[],tasks:[]};
+    if(req.url==='/v2/identity/fixture')body={identity_key:identity.pub,homes:[{home_id:'local',cert}]};
+    if(req.url==='/v2/inbox')body={messages:messages.splice(0)};
+    if(req.url==='/v2/send'){
+      let raw='';for await(const part of req)raw+=part;
+      const m=JSON.parse(raw);
+      messages.push({id:m.id,from_handle:'fixture',from_home:'local',to_agent:m.to_agent,envelope:m.copies[0].envelope});
+      if(m.to_agent==='claude')question=messages.at(-1);
+    }
+    res.end(JSON.stringify(body));
+  });
+  relay.listen(0,'127.0.0.1');await once(relay,'listening');t.after(()=>relay.close());
+  const reserve=createServer();reserve.listen(0,'127.0.0.1');await once(reserve,'listening');
+  const port=reserve.address().port;await new Promise(done=>reserve.close(done));
+  const child=spawn(process.execPath,[fileURLToPath(new URL('../home/main.mjs',import.meta.url))],{
+    cwd:dir,stdio:'ignore',env:{HOME:dir,PATH:process.env.PATH,AIM_HOME_DIR:dir,AIM_KEY_NS:'fixture',AIM_AGENTS:local.agents.join(','),
+      AIM_PORT:String(port),AIM_RELAY:'http://127.0.0.1:'+relay.address().port,AIM_POLL_MS:'40',AIM_SELFTEST:'0',
+      AIM_NO_UPDATE:'1',AIM_NO_TRACK:'1',AIM_NO_RELAUNCH:'1',AIM_NO_MCP_AUTOCONFIG:'1',AIM_PROJECTS_IDLE_SYNC:'0'}});
+  t.after(async()=>{if(child.exitCode===null&&!child.signalCode){const exit=once(child,'exit');child.kill();await exit;}});
+  const file=path.join(dir,'canary-state.json'),end=Date.now()+6000;
+  while(!existsSync(file)){assert.equal(child.exitCode,null);assert.ok(Date.now()<end);await wait(15);}
+  const request=async(name,body)=>{
+    const r=await fetch('http://127.0.0.1:'+port+'/api/'+name,{headers:{'x-aim-token':'fixture'},method:body?'POST':'GET',body:body&&JSON.stringify(body)});
+    assert.equal(r.status,200);return r.json();
+  };
+  assert.equal(JSON.parse(readFileSync(file,'utf8')).claude.ok,true);
+  writeFileSync(path.join(dir,'wrong'),'1');
+  for(let i=0;i<2;i++){
+    const r=await request('selftest',{agent:'claude',timeout_s:5});
+    assert.match(r.health.bad[0].reason,/wrong number/);
+    assert.equal(JSON.parse(readFileSync(file,'utf8')).claude.ok,false);
+    assert.equal((await request('status')).agents.claude.state,'down');
+  }
+  // Deliver the same challenge under an expired request ID. Its nonempty reply cannot revive the CLI.
+  assert.ok(question);
+  const expired='st_expired',handled=path.join(dir,'handled.json'),deadline=Date.now()+5000;
+  messages.push({...question,id:expired});
+  while(!JSON.parse(readFileSync(handled,'utf8')).includes(expired)){
+    assert.ok(Date.now()<deadline,'late question was not handled');await wait(15);
+  }
+  assert.equal((await request('status')).agents.claude.state,'down');
+  unlinkSync(path.join(dir,'wrong'));
+  assert.equal((await request('selftest',{agent:'claude',timeout_s:5})).health.bad.length,0);
+  assert.equal((await request('status')).agents.claude.state,'up');
 });

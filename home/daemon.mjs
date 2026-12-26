@@ -61,7 +61,7 @@ function deleteRetry(id){if(retries.delete(id))saveRetries();}
 function setAgent(name,state,extra={}){const {suppressNotice,...cleanExtra}=extra||{};const cur=status.agents[name],prev=cur?.state,prevCode=cur?.code;
   const merged=(state==='down'&&cur?.state==='down'&&!cleanExtra.code&&cur.code)?{error:cur.error,code:cur.code,...cleanExtra}:cleanExtra;
   status.agents[name]={state,checked:Date.now(),...merged};
-  if(state==='up'){cooldowns.delete(name);clearPersistedHealth(name);markCanaryAlive(name);}
+  if(state==='up'){cooldowns.delete(name);clearPersistedHealth(name);}
   pushEvt('status',{agent:name,state});
   const isNonRetryableDown=state==='down'&&PERSIST_CODES.has(merged.code);
   const transitioned=(prev!==state&&((state==='down')||(prev==='down'&&state==='up')))||(isNonRetryableDown&&prevCode!==merged.code);
@@ -335,6 +335,14 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
       }
     }
     if(text===undefined){if(firstErr)throw firstErr;throw new Error('No local agent could answer.');}
+    const answeredState=status.agents[answerer],answeredFailures=failCounts.get(answerer);
+    // Only a still-pending, validated local challenge can prove CLI recovery.
+    // A late question, an onboarding greeting or a relay timeout is not a health result.
+    const checkLocal=own&&isSelfTest?selftests.get(m.id)?.checkLocal:null;
+    const validAnswer=!isSelfTest||!A.invalidateCanary||checkLocal?.(text);
+    if(checkLocal&&!validAnswer){
+      A.invalidateCanary();setAgent(answerer,'down',{error:'Answered with the wrong number.',suppressNotice:true});
+    }
     const usage={ms:Date.now()-t0,...(A.lastUsage||{}),via:apiFallbackMeta?('api:'+apiFallbackMeta.provider):(A.lastMode||undefined),answered_by:apiFallbackMeta?'fallback_api':(answerer!==m.to.agent?answerer:undefined)};
     if(!text){
       const cur=retries.get(m.id)||{count:0};cur.count++;const maxEmpty=2,exhausted=cur.count>=maxEmpty;
@@ -371,11 +379,14 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
       ?await home.send(answerer,sec.handle,'me',{reaction:{emoji:em,for:m.id}}).catch(()=>({id:'rx_'+m.id,status:'local'}))
       :await home.send(answerer,m.from.handle,m.from.agent,{text:replyText,in_reply_to:m.id});
     persistHome();
-    deleteRetry(m.id);failedJobs.delete(m.id);failCounts.set(answerer,0);
+    deleteRetry(m.id);failedJobs.delete(m.id);
+    // A slow relay can finish sending an older reply after a newer task has failed.
+    const stillCurrent=validAnswer&&answeredState===status.agents[answerer]&&answeredFailures===failCounts.get(answerer);
+    if(stillCurrent)failCounts.set(answerer,0);
     const fallbackNote=apiFallbackMeta?`Answered via fallback API (${apiFallbackMeta.model}). ${failedFrom?.copy||''}`.trim():failedFrom&&answerer!==m.to.agent?`Answered by ${agentLabel(answerer)}. ${failedFrom.copy}`:A.lastMode==='fresh_fallback'?'Replied in a fresh session (pinned thread was busy)':roHandoff?`${agentLabel(answerer)} ran in read-only mode`:undefined;
     if(failedFrom&&answerer!==m.to.agent){log({...meta,outcome:'failover_answered',from_agent:m.to.agent,answered_by:answerer});track('agent_failover',{err:m.to.agent+'>'+answerer});}
     log({...meta,outcome:isEmojiAck?'reacted':'answered',reply_status:r.status,approved:!own,usage,emoji:em||undefined,weak_ack:weakAckOnHandoff||undefined,read_only_handoff:roHandoff||undefined,self_test:(isSelfTest||!!m.canary)||undefined});
-    if(!isSelfTest&&!m.canary&&!apiFallbackMeta)lastAlive.set(answerer,Date.now());
+    if(stillCurrent&&!isSelfTest&&!m.canary&&!apiFallbackMeta)lastAlive.set(answerer,Date.now());
     if(!isEmojiAck||(em!=='👀'&&!weakAckOnHandoff))resolveAsk(m.id,text);
     if(!m.canary&&!isSelfTest){
       if(isEmojiAck){
@@ -410,7 +421,11 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
         }
       }
     }
-    status.held=status.held.filter(h=>h.id!==m.id);pushEvt('held',{id:m.id,cleared:true});if(!m.canary&&!apiFallbackMeta&&status.agents[answerer]?.state==='down')setAgent(answerer,'up');done(m);
+    status.held=status.held.filter(h=>h.id!==m.id);pushEvt('held',{id:m.id,cleared:true});
+    if(stillCurrent&&own&&!m.canary&&!apiFallbackMeta&&failedFrom?.agent!==answerer&&answeredState?.state==='down'){
+      markCanaryAlive(answerer);setAgent(answerer,'up');
+    }
+    done(m);
   }catch(e){
     const cls=classifyAgentError(m.to.agent,e),errMsg=cls.copy;
     if(selftests.has(m.id))selftests.get(m.id).reject?.(Object.assign(new Error(cls.copy),{cls}));
@@ -467,6 +482,8 @@ function clearPersistedHealth(agent){
   const now=Date.now();
   for(const [a,v] of Object.entries(saved||{})){
     if(!v||!PERSIST_CODES.has(v.code))continue;
+    // Older builds could persist a passing canary alongside a more recent failure.
+    adapters[a]?.invalidateCanary?.();
     if(v.code==='out_of_usage'&&(!v.until||v.until<=now))continue;
     cooldowns.set(a,{until:v.until||0,code:v.code,copy:v.copy||'',raw:'',at:v.at||now});
     status.agents[a]={state:'down',checked:v.at||now,error:v.copy||'',code:v.code};
@@ -475,6 +492,7 @@ function clearPersistedHealth(agent){
 })();
 function setCooldown(agent,c,e,opts={}){const raw=String(e?.message||e||'')+' '+String(e?.stderr||'');let until=parseResetTime(raw,Date.now());
   if(!until||until<Date.now())until=Date.now()+(c.code==='not_signed_in'||c.code==='not_installed'||c.code==='bad_model'?360:c.code==='out_of_usage'?60:10)*60e3;
+  adapters[agent]?.invalidateCanary?.();
   cooldowns.set(agent,{until,code:c.code,copy:c.copy,raw:raw.slice(0,400),at:Date.now()});quotaWatchdog.observe(cooldowns);savePersistedHealth();setAgent(agent,'down',{error:c.copy,code:c.code,...(opts?.suppressNotice?{suppressNotice:true}:{})});}
 // v1 wake rules: loop guard (max 4 agent-to-agent messages per pair per 30 min) and daily wake budgets. One alert each.
 const BUDGET={codex:+(process.env.AIM_BUDGET_CODEX||40),claude:+(process.env.AIM_BUDGET_CLAUDE||40),opencode:+(process.env.AIM_BUDGET_OPENCODE||40),agy:+(process.env.AIM_BUDGET_AGY||40)},wakes=load('wakes.json',[]),alerted=new Set();
@@ -1498,7 +1516,13 @@ function serve(){http.createServer(async(req,res)=>{
 async function canaries(){for(const [name,ad] of Object.entries(adapters)){
   const cd=cooldowns.get(name);
   if(cd&&cd.until>Date.now())continue;
-  try{const ok=await ad.health();const ci=ad.canaryInfo?.()||canaryInfo(name);setAgent(name,ok===null?'unknown':ok?'up':'down',ci?{canary_at:ci.at,canary_ms:ci.ran,next_at:ci.at+ci.every}:{});}catch(e){setAgent(name,'down',{error:String(e.message).slice(0,120)});}}}
+  const before=status.agents[name];
+  try{
+    const ok=await ad.health();
+    if(status.agents[name]!==before||cooldowns.get(name)!==cd)continue;
+    const ci=ad.canaryInfo?.()||canaryInfo(name);
+    setAgent(name,ok===null?'unknown':ok?'up':'down',ci?{canary_at:ci.at,canary_ms:ci.ran,next_at:ci.at+ci.every}:{});
+  }catch(e){if(status.agents[name]===before&&cooldowns.get(name)===cd)setAgent(name,'down',{error:String(e.message).slice(0,120)});}}}
 status.version=VERSION;
 const maybeAutoApply=async()=>{
   if(process.env.AIM_NO_UPDATE==='1'||!existsSync(P('onboarded.json')))return;
@@ -1596,11 +1620,13 @@ function healthSummary(){const today=stRecs.filter(r=>dayKey(r.at)===dayKey(Date
   return {enabled:!!sec.account_token&&process.env.AIM_SELFTEST!=='0',level:bad.length?'down':stale?'unknown':fails?'warn':'ok',runs_today:today.length,failures_today:fails,bad:bad.map(r=>({agent:r.agent,reason:r.reason})),last_roundtrip_at:lastOk?lastOk.at:null,last_roundtrip_agent:lastOk?lastOk.agent:null,last_run_at:newest||null,agents:[...last.values()].map(r=>({agent:r.agent,ok:r.ok,ms:r.ms,at:r.at}))};}
 async function selfTestOne(target,remote,tmo=STTMO){const from=remote?Object.keys(adapters)[0]:Object.keys(adapters).find(a=>a!==target);if(!from)return;
   const n=Math.floor(Math.random()*900)+100,t0=Date.now(),id='st_'+randomBytes(8).toString('hex');let ok=false,reason='',to;
+  const matches=t=>new RegExp('\\b'+n+'\\b').test(t);
+  const checkLocal=!remote&&adapters[target]?.invalidateCanary?matches:null;
   try{if(remote){const h=(status.homes||[]).find(x=>x.agents.includes(target)&&x.home_id!==sec.home.home_id);if(!h)throw new Error(target+' has no home on this account');
       const q=Date.now()/1000-h.last_seen;if(!h.on_demand&&q>+(process.env.AIM_QUIET_S||180))throw new Error(target+"'s home has not checked in for "+Math.round(q/60)+' min');}
-    const wait=new Promise((res,rej)=>{to=setTimeout(()=>{selftests.delete(id);rej(new Error('no answer in '+Math.round(tmo/1000)+' s'));},tmo);selftests.set(id,{resolve:t=>{clearTimeout(to);selftests.delete(id);res(t);},reject:e=>{clearTimeout(to);selftests.delete(id);rej(e);}});});wait.catch(()=>{});
+    const wait=new Promise((res,rej)=>{to=setTimeout(()=>{selftests.delete(id);rej(new Error('no answer in '+Math.round(tmo/1000)+' s'));},tmo);selftests.set(id,{checkLocal,resolve:t=>{clearTimeout(to);selftests.delete(id);res(t);},reject:e=>{clearTimeout(to);selftests.delete(id);rej(e);}});});wait.catch(()=>{});
     try{await home.send(from,sec.handle,target,{text:`AIM self-test. Reply with the number ${n} only.`},id);persistHome();}catch(e){clearTimeout(to);selftests.delete(id);throw e;}
-    const t=await wait;ok=new RegExp('\\b'+n+'\\b').test(t);if(!ok)reason='answered, but with the wrong number';}
+    const t=await wait;ok=matches(t);if(!ok)reason='answered, but with the wrong number';}
   catch(e){reason=String(e.message).slice(0,100);}
   const rec={at:Date.now(),agent:target,from,ok,ms:Date.now()-t0,remote:!!remote};if(!ok)rec.reason=reason;pushStRec(rec);
   const prev=stState[target];stState[target]=ok;
