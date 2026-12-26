@@ -115,11 +115,13 @@ export function certWarning(certOrJson, t = Math.floor(Date.now() / 1000)) {
 
 export async function pullDeliveryAlerts(db, handle, homeId) {
   await ensureDeliveryAlertsTable(db);
-  // Match the pending-only index in both OR branches. The same query works before
-  // the offline migration and after rollback. Break timestamp ties in insertion order.
+  // Before migration or after rollback, reject acknowledged rows once per scan row.
+  // Keep IS 0 in each branch for the partial index. An outer =0 instead of <>1
+  // can turn both seeks into a scan after ANALYZE on a single busy home.
   const { results } = await db.prepare(
     `SELECT id,kind,msg_id,task_id,to_agent,age_s,created_at,message FROM delivery_alerts
-     WHERE (acked IS 0 AND to_home=?) OR (acked IS 0 AND to_home IS NULL AND handle=?)
+     WHERE acked<>1 AND ((to_home=? AND acked IS 0)
+                      OR (to_home IS NULL AND handle=? AND acked IS 0))
      ORDER BY created_at,rowid LIMIT 20`
   ).bind(homeId, handle).all();
   if (results.length) {

@@ -42,6 +42,7 @@ function seed(sq) {
   put.run('da_other_home', 'ann', 'h2', 'unacked_slow', 100, 0);
   put.run('da_other_handle', 'bob', null, 'unacked_slow', 100, 0);
   put.run('da_acked', 'ann', 'h1', 'unacked_slow', 100, 1);
+  put.run('da_unknown_status', 'ann', 'h1', 'unacked_slow', 100, 2);
   for (let i = 0; i < 600; i++) put.run(`da_noise_${i}`, 'u' + (i % 50), i % 4 ? 'hx' + (i % 90) : null, 'unacked_slow', 100 + (i % 3) * 200, i % 2);
   // cleanup-style holes, then a late insert that ties with the earliest page
   sq.exec("DELETE FROM delivery_alerts WHERE acked=1 AND rowid % 3 = 0");
@@ -51,6 +52,41 @@ function seed(sq) {
 }
 
 const planOf = (sq, sql) => sq.prepare('EXPLAIN QUERY PLAN ' + sql).all('h1', 'ann').map((r) => r.detail).join(' | ');
+
+test('an unindexed poll discards each acknowledged alert before checking either destination', async (t) => {
+  const sq = new DatabaseSync(':memory:');
+  t.after(() => sq.close());
+  const db = d1(sq);
+  await ensureDeliveryAlertsTable(db);
+  sq.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+           INSERT INTO delivery_alerts(id,handle,to_home,kind,created_at,acked)
+           SELECT i,'ann',CASE WHEN i%2=0 THEN 'h1' END,'unacked_slow',500,1 FROM n`);
+  // A view counts column evaluations without relying on elapsed time or SQLite opcode numbers.
+  let ackChecks = 0, homeChecks = 0;
+  sq.function('read_ack', (v) => { ackChecks++; return v; });
+  sq.function('read_home', (v) => { homeChecks++; return v; });
+  sq.exec(`CREATE TEMP VIEW delivery_alerts AS
+    SELECT rowid,id,handle,read_home(to_home) AS to_home,kind,msg_id,task_id,to_agent,age_s,
+           created_at,read_ack(acked) AS acked,message FROM main.delivery_alerts`);
+  assert.deepEqual(await pullDeliveryAlerts(db, 'ann', 'h1'), []);
+  assert.equal(ackChecks, 1000);
+  assert.equal(homeChecks, 0);
+});
+
+test('a single busy home still gets both index searches after ANALYZE', async (t) => {
+  const sq = new DatabaseSync(':memory:');
+  t.after(() => sq.close());
+  sq.exec(migration);
+  sq.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+           INSERT INTO delivery_alerts(id,handle,to_home,kind,created_at,acked)
+           SELECT i,'u'||(i%31),CASE WHEN i%4<>0 THEN 'h1' END,'unacked_slow',i%6,0 FROM n;
+           ANALYZE`);
+  const seen = [];
+  assert.deepEqual(await pullDeliveryAlerts(d1(sq, seen), 'missing', 'other'), []);
+  const select = seen.find((s) => /^SELECT .* FROM delivery_alerts/.test(s));
+  const plan = planOf(sq, select);
+  assert.equal(plan.match(/SEARCH delivery_alerts USING INDEX idx_delivery_alerts_pending/g)?.length, 2, plan);
+});
 
 test('a first poll before migration creates the same table as the migration, without an index build', async (t) => {
   const sq = new DatabaseSync(':memory:');
@@ -111,6 +147,7 @@ for (const upgraded of [false, true]) for (const analyze of [false, true]) test(
     }
   }
   assert.equal(sq.prepare("SELECT acked FROM delivery_alerts WHERE id='da_other_handle'").get().acked, 0);
+  assert.equal(sq.prepare("SELECT acked FROM delivery_alerts WHERE id='da_unknown_status'").get().acked, 2);
 
   // Schema setup is memoized per db object: later polls run only the SELECT (and ack batch).
   const before = seen.length;
