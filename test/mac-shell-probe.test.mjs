@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 
 test('native setup drains the shell while it runs and bounds the wait for inherited stdout',
@@ -27,9 +27,14 @@ let row: [String: Any] = ["timeout": probe.timedOut, "paths": probe.paths]
 print(String(data: try JSONSerialization.data(withJSONObject: row), encoding: .utf8)!)
 `);
     const binary = join(root, 'probe');
-    execFileSync('swiftc', ['-O', join(root, 'main.swift'), '-o', binary], { timeout: 90_000 });
+    execFileSync('swiftc', ['-O', '-j', '1', '-num-threads', '1', join(root, 'main.swift'), '-o', binary], { timeout: 90_000 });
     const shell = join(root, 'fixture');
     writeFileSync(join(root, 'banner'), 'ordinary log ' + ' '.repeat(2_097_152) + '/not-a-path\n');
+    // Many filenames in two directories cross the byte limit before the real aliases.
+    const paths = Array.from({ length: 6000 }, (_, i) => `/${i % 2 ? 'B' : 'A'}/${String(i).padStart(88, 'x')}`);
+    writeFileSync(join(root, 'pressure'), [
+      '/cafe\u0301/codex', '/caf\u00e9/codex', ...paths, "alias claude='/C/claude'", 'tool=/A/codex',
+    ].join('\n'));
     writeFileSync(join(root, 'aliases'), [
       'status ' + '/x'.repeat(2048),
       'no match /prefix/rejected then cli=/one/codex and /ignored/agy',
@@ -50,6 +55,7 @@ case "$1" in
     exit 1 ;;
   trailing) echo /early/codex; /bin/cat "$HOME/banner" ;;
   aliases) /bin/cat "$HOME/aliases" ;;
+  pressure) /bin/cat "$HOME/pressure" ;;
   inherited)
     (/bin/sleep 1.5; echo /late/node) &
     echo /early/codex ;;
@@ -80,6 +86,10 @@ esac
     assert.deepEqual(run('aliases', 0.75), { timeout: false, paths: [
       '/one/codex', '/usr/local/claude', '/first/node/second/opencode', '/path with spaces/agy',
     ] });
+    const pressure = run('pressure', 0.75);
+    assert.equal(pressure.timeout, false);
+    assert.equal(pressure.paths.length, 5);
+    assert.deepEqual(pressure.paths.map(dirname), ['/cafe\u0301', '/caf\u00e9', '/B', '/C', '/A']);
     assert.deepEqual(run('slow', 0.75), { timeout: false, paths: ['/first/codex', '/second/claude'] });
     assert.deepEqual(run('closed', 0.15), { timeout: true, paths: [] });
     assert.deepEqual(run('stalled', 0.15), { timeout: true, paths: ['/early/claude'] });

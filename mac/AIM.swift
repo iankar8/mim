@@ -1665,6 +1665,21 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     let lineLimit = 128 * 1024, outputLimit = 512 * 1024
     var line = Data(), paths: [String] = []
     var retained = 0, malformed = false
+    // Only compact on overflow. Discovery needs one representative per directory,
+    // ordered by its last occurrence. Compare UTF-8 bytes to preserve spelling.
+    var compact = [[UInt8]: (path: String, last: Int)](), position = 0
+    func rememberDirectory(_ path: String) {
+      guard retained <= outputLimit else { return }
+      let key = Array((path as NSString).deletingLastPathComponent.utf8)
+      if let previous = compact[key] {
+        compact[key] = (previous.path, position)
+      } else {
+        retained += path.utf8.count + 1
+        if retained <= outputLimit { compact[key] = (path, position) }
+      }
+      position += 1
+    }
+
     // Search once per unquoted word, not again from every slash of a long banner.
     // Capture only the path, including in aliases like alias claude='/dir/claude'.
     lazy var alias = try? NSRegularExpression(pattern: #"(?:^|['"\s])[^/'"\s]*(/[^'"\s]+/(?:codex|claude|opencode|agy|node))\b"#)
@@ -1683,8 +1698,18 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
                 let range = Range(match.range(at: 1), in: text) {
         path = String(text[range])
       } else { return }
-      retained += path.utf8.count + 1
-      if retained <= outputLimit { paths.append(path) }
+      let size = path.utf8.count + 1
+      if compact.isEmpty && retained + size <= outputLimit {
+        retained += size
+        paths.append(path)
+      } else {
+        if !paths.isEmpty {
+          retained = 0
+          paths.forEach(rememberDirectory)
+          paths.removeAll()
+        }
+        rememberDirectory(path)
+      }
     }
 
     // Read as the shell writes so a banner cannot fill the pipe and block exit.
@@ -1728,6 +1753,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     drain(until: .now() + timeout)
     let timedOut = p.isRunning
     if timedOut { p.terminate(); drain(until: .now() + .milliseconds(50), terminating: true) }
+    if !compact.isEmpty { paths = compact.values.sorted { $0.last < $1.last }.map(\.path) }
     return (malformed ? [] : paths, timedOut)
   }
 
@@ -1754,6 +1780,15 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     }
     dirs += findClaudeExtraDirs()
 
+    // Repeated front insertion gave the last directory first priority.
+    func prepend(_ paths: [String]) {
+      var seen = Set<[UInt8]>()
+      let batch = paths.reversed().compactMap { path -> String? in
+        let dir = (path as NSString).deletingLastPathComponent
+        return seen.insert(Array(dir.utf8)).inserted ? dir : nil
+      }
+      dirs.insert(contentsOf: batch, at: 0)
+    }
     let hasBin = { (name: String) in dirs.contains { self.fm.isExecutableFile(atPath: $0 + "/" + name) } }
     var zshTmo = false
     // Only invoke login shell if codex, claude, opencode, or agy wasn't already found in fast paths.
@@ -1761,16 +1796,16 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
       let cmd = "command -v codex 2>/dev/null; command -v claude 2>/dev/null; command -v opencode 2>/dev/null; command -v agy 2>/dev/null; command -v node 2>/dev/null"
       let r1 = probeShell("/bin/zsh", ["-lc", cmd], timeout: 4)
       zshTmo = r1.timedOut
-      for p in r1.paths { dirs.insert((p as NSString).deletingLastPathComponent, at: 0) }
+      prepend(r1.paths)
       if !hasBin("codex") || !hasBin("claude") || !hasBin("opencode") || !hasBin("agy") {
         let r2 = probeShell("/bin/bash", ["-lc", cmd], timeout: 3)
-        for p in r2.paths { dirs.insert((p as NSString).deletingLastPathComponent, at: 0) }
+        prepend(r2.paths)
       }
       if !hasBin("codex") || !hasBin("claude") || !hasBin("opencode") || !hasBin("agy") {
         // Last resort: interactive zsh with short 4s timeout (in case PATH is only in .zshrc, not .zprofile).
         let r3 = probeShell("/bin/zsh", ["-lic", cmd], timeout: 4)
         zshTmo = zshTmo || r3.timedOut
-        for p in r3.paths { dirs.insert((p as NSString).deletingLastPathComponent, at: 0) }
+        prepend(r3.paths)
       }
     }
 
