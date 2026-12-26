@@ -36,6 +36,37 @@ function measure(fn) {
   return { wallMs: median('wallMs'), cpuMs: median('cpuMs') };
 }
 
+test('staged task indexes and rollback preserve both full 200-row sweep batches', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(schema);
+  db.exec('DROP INDEX idx_tasks_history; DROP INDEX idx_tasks_active; ALTER TABLE tasks ADD COLUMN fail_reason TEXT');
+  db.prepare(insert).run(1, 1000, 1);
+  db.exec(`UPDATE tasks SET state='claimed', claimed_by='duet',
+    lease_until=CASE WHEN rowid%7=0 THEN 1900000000 ELSE 1600000000 END WHERE rowid%3=0;
+    UPDATE tasks SET state='done' WHERE rowid%5=0;
+    UPDATE tasks SET to_agent='me' WHERE rowid%11=0;`);
+  const rows = sql => db.prepare(sql).all(1800000000);
+  for (const sql of sweeps) assert.equal(rows(sql.replace('LIMIT 200', 'LIMIT 201')).length, 201);
+  const snapshot = () => ({
+    batches: sweeps.map(rows),
+    history: db.prepare(list).all('busy'),
+    active: db.prepare(context).all('busy', 15),
+  });
+  const original = snapshot();
+  assert.deepEqual(original.batches.map(batch => batch.length), [200, 200]);
+  for (const step of [history, 'ANALYZE idx_tasks_history', active, 'ANALYZE idx_tasks_active',
+    'DROP INDEX idx_tasks_active', 'DROP INDEX idx_tasks_history']) {
+    db.exec(step);
+    assert.deepEqual(snapshot(), original, step);
+    if (step === 'DROP INDEX idx_tasks_active') {
+      const plan = db.prepare('EXPLAIN QUERY PLAN ' + list).all('busy').map(row => row.detail).join(' ');
+      assert.match(plan, /SEARCH tasks USING INDEX idx_tasks_history/);
+      assert.doesNotMatch(plan, /TEMP B-TREE/);
+    }
+  }
+});
+
 const benchmark = process.env.MIM_BENCH === '1';
 for (const n of benchmark ? [1000, 100000] : [1000]) {
   test(`task indexes preserve account, order, limits and sweeps (${n} tasks)`, t => {
