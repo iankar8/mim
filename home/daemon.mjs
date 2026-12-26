@@ -605,7 +605,7 @@ const seenDeliveryAlerts=new Set();
 // occupy the entire HTTPS pool after the poll deadline.
 async function pollInbox(){
   const controller=new AbortController();
-  let timer;
+  let timer,snapshot;
   const timeout=new Promise((_,reject)=>{
     timer=setTimeout(()=>{
       const error=new Error('relay inbox timeout 30s');
@@ -613,15 +613,33 @@ async function pollInbox(){
       controller.abort(error);
     },30000);
   });
-  try{return await Promise.race([home.inbox({signal:controller.signal}),timeout]);}
+  try{return await Promise.race([home.inbox({signal:controller.signal,onPage:read=>{snapshot=read;}}),timeout]);}
+  catch(error){
+    // Never await the interrupted read. Its transport might ignore cancellation.
+    if(!snapshot||!controller.signal.aborted||error!==controller.signal.reason)throw error;
+    const partial=snapshot();
+    try{persistHome();}
+    catch(saveError){
+      // Failed pin persistence blocks all rows. The relay has already consumed
+      // these alerts, so keep them and the warning even on a failed save.
+      const {cert_warning,delivery_alerts,deferred,messages,rejected}=partial;
+      return {cert_warning,delivery_alerts,timeoutError:(error.message+'. '+saveError.message).slice(0,160),
+        deferred:deferred.concat(messages.map(m=>m.id),rejected.map(r=>r.id))};
+    }
+    return {...partial,timeoutError:error.message};
+  }
   finally{clearTimeout(timer);}
 }
-async function poll(){if(polling)return;polling=true;try{const {messages=[],rejected=[],deferred=[],cert_warning=null,delivery_alerts=[]}=await pollInbox();persistHome();status.last_poll=Date.now();status.last_error=null;
+async function poll(){if(polling)return;polling=true;try{const {messages=[],rejected=[],deferred=[],cert_warning=null,delivery_alerts=[],timeoutError=null}=await pollInbox();
+  // A partial page must not reset the watchdog's last successful check-in.
+  if(!timeoutError){persistHome();status.last_poll=Date.now();}
+  status.last_error=timeoutError;
   if(deferred.length){
     // Protect known replays from eviction by this page's new completions.
     // Never mark a new deferred ID handled or ACK it before verification.
     for(const id of deferred)if(handled.delete(id))handled.add(id);
-    status.last_error=`Sender lookup unavailable. Retrying ${deferred.length} message${deferred.length===1?'':'s'} on the next poll.`;
+    if(timeoutError)for(const {id} of messages)if(handled.delete(id))handled.add(id);
+    status.last_error=`${timeoutError||'Sender lookup unavailable'}. Retrying ${deferred.length} message${deferred.length===1?'':'s'} on the next poll.`;
     if(deferred.length>=100)status.last_error+=' Newer messages may be queued behind this full page.';
     log({outcome:'sender_lookup_deferred',count:deferred.length});
   }

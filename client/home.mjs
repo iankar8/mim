@@ -73,7 +73,7 @@ export class Home{
         const ccCopies=ccHomes.map(h=>({to_home:h.home_id,envelope:A.seal(this.st.device,from,ccTo,h.cert.payload.box_key,ccBody)}));
         await this.api('/v2/send',{id:'cc_'+id,to_handle:toHandle,to_agent:'me',copies:ccCopies}).catch(()=>{});}}
     return {id,...r};}
-  async inbox({signal}={}){
+  async inbox({signal,onPage}={}){
     await A.ready;
     let backoff=false,extraDeadline;
     const observeHeaders=(status,headers)=>{
@@ -119,6 +119,22 @@ export class Home{
     const canReadOther=res?.can_read_other===true&&messages.length===100&&lastMessage.size===1&&
       !res.delivery_alerts?.length&&!res.cert_warning;
     let grouped=false,held;
+    const page=(opened,rejected,pending)=>({
+      messages:opened.filter(Boolean),rejected:rejected.filter(Boolean),deferred:pending,
+      cert_warning:res?.cert_warning||null,delivery_alerts:Array.isArray(res?.delivery_alerts)?res.delivery_alerts:[]
+    });
+    // The daemon can take one synchronous snapshot after aborting a stalled
+    // poll. A later sender group may have opened rows beyond the first hole.
+    // Leave that entire suffix for a fresh poll, including any known replays.
+    onPage?.(()=>{
+      const ids=messages.map(m=>m.id);
+      let end=0;
+      // An ambiguous ID could ACK an unfinished row. Keep the whole page then.
+      if(ids.every(id=>typeof id==='string')&&new Set(ids).size===ids.length){
+        while(end<ids.length&&(out[end]||bad[end]))end++;
+      }
+      return page(out.slice(0,end),bad.slice(0,end),ids.slice(end).concat(held||[]));
+    });
     for(const i of order){const m=messages[i];
       if(unavailable.has(m.from_handle)){
         deferred[i]=m.id;
@@ -185,7 +201,7 @@ export class Home{
     }}
     if(held)deferred.push(...held);
     // Skip holes in the original page order without dropping an empty deferred ID.
-    this.save(this.st);return {messages:out.filter(Boolean),rejected:bad.filter(Boolean),deferred:deferred.filter(()=>true),cert_warning:res?.cert_warning||null,delivery_alerts:Array.isArray(res?.delivery_alerts)?res.delivery_alerts:[]};}
+    this.save(this.st);return page(out,bad,deferred.filter(()=>true));}
   async attach(toHandle,name,bytes){await A.ready;const L=A.lockFile(bytes);const r=await this.f(this.relay+'/v2/blob?to='+toHandle,{method:'POST',headers:{authorization:'Bearer '+this.st.home_token,'content-type':'application/octet-stream'},body:L.cipher});
     const j=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(j.error||'HTTP '+r.status);e.status=r.status;throw e;}return {blob:j.blob,name:String(name).slice(0,120),size:L.size,sha256:L.sha256,key:L.key,nonce:L.nonce};}
   async fetchFile(att){await A.ready;const r=await this.f(this.relay+'/v2/blob/'+att.blob,{headers:{authorization:'Bearer '+this.st.home_token}});if(!r.ok){const e=new Error('download HTTP '+r.status);e.status=r.status;throw e;}return A.unlockFile(await r.arrayBuffer(),att);}

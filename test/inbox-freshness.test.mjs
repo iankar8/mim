@@ -118,3 +118,37 @@ test('slow interleaved lookups preserve both accepted and rejected order', async
   assert.deepEqual(box.delivery_alerts, f.metadata.delivery_alerts);
   assert.deepEqual(f.lookups, [...handles, ...handles]);
 });
+
+test('at the deadline a regrouped inbox exposes only the contiguous resolved prefix', async t => {
+  const f = page(t, ['alice', 'bob', 'alice', 'bob', 'alice', 'bob', 'alice', 'bob']);
+  f.metadata = {cert_warning: {status: 'expired'}, delivery_alerts: [{id: 'alert'}]};
+  f.messages[2].to_agent = f.messages[4].to_agent = 'wrong';
+  const controller = new AbortController(), waiting = Promise.withResolvers(), resume = Promise.withResolvers();
+  f.onLookup = async handle => {
+    f.clock += 310;
+    if (handle === 'bob' && f.lookups.length === 4) {
+      waiting.resolve();
+      await resume.promise; // Ignore cancellation until after the snapshot.
+    }
+  };
+  let snapshot;
+  const pending = f.home.inbox({signal: controller.signal, onPage: read => { snapshot = read; }});
+  await waiting.promise;
+  assert.deepEqual(f.lookups, ['alice', 'bob', 'alice', 'bob']);
+  controller.abort(new Error('deadline'));
+  const box = snapshot();
+  // Rows 4 and 6 were already checked in Alice's group, after the hole at 3.
+  assert.deepEqual(box.messages.map(m => m.id), ['m0', 'm1']);
+  assert.deepEqual(box.rejected.map(m => m.id), ['m2']);
+  assert.deepEqual(box.deferred, ['m3', 'm4', 'm5', 'm6', 'm7']);
+  assert.deepEqual(box.cert_warning, f.metadata.cert_warning);
+  assert.deepEqual(box.delivery_alerts, f.metadata.delivery_alerts);
+  const original = structuredClone(box);
+  resume.resolve();
+  await assert.rejects(pending, /deadline/);
+  assert.deepEqual(box, original);
+  f.messages = f.messages.slice(3);
+  const next = await f.home.inbox();
+  assert.deepEqual(next.messages.map(m => m.id), ['m3', 'm5', 'm6', 'm7']);
+  assert.deepEqual(next.rejected.map(m => m.id), ['m4']);
+});
