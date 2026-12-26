@@ -256,6 +256,67 @@ test('Cloud Home Bridge: provision, MCP (Duet), REST (Instinct), safety guardrai
 
   // 6) REST endpoint (/a/<secret>/*) works cleanly for Instinct + tasks
   const restPath = new URL(act.rest_url).pathname;
+  await suite.test('cloud inbox commits acknowledgements as one batch after saving state', async (test) => {
+    db.sq.exec('SAVEPOINT fixture');
+    test.after(() => db.sq.exec('ROLLBACK TO fixture; RELEASE fixture'));
+    const batch = db.batch;
+    const sizes = [];
+    // Model D1's transaction for this test, including rollback on a real SQL error.
+    test.mock.method(db, 'batch', async (statements) => {
+      sizes.push(statements.length);
+      db.sq.exec('SAVEPOINT ack_batch');
+      try {
+        const result = await batch(statements);
+        db.sq.exec('RELEASE ack_batch');
+        return result;
+      } catch (error) {
+        db.sq.exec('ROLLBACK TO ack_batch; RELEASE ack_batch');
+        throw error;
+      }
+    });
+    const insert = db.sq.prepare(`INSERT INTO messages
+      (id,from_handle,from_home,to_handle,to_agent,to_home,envelope,created_at,expires_at)
+      VALUES(?,'ian','h_mac1','ian','duet',?,?,?,?)`);
+    const add = (i, body, home = act.home_id) => {
+      const envelope = body && A.seal(macDev, { handle: 'ian', agent: 'codex', home: 'h_mac1' },
+        { handle: 'ian', agent: 'duet' }, setup.box_key, body);
+      insert.run(`m_page${i}:${home}`, home, JSON.stringify(envelope), t + i, t + 3600);
+    };
+    const inbox = async () => (await call('GET', `${restPath}/inbox`)).json();
+    const rows = () => db.sq.prepare("SELECT id,acked,envelope FROM messages WHERE id GLOB 'm_page*' ORDER BY created_at,id").all();
+    const tasks = Array.from({ length: 100 }, (_, i) => ({ id: 't_' + String(i).padStart(8, '0'), title: 'Task ' + i }));
+    tasks.forEach((task, i) => add(i, { task }));
+    add(0, { text: 'other home' }, 'h_mac1');
+    add(100, { text: 'next page', in_reply_to: 'm_first' });
+    const original = rows();
+    db.sq.exec(`CREATE TEMP TRIGGER interrupt_acks BEFORE UPDATE OF acked ON messages
+      WHEN OLD.id GLOB 'm_page50:*' BEGIN SELECT RAISE(ABORT, 'interrupted ACK 51'); END`);
+    await assert.rejects(inbox(), /interrupted ACK 51/);
+    assert.equal(rows().filter(r => r.acked).length, 0, 'a failed batch must leave no partial acknowledgements');
+    assert.deepEqual(rows(), original, 'all envelopes must survive a failed batch');
+    const state = JSON.parse(db.sq.prepare('SELECT state_json FROM cloud_homes').get().state_json);
+    assert.equal(state.task_titles[tasks[99].id], tasks[99].title, 'state saved before acknowledgements');
+    db.sq.exec('DROP TRIGGER interrupt_acks');
+
+    assert.deepEqual((await inbox()).new_tasks.map(task => task.id), tasks.map(task => task.id));
+    const after = rows();
+    assert.equal(after.filter(r => r.acked && r.envelope === '').length, 100);
+    assert.deepEqual(after.filter(r => !r.acked), original.filter(r => r.id.endsWith(':h_mac1') || r.id.startsWith('m_page100:')));
+    assert.deepEqual((await inbox()).replies_to_you.map(r => r.id), ['m_page100']);
+    assert.deepEqual((await inbox()).replies_to_you, []);
+    assert.deepEqual(sizes, [100, 100], 'singleton and empty pages do not batch');
+
+    add(101, { text: 'keep open' });
+    add(102, { text: 'done', in_reply_to: 'm_first' });
+    add(103, null);
+    const mixed = await inbox();
+    assert.deepEqual(mixed.waiting.map(m => m.id), ['m_page101']);
+    assert.deepEqual(mixed.replies_to_you.map(m => m.id), ['m_page102']);
+    assert.deepEqual(mixed.rejected.map(m => m.id), ['m_page103']);
+    assert.deepEqual((await inbox()).waiting.map(m => m.id), ['m_page101']);
+    assert.deepEqual(sizes, [100, 100, 2]);
+  });
+
   await suite.test('idle wait preserves a concurrent task title and keeps both timestamps current', async (test) => {
     const state = JSON.parse(db.sq.prepare('SELECT state_json FROM cloud_homes').get().state_json);
     for (let i = 0; i < 200; i++) state.task_titles['t_' + String(i).padStart(16, '0')] = 'x'.repeat(200);
