@@ -258,6 +258,14 @@ function flushOwnerTasks(){
     done(m);
   }
 }
+function ownerPageDispatcher(remaining){
+  return m=>{
+    process_(m);
+    // Count even busy or duplicate rows. Flush before poll checks for errors
+    // and before an earlier receipt's queued ACK can run.
+    if(--remaining===0)flushOwnerTasks();
+  };
+}
 // --- policy ---------------------------------------------------------------
 // What "Include app details" attaches: version, macOS, agent states and the last error codes. No message text, keys or paths.
 function supportContext(){const errs=recentSupportErrors(P('events.jsonl'));
@@ -760,6 +768,8 @@ async function poll(){if(polling)return;polling=true;try{const {messages=[],reje
     notice('cert_warn_'+cert_warning.status+'_'+Math.floor(Date.now()/(6*3600e3)),title,body,null,{urgent:true});
     if(sec.identity&&sec.account_token)void renew();
   }
+  // Shadow process_ only in this poll. Direct retries use the outer dispatcher.
+  const process_=ownerPageDispatcher(messages.length);
   for(const al of delivery_alerts){
     if(!al||!al.id||seenDeliveryAlerts.has(al.id))continue;
     seenDeliveryAlerts.add(al.id);capSet(seenDeliveryAlerts,200);
@@ -786,9 +796,7 @@ async function poll(){if(polling)return;polling=true;try{const {messages=[],reje
     }
     notice('da_'+al.id,title,body,null,{urgent:true});
   }
-  for(const m of messages)process_(m);
-  // Save verified tasks before any receipt's queued ACK can flush.
-  flushOwnerTasks();}catch(e){status.last_error=String(e.message).slice(0,160);}finally{polling=false;}}
+  for(const m of messages)process_(m);}catch(e){status.last_error=String(e.message).slice(0,160);}finally{polling=false;}}
 // --- live connection with reconnect ---------------------------------------
 let reconnectTimer=null;
 function scheduleReconnect(){if(reconnectTimer)return;reconnectTimer=setTimeout(()=>{reconnectTimer=null;connect();},5000);}

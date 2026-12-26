@@ -34,12 +34,14 @@ test('owner task titles are saved together before ACK and retried intact after a
   const cloudTask = (id,key,title) => signed(id,{task:{id:key,title,text:'Details'}});
   const acked = new Set(), snapshots = [], held = [];
   let page = [], polls = 0, lists = 0;
+  let holdAt, releaseRetry;
   const relay = createServer(async (req,res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const send = value => res.end(JSON.stringify(value));
     if (req.url === '/v2/inbox') {
       polls++;
+      if (polls === holdAt) await new Promise(resolve => { releaseRetry = resolve; });
       return send({messages:page.filter(row => !acked.has(row.id))});
     }
     if (req.url.startsWith('/v2/identity/')) return send(directories[req.url.split('/').pop()]);
@@ -151,14 +153,18 @@ test('owner task titles are saved together before ACK and retried intact after a
   page = [task('fourth',c,'Pending'), task('agent',d,'Separate agent task','bench'),
     task('bad','invalid','Bad ID'), task('other',a,'Not ours','me','other'), task('fifth',b,'Second edit')];
   await until('independent tasks', () => ['agent','bad','other'].every(id=>acked.has(id)) && existsSync(join(dir,'attempts')));
-  const last = polls;
-  await until('failed save retry', () => polls >= last+2);
+  // Pause the next response after two retries finish. A GET alone does
+  // not mean the temporary file for that attempt has been removed.
+  holdAt = polls+3;
+  await until('failed save retry', () => releaseRetry);
+  assert.ok(readFileSync(join(dir,'attempts'),'utf8').length >= 3);
   assert.equal(acked.size,6);
   assert.deepEqual(disk(),expected);
   assert.equal(readdirSync(dir).filter(f=>f.startsWith('task-titles.json.tmp.')).length,0);
   assert.equal(JSON.parse(readFileSync(join(dir,'queue/bench/tasks/'+d+'.json'),'utf8')).title,'Separate agent task');
   assert.equal(lists,1);
   rmSync(join(dir,'fail-save'));
+  releaseRetry();
   await until('retry after disk recovery', () => acked.size===8 && lists===2);
   expected[b]='Second edit'; expected[c]='Pending';
   assert.deepEqual(disk(),expected);
