@@ -256,16 +256,17 @@ export async function listRecentSessionsAsync(agent,limit=8){
   const b=baseAgent(agent);
   const homeDir=process.env.HOME||os.homedir();
   const ck=`${homeDir}|${b}`;
+  let retriedNarrower=false;
   for(;;){
     const hit=_recentCache.get(ck);
     if(hit&&Date.now()-hit.at<RECENT_TTL_MS&&hit.limit>=limit)return hit.items.slice(0,limit);
     let scan=_recentInflight.get(ck);
     if(!scan){
       scan={limit};
-      scan.promise=scanRecentSessions(b,homeDir,limit).then(items=>{
+      scan.promise=scanRecentSessions(b,homeDir,scan).then(items=>{
         // Rebinding or a new Codex session supersedes this result for all readers.
         if(_recentInflight.get(ck)!==scan)return;
-        if(items)_recentCache.set(ck,{at:Date.now(),limit,items});
+        if(items&&!scan.incomplete)_recentCache.set(ck,{at:Date.now(),limit,items});
         return items||[];
       }).finally(()=>{
         if(_recentInflight.get(ck)===scan)_recentInflight.delete(ck);
@@ -276,20 +277,32 @@ export async function listRecentSessionsAsync(agent,limit=8){
     // A short list still covers the requested depth. Wider or invalidated
     // readers recheck the slot so only one starts the next scan.
     if(!items||scan.limit<limit)continue;
+    // A latest-session lookup waiting on a failed, empty list can still
+    // share one lookup at its own depth, as it could before coalescing.
+    if(scan.incomplete&&!items.length&&scan.limit>limit&&!retriedNarrower){
+      retriedNarrower=true;
+      continue;
+    }
     return items.slice(0,limit);
   }
 }
 // A null result is uncached, e.g. a missing Claude or Antigravity root.
-async function scanRecentSessions(b,homeDir,limit){
+async function scanRecentSessions(b,homeDir,scan){
+  const {limit}=scan;
   // A transient I/O error would otherwise give every reader a partial list.
   // Retry just the failed operation once across the whole scan.
   let retried=false;
   const read=async(fn,...args)=>{
     try{return await fn(...args);}
     catch(e){
-      if(retried||!['EIO','EAGAIN','EINTR','ESTALE','EBUSY'].includes(e?.code))throw e;
+      if(e?.code==='EACCES'||e?.code==='EPERM'){scan.incomplete=true;throw e;}
+      if(!['EIO','EAGAIN','EINTR','ESTALE','EBUSY','EMFILE','ENFILE'].includes(e?.code))throw e;
+      // Keep a best-effort result for waiting readers, but a later lookup
+      // must be able to recover without waiting for the cache to expire.
+      if(retried){scan.incomplete=true;throw e;}
       retried=true;
-      return fn(...args);
+      try{return await fn(...args);}
+      catch(retryError){scan.incomplete=true;throw retryError;}
     }
   };
   const head=(...args)=>read(readHeadAsync,...args).catch(()=>'');

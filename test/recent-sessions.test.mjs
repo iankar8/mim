@@ -11,8 +11,9 @@ const burst = fn => Promise.all(Array.from({length: 20}, (_, i) => fn(i)));
 
 async function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'mim-recent-'));
-  const old = {HOME: process.env.HOME, AIM_HOME_DIR: process.env.AIM_HOME_DIR};
+  const old = {HOME: process.env.HOME, AIM_HOME_DIR: process.env.AIM_HOME_DIR, AIM_AGENTS: process.env.AIM_AGENTS};
   process.env.HOME = dir;
+  process.env.AIM_AGENTS = 'codex';
   process.env.AIM_HOME_DIR = join(dir, '.aim2');
   t.after(() => {
     for (const [k, v] of Object.entries(old)) {
@@ -22,8 +23,8 @@ async function fixture(t) {
     rmSync(dir, {recursive: true, force: true});
   });
   // The adapter captures AIM_HOME_DIR at import time.
-  const {listRecentSessionsAsync: recent, setBinding} = await import('../home/adapters.mjs?' + encodeURIComponent(dir));
-  return {dir, recent, setBinding};
+  const {listRecentSessionsAsync: recent, setBinding, adapters} = await import('../home/adapters.mjs?' + encodeURIComponent(dir));
+  return {dir, recent, setBinding, codex: adapters.codex};
 }
 
 function sessions(dir, count) {
@@ -111,23 +112,33 @@ test('same-agent requests from different homes stay separate, missing roots retr
   assert.equal((await recent('claude'))[0].label, 'Recovered');
 });
 
-for (const method of ['readFile', 'readdir', 'stat', 'open']) {
-  test('one transient ' + method + ' failure does not give every reader a partial list', async t => {
-    const {dir, recent} = await fixture(t);
+function failReads(t, method, code, count, matches = () => true) {
+  const original = fs[method];
+  return spy(t, method, async (...args) => {
+    if (matches(...args) && count > 0) {
+      count--;
+      throw Object.assign(new Error('transient'), {code});
+    }
+    return original(...args);
+  });
+}
+
+for (const [method, code] of [
+  ['readFile', 'EIO'], ['readdir', 'EIO'], ['stat', 'EIO'], ['open', 'EIO'],
+  ['readdir', 'EMFILE'], ['readdir', 'ENFILE'],
+]) {
+  test('one ' + method + ' ' + code + ' failure does not give every reader a partial list', async t => {
+    const {dir, recent, setBinding, codex} = await fixture(t);
     sessions(dir, 1);
-    const original = fs[method];
-    let fail = true;
-    const reads = spy(t, method, async (...args) => {
-      if (!fail) return original(...args);
-      fail = false;
-      throw Object.assign(new Error('transient'), {code: 'EIO'});
-    });
+    setBinding('codex', 'auto');
+    const reads = failReads(t, method, code, 1);
     const rows = await burst(() => recent('codex'));
     for (const [item] of rows) {
       assert.equal(item?.label, 'Title 1');
       assert.equal(item.folder, 'demo');
     }
     assert.deepEqual(await recent('codex'), rows[0]);
+    assert.equal(await codex.threadAsync(), id(1));
     assert.equal(reads.callCount(), 2);
   });
 }
@@ -135,12 +146,72 @@ for (const method of ['readFile', 'readdir', 'stat', 'open']) {
 test('a persistent disk error costs at most one extra read across the scan', async t => {
   const {dir, recent} = await fixture(t);
   sessions(dir, 4);
-  const stats = spy(t, 'stat', async () => {
-    throw Object.assign(new Error('unavailable'), {code: 'EIO'});
-  });
+  const stats = failReads(t, 'stat', 'EIO', Infinity);
   const rows = await burst(() => recent('codex'));
   for (const list of rows) assert.deepEqual(list, []);
   assert.equal(stats.callCount(), 5);
+  await burst(() => recent('codex'));
+  assert.equal(stats.callCount(), 10);
+});
+
+for (const code of ['EIO', 'EMFILE', 'ENFILE']) {
+  test('two ' + code + ' errors leave no empty cache entry for automatic binding', async t => {
+    const {dir, recent, setBinding, codex} = await fixture(t);
+    sessions(dir, 2);
+    setBinding('codex', 'auto');
+    const reads = failReads(t, 'readdir', code, 2);
+    for (const list of await burst(() => recent('codex'))) assert.deepEqual(list, []);
+    assert.equal(reads.callCount(), 2);
+    for (const sid of await burst(() => codex.threadAsync())) assert.equal(sid, id(2));
+    assert.equal(reads.callCount(), 3);
+    for (const list of await burst(() => recent('codex'))) assert.deepEqual(list.map(s => s.id), [id(2), id(1)]);
+    assert.equal(await codex.threadAsync(), id(2));
+    assert.equal(reads.callCount(), 4);
+  });
+}
+
+for (const [code, count] of [['EIO', 2], ['EACCES', 1], ['EPERM', 1]]) {
+  test(code + ' on the newest file cannot pin later readers to the older session', async t => {
+    const {dir, recent, setBinding, codex} = await fixture(t);
+    sessions(dir, 2);
+    setBinding('codex', 'auto');
+    const stats = failReads(t, 'stat', code, count, file => file.endsWith(id(2) + '.jsonl'));
+    const [lists, waiting] = await Promise.all([burst(() => recent('codex')), codex.threadAsync()]);
+    for (const list of lists) assert.deepEqual(list.map(s => s.id), [id(1)]);
+    // Preserve the existing best-effort result for an already waiting reader.
+    assert.equal(waiting, lists[0][0].id);
+    assert.equal(stats.callCount(), count + 1);
+    assert.equal(await codex.threadAsync(), id(2));
+    assert.equal(stats.callCount(), count + 3);
+  });
+}
+
+for (const failures of [2, Infinity]) {
+  test('automatic readers behind an empty failed scan share a bounded follow-up, failures=' + failures, async t => {
+    const {dir, recent, setBinding, codex} = await fixture(t);
+    sessions(dir, 2);
+    setBinding('codex', 'auto');
+    const reads = failReads(t, 'readdir', 'EIO', failures);
+    const [lists, ids] = await Promise.all([burst(() => recent('codex')), burst(() => codex.threadAsync())]);
+    for (const list of lists) assert.deepEqual(list, []);
+    for (const sid of ids) assert.equal(sid, failures === 2 ? id(2) : null);
+    assert.equal(reads.callCount(), failures === 2 ? 3 : 4);
+  });
+}
+
+test('an absent Codex root still caches a genuinely empty result for the existing TTL', async t => {
+  const {dir, recent} = await fixture(t);
+  const reads = spy(t, 'readdir');
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  assert.deepEqual(await recent('codex'), []);
+  sessions(dir, 1);
+  now += 24999;
+  assert.deepEqual(await recent('codex'), []);
+  assert.equal(reads.callCount(), 1);
+  now++;
+  assert.equal((await recent('codex'))[0].id, id(1));
+  assert.equal(reads.callCount(), 2);
 });
 
 test('a rejected scan releases its slot so a subsequent read can succeed', async t => {
