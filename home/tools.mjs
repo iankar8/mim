@@ -10,7 +10,35 @@ function readApiInfo(){
   return {port:info.port,tok};
 }
 const Q=path.join(DIR,'queue',AGENT);
-async function rdAsync(d){try{const fs=(await fsp.readdir(d)).filter(f=>f.endsWith('.json'));return (await Promise.all(fs.map(f=>fsp.readFile(path.join(d,f),'utf8').then(s=>JSON.parse(s)).catch(()=>null)))).filter(Boolean);}catch{return [];}}
+// Share the file budget across overlapping aim_inbox and aim_wait calls.
+// Opening a whole backlog at once makes healthy rows look unreadable (EMFILE).
+const QUEUE_READ_LIMIT=8, waitingReaders=[];
+let freeReaders=QUEUE_READ_LIMIT;
+async function readQueueFile(file){
+  if(freeReaders)freeReaders--;
+  else await new Promise(resolve=>waitingReaders.push(resolve));
+  try{return JSON.parse(await fsp.readFile(file,'utf8'));}
+  catch{return null;} // Missing or malformed files must not hide unrelated rows.
+  finally{
+    const resume=waitingReaders.shift();
+    if(resume)resume(); // Hand this slot directly to the oldest waiter.
+    else freeReaders++;
+  }
+}
+async function rdAsync(d){
+  let files;
+  try{files=(await fsp.readdir(d)).filter(f=>f.endsWith('.json'));}catch{return [];}
+  const rows=new Array(files.length);
+  let next=0;
+  async function worker(){
+    while(next<files.length){
+      const i=next++;
+      rows[i]=await readQueueFile(path.join(d,files[i]));
+    }
+  }
+  await Promise.all(Array.from({length:Math.min(files.length,QUEUE_READ_LIMIT)},worker));
+  return rows.filter(Boolean);
+}
 const api=async(p,body,method='POST')=>{const {port,tok}=readApiInfo();
   const r=await httpFetch(`http://127.0.0.1:${port}${p}`,{method,headers:{'x-aim-token':tok,...(body!==undefined?{'content-type':'application/json'}:{})},...(body!==undefined?{body:JSON.stringify(body)}:{})});return {status:r.status,...await r.json()};};
 const apiGet=async(p)=>{const {port,tok}=readApiInfo();
@@ -111,7 +139,31 @@ async function callHome(n,a){
   if(n==='aim_task_done')return api('/api/task/done',{agent:AGENT,id:a.id});
   if(n==='aim_task_release')return api('/api/task/release',{agent:AGENT,id:a.id});
   if(n==='aim_suggest')return api('/api/suggestions/push',{from:AGENT,label:a.label,subtitle:a.subtitle,kind:a.kind,to:a.to,title:a.title,text:a.text,notify:a.notify});
-  if(n==='aim_inbox'){const R=path.join(Q,'replies'),rs=await rdAsync(R);if(rs.length){await fsp.mkdir(path.join(R,'seen'),{recursive:true});for(const r of rs)await fsp.rename(path.join(R,r.in_reply_to+'.json'),path.join(R,'seen',r.in_reply_to+'.json')).catch(()=>{});}
+  if(n==='aim_inbox'){
+    const R=path.join(Q,'replies'),replies=await rdAsync(R),rs=[];
+    if(replies.length){
+      await fsp.mkdir(path.join(R,'seen'),{recursive:true});
+      for(let r of replies){
+        const name=r.in_reply_to+'.json',file=path.join(R,name);
+        // The daemon overwrites a retry notice with its final reply under the
+        // same name. Refresh just that row before archiving, after any wait.
+        if(r.retrying===true){
+          if(typeof r.in_reply_to!=='string'||path.basename(name)!==name)continue;
+          const current=await readQueueFile(file);
+          if(current?.in_reply_to!==r.in_reply_to)continue;
+          r=current;
+        }
+        const dest=path.join(R,'seen',name);
+        const moved=await fsp.rename(file,dest).then(()=>true,()=>false);
+        // A completed replacement can still win the race with rename. Check
+        // the archive only if our rename succeeded.
+        if(moved&&r.retrying===true){
+          const archived=await readQueueFile(dest);
+          if(archived?.in_reply_to===r.in_reply_to)r=archived;
+        }
+        rs.push(r);
+      }
+    }
     const TD=path.join(Q,'tasks'),ts=await rdAsync(TD);if(ts.length){await fsp.mkdir(path.join(TD,'seen'),{recursive:true});for(const t of ts)await fsp.rename(path.join(TD,t.id+'.json'),path.join(TD,'seen',t.id+'.json')).catch(()=>{});}
     let recent_thread=[];
     try{const {port,tok}=readApiInfo();
