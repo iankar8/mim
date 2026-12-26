@@ -45,7 +45,7 @@ export class Home{
         const ccCopies=ccHomes.map(h=>({to_home:h.home_id,envelope:A.seal(this.st.device,from,ccTo,h.cert.payload.box_key,ccBody)}));
         await this.api('/v2/send',{id:'cc_'+id,to_handle:toHandle,to_agent:'me',copies:ccCopies}).catch(()=>{});}}
     return {id,...r};}
-  async inbox(){await A.ready;const res=await this.api('/v2/inbox');const messages=Array.isArray(res?.messages)?res.messages:[];const out=[],bad=[];
+  async inbox({deadline=Infinity}={}){await A.ready;const res=await this.api('/v2/inbox');const messages=Array.isArray(res?.messages)?res.messages:[];const out=[],bad=[];
     // Reuse a sender's directory only within this poll. Bound staleness if other
     // lookups stall, and verify the pin and the specific home's cert on every hit.
     const identities=new Map();
@@ -57,6 +57,8 @@ export class Home{
       return h&&A.checkCert(id.identity_key,m.from_handle,h.cert)?h:null;
     };
     for(const m of messages){try{
+      // Let the daemon apply a completed prefix. The relay keeps every untouched row pending.
+      if((out.length||bad.length)&&performance.now()>=deadline)break;
       const cached=identities.get(m.from_handle);
       const last=lastMessage.get(m.from_handle)===m;
       if(last)identities.delete(m.from_handle);

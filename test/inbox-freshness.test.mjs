@@ -21,7 +21,7 @@ function page(t, handles) {
   const f = {clock: 0, messages, docs, lookups: []};
   t.mock.method(performance, 'now', () => f.clock);
   f.home = new Home({relay: 'https://invalid.test', state: {handle: to.handle, device}, fetchImpl: async url => {
-    if (url.endsWith('/v2/inbox')) return Response.json({messages: f.messages});
+    if (url.endsWith('/v2/inbox')) return Response.json({messages: f.messages, ...f.metadata});
     const handle = url.split('/').at(-1);
     f.lookups.push(handle);
     await f.onLookup?.(handle);
@@ -85,4 +85,31 @@ test('revocation is checked again when verification itself crosses the deadline'
   assert.deepEqual(f.lookups, ['alice', 'alice']);
   assert.deepEqual(box.messages.map(m => m.id), ['m0']);
   assert.deepEqual(box.rejected.map(m => m.id), ['m1']);
+});
+
+test('an inbox deadline returns processed rows in order and leaves the tail for another poll', async t => {
+  const f = page(t, ['alice', 'bob', 'carol', 'dora', 'ellen', 'alice']);
+  f.metadata = {cert_warning: {status: 'expiring_soon'}, delivery_alerts: [{id: 'alert'}]};
+  f.messages[1].to_agent = 'wrong';
+  f.onLookup = () => { f.clock += 310; };
+  const box = await f.home.inbox({deadline: 900});
+  assert.deepEqual(f.lookups, ['alice', 'bob', 'carol']);
+  assert.deepEqual(box.messages.map(m => m.id), ['m0', 'm2']);
+  assert.deepEqual(box.rejected.map(m => [m.id, m.error]), [['m1', 'routing mismatch']]);
+  assert.deepEqual(box.cert_warning, f.metadata.cert_warning);
+  assert.deepEqual(box.delivery_alerts, f.metadata.delivery_alerts);
+  f.metadata = {};
+  f.messages = f.messages.slice(3); // the relay has received ACKs for the first three only
+  const tail = await f.home.inbox();
+  assert.deepEqual(tail.messages.map(m => m.id), ['m3', 'm4', 'm5']);
+  assert.deepEqual(tail.rejected, []);
+  assert.deepEqual(tail.delivery_alerts, []);
+});
+
+test('a slow inbox request still gets a chance to process the first row', async t => {
+  const f = page(t, ['alice', 'bob']);
+  f.clock = 25001;
+  const box = await f.home.inbox({deadline: 25000});
+  assert.deepEqual(f.lookups, ['alice']);
+  assert.deepEqual(box.messages.map(m => m.id), ['m0']);
 });
