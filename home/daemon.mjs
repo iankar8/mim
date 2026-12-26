@@ -1028,9 +1028,10 @@ function serve(){http.createServer(async(req,res)=>{
       ensureProjectsRepo(DIR);
       const projects=listProjects(DIR,{status:st,parent,includeLocalOnly});
       if(u.searchParams.get('refresh')==='1'){
+        const sessionScans=new Map();
         await Promise.all(projects.slice(0,20).map(async p=>{
           try{
-            const fr=await checkProjectFreshness(DIR,p.slug);
+            const fr=await checkProjectFreshness(DIR,p.slug,{sessionScans});
             p.stale=fr.stale;p.stale_sources=fr.stale_sources;
           }catch{}
         }));
