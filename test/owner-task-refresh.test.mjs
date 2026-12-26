@@ -159,7 +159,14 @@ esac
   assert.deepEqual(await working(), expected());
 
   let aborted = false;
-  nextRead = res => res.on('close', () => { aborted = !res.writableEnded; });
+  nextRead = res => {
+    res.on('close', () => { aborted = !res.writableEnded; });
+    // A valid backup can take longer than a second while the other
+    // loopback HTTP sockets are free to carry ongoing inbox traffic.
+    nextRead = (backup, snapshot) => {
+      setTimeout(() => backup.end(JSON.stringify({tasks:snapshot})), 1500);
+    };
+  };
   deliver(32, 12);
   await until('delivery while the shared read is stalled', () => acked.size === 44);
   assert.deepEqual(JSON.parse(readFileSync(join(dir, 'task-titles.json'), 'utf8')), titles);

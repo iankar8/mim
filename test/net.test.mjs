@@ -84,17 +84,24 @@ test('httpFetch can cancel before dispatch when a queued request gets a socket',
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${server.address().port}`;
   // The loopback HTTP agent has four sockets. Hold all of them.
-  const requests = Array.from({length:4}, () => httpFetch(url+'/hold'));
+  const demand = [];
+  const requests = Array.from({length:4}, () => httpFetch(url+'/hold', {
+    onSocket: waiting => demand.push(waiting),
+  }));
   try {
     await occupied;
+    assert.equal(demand.length, 4);
+    assert.ok(demand.every(waiting => !waiting()));
     let assigned = 0;
     const backoff = new AbortController();
     const waiting = httpFetch(url+'/backoff', {
       signal: backoff.signal,
       onSocket() { assigned++; },
     });
+    assert.ok(demand.every(check => check()), 'all four sockets can serve queued demand');
     backoff.abort();
     await assert.rejects(waiting, {name:'AbortError'});
+    assert.ok(demand.every(check => !check()), 'abandoned requests do not count as demand');
     const cancel = new AbortController();
     const queued = httpFetch(url+'/cancel', {
       signal: cancel.signal,

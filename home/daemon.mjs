@@ -146,45 +146,55 @@ const seenReq=new Set();
 let taskRead=0,appliedTaskRead=0,ownerBatch;
 async function readOwnerTaskList(read,batch){
   const primary=new AbortController(),backup=new AbortController();
-  let timer,socketTimer,retryable=true;
-  async function get(ms,standby=false){
+  let timer,socketTimer,primaryWaiting,retryable=true;
+  const shared=()=>batch.shared&&retryable&&read===taskRead;
+  async function get(ms,controller,standby=false){
     const token=home.st.home_token;
     const response=await home.f(home.relay+'/v2/task/list',{
       headers:{'content-type':'application/json',...(token?{authorization:'Bearer '+token}:{})},
-      signal:AbortSignal.any([(standby?backup:primary).signal,AbortSignal.timeout(ms)]),
-      // Count socket occupancy separately from time queued behind ACKs.
-      onSocket:standby?()=>{
-        if(read!==taskRead)backup.abort();
-        else socketTimer??=setTimeout(()=>backup.abort(),1000);
-      }:undefined,
+      signal:AbortSignal.any([controller.signal,AbortSignal.timeout(ms)]),
+      // Keep the backup only while its socket is spare. Allow the same
+      // one-second budget as before whenever another request needs it.
+      onSocket:waiting=>{
+        if(controller===primary){primaryWaiting=waiting;return;}
+        if(!standby)return;
+        if(read!==taskRead)return backup.abort();
+        clearInterval(socketTimer);
+        socketTimer=setInterval(()=>{if(read!==taskRead||waiting())backup.abort();},1000);
+      },
       // Remember backoff even if the body stalls or the connection drops.
       onHeaders(status,headers){
-        if(standby)return;
+        if(controller===backup)return;
         retryable=headers['retry-after']==null&&((status>=200&&status<300)||[500,502,503,504].includes(status));
         if(!retryable)backup.abort();
       }
-    });
+    }).finally(()=>{if(standby)clearInterval(socketTimer);});
     if(!response.ok)throw new Error('task list HTTP '+response.status);
     const value=await response.json();
     if(!Array.isArray(value?.tasks))throw new Error('missing tasks');
     return value;
   }
   try{
-    const first=get(15000);
+    const first=get(30000,primary);
     try{
       const result=await Promise.race([first,new Promise(resolve=>{timer=setTimeout(resolve,5000);})]);
       if(result)return result;
-      if(!batch.shared||!retryable||read!==taskRead)return await first;
+      // From the original 15s cutoff, keep a shared read alive only
+      // while it is current and other traffic has a socket.
+      timer=setTimeout(function yieldIfBusy(){
+        if(!shared()||primaryWaiting?.())primary.abort();
+        else timer=setTimeout(yieldIfBusy,1000);
+      },10000);
+      if(!shared())return await first;
     }catch{
       if(!retryable||read!==taskRead)return;
-      return await get(10000);
+      return await get(10000,backup);
     }
-    // A stalled burst gets one backup. Keep the original viable and occupy
-    // the second HTTPS slot for at most one second. The first success wins.
-    return await Promise.any([first,get(10000,true)]);
+    // Keep a slow original viable for at most one normal inbox interval.
+    return await Promise.any([first,get(10000,backup,true)]);
   }finally{
     clearTimeout(timer);
-    clearTimeout(socketTimer);
+    clearInterval(socketTimer);
     primary.abort();
     backup.abort();
   }

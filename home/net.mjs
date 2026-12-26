@@ -121,9 +121,13 @@ export function httpFetch(rawUrl, opts = {}, _hops = 0) {
         });
       });
     });
-    if (opts.onSocket) req.once('socket', () => {
+    if (opts.onSocket) req.once('socket', (socket) => {
       if (settled) return;
-      try { opts.onSocket(); }
+      // Only requests queued for this socket's origin compete for it.
+      const { agent } = req;
+      const waiting = () => Object.keys(agent.requests).some(key =>
+        agent.sockets[key]?.includes(socket) && agent.requests[key].some(r => !r.destroyed));
+      try { opts.onSocket(waiting); }
       catch (e) { req.destroy(); fail(e); }
     });
     req.on('error', (e) => fail(Object.assign(new Error('fetch failed: ' + (e.message || e)), { cause: e, code: e.code })));
