@@ -17,6 +17,9 @@ CREATE TABLE IF NOT EXISTS outages(id INTEGER PRIMARY KEY AUTOINCREMENT, home_id
 CREATE TABLE IF NOT EXISTS wakes(handle TEXT NOT NULL, agent TEXT NOT NULL, url TEXT NOT NULL, key TEXT NOT NULL, alerted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(handle,agent));
 CREATE TABLE IF NOT EXISTS wake_log(id INTEGER PRIMARY KEY AUTOINCREMENT, handle TEXT, agent TEXT, reason TEXT, status TEXT, at INTEGER);
 ALTER TABLE messages ADD COLUMN wakes INTEGER;
+-- Existing databases can apply just this statement. The short key narrows the alert lookup.
+-- Index the ID alone so changing acked does not rewrite the key or steer cleanup into an index scan.
+CREATE INDEX IF NOT EXISTS idx_messages_alert_copy ON messages(substr(id,27,8) COLLATE NOCASE);
 CREATE TABLE IF NOT EXISTS connects(code TEXT PRIMARY KEY, handle TEXT NOT NULL, agent TEXT NOT NULL, pair_code TEXT, url TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS cloud_homes(token_hash TEXT PRIMARY KEY, handle TEXT NOT NULL, agent TEXT NOT NULL, home_id TEXT NOT NULL, device_enc TEXT NOT NULL, home_token_enc TEXT NOT NULL, state_json TEXT NOT NULL DEFAULT '{}', created_at INTEGER NOT NULL, last_used INTEGER);
 CREATE TABLE IF NOT EXISTS cloud_setups(setup_id TEXT PRIMARY KEY, handle TEXT NOT NULL, agent TEXT NOT NULL, home_id TEXT NOT NULL, code TEXT NOT NULL, device_enc TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);

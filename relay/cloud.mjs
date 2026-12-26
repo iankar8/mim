@@ -68,6 +68,17 @@ export function formatAlertMessage(kind, { to_agent, task_id, age_s } = {}) {
   return null;
 }
 
+// Keep LIKE as the final test. Its underscore matches one character and ASCII case
+// is ignored. Generated IDs have eight literal hex digits at positions 27..34.
+export function findAckedCopy(db, msgId) {
+  const pattern = msgId + ':%';
+  if (!/^m_[0-9a-f]{32}$/i.test(msgId)) {
+    return db.prepare('SELECT 1 FROM messages WHERE id LIKE ? AND acked=1 LIMIT 1').bind(pattern).first();
+  }
+  return db.prepare('SELECT 1 FROM messages WHERE id LIKE ? AND acked=1 AND substr(id,27,8) COLLATE NOCASE=? LIMIT 1')
+    .bind(pattern, msgId.slice(-8)).first();
+}
+
 const alertsReadyDbs = new WeakSet();
 export async function ensureDeliveryAlertsTable(db) {
   if (db && typeof db === 'object' && alertsReadyDbs.has(db)) return;
