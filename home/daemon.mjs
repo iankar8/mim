@@ -1683,7 +1683,7 @@ async function proactiveTick(){
       if(busy.size===0&&(status.working||[]).length===0){
         const idleSeconds=await getSystemIdleSecondsAsync();
         if(idleSeconds>=900){
-          const cand=await pickIdleSyncCandidate(DIR);
+          const cand=await pickIdleSyncCandidate(DIR,{quiet:idleQuiet});
           if(cand){
             const r=await syncProject(DIR,cand.slug,{adapters,force:false,askAgents:true});
             if(r?.changed){
@@ -1696,6 +1696,6 @@ async function proactiveTick(){
     }catch{}finally{projectIdleSyncing=false;}
   }
 }
-let projectIdleSyncing=false;
+let projectIdleSyncing=false;const idleQuiet=new Map();
 setInterval(()=>{void proactiveTick();},60000);
 console.log(JSON.stringify({handle:sec.handle,home_id:sec.home.home_id,port:PORT}));
