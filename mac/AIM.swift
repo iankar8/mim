@@ -1655,23 +1655,80 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     guard fm.isExecutableFile(atPath: shell) else { return ([], false) }
     let p = Process(); p.launchPath = shell; p.arguments = args
     let out = Pipe(); p.standardInput = FileHandle.nullDevice; p.standardOutput = out; p.standardError = FileHandle.nullDevice
-    var timedOut = false
+    let exited = DispatchSemaphore(value: 0)
+    p.terminationHandler = { _ in exited.signal() }
     guard (try? p.run()) != nil else { return ([], false) }
-    let deadline = Date().addingTimeInterval(timeout)
-    while p.isRunning && Date() < deadline { usleep(50_000) }
-    if p.isRunning { timedOut = true; p.terminate(); usleep(50_000) }
-    let txt = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-    var paths: [String] = []
-    for raw in txt.split(separator: "\n") {
-      let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-      if line.hasPrefix("/") {
-        paths.append(line)
-      } else if let r = line.range(of: "(/[^'\"\\s]+/(codex|claude|opencode|agy|node))\\b", options: .regularExpression) {
-        // Handles aliases like: alias claude='/Users/.../.claude/local/claude'
-        paths.append(String(line[r]))
-      }
+    let reader = out.fileHandleForReading
+    defer { reader.closeFile() }
+    var fd = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
+    var bytes = [UInt8](repeating: 0, count: 16 * 1024)
+    let lineLimit = 128 * 1024, outputLimit = 512 * 1024
+    var line = Data(), paths: [String] = []
+    var retained = 0, malformed = false
+    // Search once per unquoted word, not again from every slash of a long banner.
+    // Capture only the path, including in aliases like alias claude='/dir/claude'.
+    lazy var alias = try? NSRegularExpression(pattern: #"(?:^|['"\s])[^/'"\s]*(/[^'"\s]+/(?:codex|claude|opencode|agy|node))\b"#)
+
+    // Drop oversized lines whole. Never turn a clipped banner into a path.
+    func finishLine() {
+      defer { line.removeAll(keepingCapacity: true) }
+      guard !line.isEmpty, line.count <= lineLimit else { return }
+      guard let raw = String(data: line, encoding: .utf8) else { malformed = true; return }
+      guard raw.contains("/") else { return }
+      let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+      let path: String
+      if text.hasPrefix("/") {
+        path = text
+      } else if let match = alias?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+                let range = Range(match.range(at: 1), in: text) {
+        path = String(text[range])
+      } else { return }
+      retained += path.utf8.count + 1
+      if retained <= outputLimit { paths.append(path) }
     }
-    return (paths, timedOut)
+
+    // Read as the shell writes so a banner cannot fill the pipe and block exit.
+    // A background job can inherit stdout. After shell exit, wait only to finish
+    // a pending line within the original deadline, otherwise drain ready bytes.
+    func drain(until deadline: DispatchTime, terminating: Bool = false) {
+      var afterExit = 128 * 1024
+      while true {
+        let now = DispatchTime.now()
+        guard now < deadline else { return }
+        let running = p.isRunning
+        let remaining = (deadline.uptimeNanoseconds - now.uptimeNanoseconds + 999_999) / 1_000_000
+        if !running && afterExit == 0 { line.removeAll(); return }
+        let pending = !terminating && !line.isEmpty && line.count <= lineLimit && retained < outputLimit
+        let wait = running || pending
+        let ready = poll(&fd, 1, wait ? Int32(min(50, remaining)) : 0)
+        if ready == 0 {
+          if !wait { return }
+          continue
+        }
+        if ready < 0 && errno == EINTR { continue }
+        guard ready > 0 else { break }
+        let count = Darwin.read(fd.fd, &bytes, running ? bytes.count : min(afterExit, bytes.count))
+        if count < 0 && errno == EINTR { continue }
+        // A pause in an inherited pipe or EOF caused by TERM can split a path.
+        if count == 0 && !terminating { finishLine() }
+        guard count > 0 else { break }
+        if !running { afterExit -= count }
+        var chunk = bytes.prefix(count)
+        while !chunk.isEmpty {
+          let end = chunk.firstIndex(of: 10) ?? chunk.endIndex
+          if line.count <= lineLimit { line.append(contentsOf: chunk[..<end]) }
+          if end == chunk.endIndex { break }
+          finishLine()
+          chunk = chunk[(end + 1)...]
+        }
+      }
+      // Closing stdout does not imply that the process has exited.
+      if p.isRunning { _ = exited.wait(timeout: deadline) }
+    }
+    drain(until: .now() + timeout)
+    let timedOut = p.isRunning
+    if timedOut { p.terminate(); drain(until: .now() + .milliseconds(50), terminating: true) }
+    return (malformed ? [] : paths, timedOut)
   }
 
   // Find Codex / Claude Code / OpenCode quickly via known macOS install folders + app bundles, with non-blocking shell fallback.
