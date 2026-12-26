@@ -25,25 +25,23 @@ async function readTaskFile(file){
     else freeReaders++;
   }
 }
+function taskVersion(st){
+  return [st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].join('/');
+}
 async function takeTasks(dir){
   let files;
   try{files=(await fsp.readdir(dir)).filter(f=>f.endsWith('.json'));}catch{return [];}
-  const bodies=new Array(files.length);
+  const bodies=new Array(files.length),versions=[];
   let next=0;
   async function worker(){
     while(next<files.length){
-      const i=next++;
-      bodies[i]=await readTaskFile(path.join(dir,files[i]));
+      const i=next++,file=path.join(dir,files[i]);
+      try{versions[i]=taskVersion(await fsp.stat(file,{bigint:true}));}catch{}
+      bodies[i]=await readTaskFile(file);
     }
   }
   await Promise.all(Array.from({length:Math.min(files.length,TASK_READ_LIMIT)},worker));
-  // Keep the full read barrier and ordered moves. Run now can reuse an ID,
-  // so recheck a small window of bodies and leave changed files pending.
-  const rows=[],seen=path.join(dir,'seen'),pending=[];
-  async function archiveNext(){
-    const {file,name,body,current}=pending.shift();
-    if(await current===body)await fsp.rename(file,path.join(seen,name)).catch(()=>{});
-  }
+  const rows=[],seen=path.join(dir,'seen');
   for(let i=0;i<files.length;i++){
     const body=bodies[i];
     bodies[i]=null;
@@ -54,10 +52,17 @@ async function takeTasks(dir){
     rows.push(task);
     const name=files[i],file=path.join(dir,name);
     if(name!==task.id+'.json')continue;
-    pending.push({file,name,body,current:readTaskFile(file)});
-    if(pending.length===TASK_READ_LIMIT)await archiveNext();
+    // Run now can rewrite this ID. Check at dispatch, after any slow reads
+    // or earlier moves. A writer can still race the rename itself.
+    try{
+      const current=taskVersion(statSync(file,{bigint:true}));
+      if(current!==versions[i]){
+        if(await readTaskFile(file)!==body)continue;
+        if(taskVersion(statSync(file,{bigint:true}))!==current)continue;
+      }
+      await fsp.rename(file,path.join(seen,name));
+    }catch{} // Leave unverified or unmoved files pending.
   }
-  while(pending.length)await archiveNext();
   return rows;
 }
 const api=async(p,body,method='POST')=>{const {port,tok}=readApiInfo();

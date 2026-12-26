@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
-import {mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
+import sync, {mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync} from 'node:fs';
 import fs from 'node:fs/promises';
 import {syncBuiltinESMExports} from 'node:module';
 import {tmpdir} from 'node:os';
@@ -18,10 +18,11 @@ async function fixture(t) {
     assert.ok(['/api/status', '/api/wait', '/api/threads/test?limit=5'].includes(req.url));
     res.end(JSON.stringify({ready: true, messages: [{id: 'recent', text: 'hello'}]}));
   });
-  const read = fs.readFile, rename = fs.rename;
+  const read = fs.readFile, rename = fs.rename, stat = sync.statSync;
   t.after(() => {
     fs.readFile = read;
     fs.rename = rename;
+    sync.statSync = stat;
     syncBuiltinESMExports();
     server.close();
     for (const [key, val] of prior) {
@@ -167,6 +168,70 @@ test('a failed task recheck cannot move a newer task into seen', async t => {
   assert.deepEqual((await call('aim_inbox')).new_tasks, [{id: 't1', title: 'first'}]);
   assert.deepEqual(readdirSync(queue('tasks', 'seen')), []);
   assert.deepEqual((await call('aim_inbox')).new_tasks, [{id: 't1', title: 'new'}]);
+});
+
+for (const gate of ['delayed snapshot', 'stalled earlier check']) {
+  test('a reissue survives a ' + gate + ' at the end of eight tasks', {timeout: 5000}, async t => {
+    const {call, queue, intercept} = await fixture(t);
+    const ids = Array.from({length: 8}, (_, i) => 't_0000000' + i);
+    const file = id => queue('tasks', id + '.json');
+    const first = file(ids[0]), last = file(ids.at(-1));
+    const original = ids.map(id => ({id, title: 'first'}));
+    const latest = {id: ids.at(-1), title: 'final'};
+    mkdirSync(queue('tasks'), {recursive: true});
+    for (const row of original) writeFileSync(file(row.id), JSON.stringify(row));
+    let replaced = false, frontReads = 0, lastReads = 0;
+    const captured = Promise.withResolvers();
+    function replace() {
+      if (replaced) return;
+      replaced = true;
+      writeFileSync(last, JSON.stringify(latest));
+    }
+    intercept(async (read, path, ...args) => {
+      const snapshot = await read(path, ...args);
+      if (path === last && ++lastReads === 2) {
+        captured.resolve();
+        if (gate === 'delayed snapshot') replace();
+      }
+      if (path === first && ++frontReads === 2 && gate === 'stalled earlier check') {
+        await captured.promise;
+        replace();
+      }
+      return snapshot;
+    }, async (move, path, dest) => {
+      // Without a speculative second read the writer arrives at the move boundary.
+      if (path === first && gate === 'stalled earlier check') replace();
+      await move(path, dest);
+      if (path === last) replace();
+    });
+    assert.deepEqual((await call('aim_inbox')).new_tasks, original);
+    assert.equal(replaced, true);
+    assert.deepEqual((await call('aim_inbox')).new_tasks, [latest]);
+    assert.deepEqual((await call('aim_inbox')).new_tasks, []);
+  });
+}
+
+test('a failed final metadata check leaves only the affected task pending', async t => {
+  const {call, queue} = await fixture(t);
+  const target = queue('tasks', 't1.json');
+  mkdirSync(queue('tasks'), {recursive: true});
+  const tasks = [{id: 't1'}, {id: 't2'}];
+  for (const row of tasks) writeFileSync(queue('tasks', row.id + '.json'), JSON.stringify(row));
+  const original = sync.statSync;
+  let failed = false;
+  sync.statSync = (path, ...args) => {
+    if (!failed && path === target) {
+      failed = true;
+      throw Object.assign(new Error('Stat failed'), {code: 'EIO'});
+    }
+    return original(path, ...args);
+  };
+  syncBuiltinESMExports();
+  assert.deepEqual((await call('aim_inbox')).new_tasks, tasks);
+  assert.equal(failed, true);
+  assert.deepEqual(readdirSync(queue('tasks', 'seen')), ['t2.json']);
+  assert.deepEqual((await call('aim_inbox')).new_tasks, [tasks[0]]);
+  assert.deepEqual((await call('aim_inbox')).new_tasks, []);
 });
 
 test('ordinary replies, reactions and retry notices keep their original scan and follow-up order', async t => {
