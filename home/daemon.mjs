@@ -655,18 +655,41 @@ async function poll(){if(polling)return;polling=true;try{const {messages=[],reje
     }
     notice('da_'+al.id,title,body,null,{urgent:true});
   }
-  for(const m of messages)process_(m);}catch(e){status.last_error=String(e.message).slice(0,160);}finally{polling=false;}}
+  for(const m of messages)process_(m);
+  // An intervening full page can still hide the woken row. Keep one follow-up and its original deadline.
+  const rows=messages.length+rejected.length;
+  if(!status.last_error&&(wakeOwed||(ackWait&&rows>=100))){
+    const deadline=ackWait?.deadline;
+    queueMicrotask(()=>followUp(rows,deadline)); // Let same-turn ACK batches start first.
+  }
+}catch(e){status.last_error=String(e.message).slice(0,160);}finally{
+  // Retire the previous wait even on failure, so a stale callback can't bypass backoff.
+  if(ackWait){clearTimeout(ackWait.timer);ackWait=null;}
+  polling=false;wakeOwed=false;
+}}
 // --- live connection with reconnect ---------------------------------------
 let reconnectTimer=null;
 function scheduleReconnect(){if(reconnectTimer)return;reconnectTimer=setTimeout(()=>{reconnectTimer=null;connect();},5000);}
 // A live wake that lands mid-poll is owed ONE follow-up read (dropping it left the new message for the 30 s poll).
-// Only after a clean poll (failures, timeouts and deferrals keep their backoff), and after acks already in flight land (max 3 s) so the relay page can advance.
-let wakeOwed=false;const acksInFlight=new Set();
-async function wakePoll(){if(wakeOwed)return;if(!polling)return poll();wakeOwed=true;const before=status.last_poll;
-  try{while(polling)await new Promise(r=>setTimeout(r,50));if(status.last_poll===before||status.last_error)return;
-    if(acksInFlight.size)await new Promise(r=>{const t=setTimeout(r,3000);Promise.allSettled([...acksInFlight]).then(()=>{clearTimeout(t);r();});});}
-  finally{wakeOwed=false;}
-  return poll();}
+// A later wake can use a spare slot on a short page immediately. At the relay's 100-row limit,
+// wait for ACKs to make room (at most 3 s).
+let wakeOwed=false,ackWait=null;
+const acksInFlight=new Set();
+function wakePoll(){
+  if(polling){wakeOwed=true;return;}
+  if(!ackWait||ackWait.rows<100)return poll();
+}
+function followUp(rows,deadline=Date.now()+3000){
+  if(!acksInFlight.size)return poll();
+  const wait=ackWait={rows,deadline};
+  const finish=()=>{
+    if(ackWait!==wait||polling)return;
+    clearTimeout(wait.timer);ackWait=null; // The scheduled read must not re-arm itself.
+    poll();
+  };
+  wait.timer=setTimeout(finish,Math.max(0,deadline-Date.now()));
+  Promise.allSettled([...acksInFlight]).then(finish);
+}
 function connect(){let ws;try{ws=connectWs(RELAY.replace(/^http/,'ws')+'/v2/live',{headers:{authorization:'Bearer '+home.st.home_token}});}catch(e){return scheduleReconnect();}
   const onDown=()=>{if(status.connected)log({outcome:'disconnected'});status.connected=false;scheduleReconnect();};
   ws.onopen=()=>{status.connected=true;poll();};ws.onmessage=()=>wakePoll();ws.onclose=ws.onerror=onDown;}
