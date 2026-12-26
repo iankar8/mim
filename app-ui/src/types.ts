@@ -353,13 +353,14 @@ export const token = new URLSearchParams(location.hash.slice(1)).get('t') ?? qs.
 export function api<T = Record<string, unknown>>(
   path: string,
   body?: unknown,
-  opts?: { keepalive?: boolean },
+  opts?: { keepalive?: boolean; signal?: AbortSignal },
 ): Promise<ApiResponse<T>> {
   return fetch(path, {
     method: body ? 'POST' : 'GET',
     headers: { 'x-aim-token': token, 'content-type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
     keepalive: opts?.keepalive,
+    signal: opts?.signal,
   })
     .then(async (r) => ({ http: r.status, ...(await r.json().catch(() => ({}))) }))
     .catch(() => ({ http: 0, error: 'MIM is not answering.' }) as ApiResponse<T>);
