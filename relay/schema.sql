@@ -14,6 +14,10 @@ CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, handle TEXT NOT NULL, crea
 CREATE TABLE IF NOT EXISTS invites(code TEXT PRIMARY KEY, inviter TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_by TEXT, used_at INTEGER, uses INTEGER DEFAULT 0, max_uses INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS invite_redemptions(code TEXT NOT NULL, handle TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS outages(id INTEGER PRIMARY KEY AUTOINCREMENT, home_id TEXT NOT NULL, handle TEXT NOT NULL, agents TEXT, started_at INTEGER NOT NULL, detected_at INTEGER, ended_at INTEGER, ended_reason TEXT);
+-- Existing databases can apply just these two statements. Each sweep fixes the
+-- indexed key to one value so ties follow rowid, including across LIMIT 200.
+CREATE INDEX IF NOT EXISTS idx_tasks_sweep ON tasks(state) WHERE state='open' OR state='claimed';
+CREATE INDEX IF NOT EXISTS idx_outages_open ON outages(ended_at) WHERE ended_at IS NULL;
 CREATE TABLE IF NOT EXISTS wakes(handle TEXT NOT NULL, agent TEXT NOT NULL, url TEXT NOT NULL, key TEXT NOT NULL, alerted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(handle,agent));
 CREATE TABLE IF NOT EXISTS wake_log(id INTEGER PRIMARY KEY AUTOINCREMENT, handle TEXT, agent TEXT, reason TEXT, status TEXT, at INTEGER);
 ALTER TABLE messages ADD COLUMN wakes INTEGER;
