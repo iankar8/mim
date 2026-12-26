@@ -1,5 +1,6 @@
 // Home: holds device keys, pairs, renews its certificate, sends and receives for local agents.
 import * as A from './aim.mjs';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 export class Home{
   constructor({relay,state={},save=()=>{},fetchImpl=fetch}){this.relay=relay;this.st=state;this.save=save;this.f=fetchImpl;this.pins=new A.Pins(state.pins||(state.pins={}));}
   async api(path,body,token=this.st.home_token){const r=await this.f(this.relay+path,{method:body?'POST':'GET',headers:{'content-type':'application/json',...(token?{authorization:'Bearer '+token}:{})},body:body?JSON.stringify(body):undefined});
@@ -45,8 +46,34 @@ export class Home{
         await this.api('/v2/send',{id:'cc_'+id,to_handle:toHandle,to_agent:'me',copies:ccCopies}).catch(()=>{});}}
     return {id,...r};}
   async inbox(){await A.ready;const res=await this.api('/v2/inbox');const messages=Array.isArray(res?.messages)?res.messages:[];const out=[],bad=[];
-    for(const m of messages){try{const id=await this.api('/v2/identity/'+m.from_handle);if(this.pins.check(m.from_handle,id.identity_key)==='changed')throw new Error('sender identity changed');
-      const h=id.homes.find(x=>x.home_id===m.from_home);if(!h||!A.checkCert(id.identity_key,m.from_handle,h.cert))throw new Error('sender home not verified');
+    // Reuse a sender's directory only within this poll. Bound staleness if other
+    // lookups stall, and verify the pin and the specific home's cert on every hit.
+    const identities=new Map();
+    const lastMessage=new Map(messages.map(m=>[m.from_handle,m]));
+    const inboxHomes=new Set(messages.map(m=>m.from_home));
+    const verifiedHome=(id,m)=>{
+      if(this.pins.check(m.from_handle,id.identity_key)==='changed')throw new Error('sender identity changed');
+      const h=id.homes.find(x=>x?.home_id===m.from_home);
+      return h&&A.checkCert(id.identity_key,m.from_handle,h.cert)?h:null;
+    };
+    for(const m of messages){try{
+      const cached=identities.get(m.from_handle);
+      const last=lastMessage.get(m.from_handle)===m;
+      if(last)identities.delete(m.from_handle);
+      // A cache hit skips network I/O. Let the daemon service other work between opens.
+      if(cached)await yieldToEventLoop();
+      let h=cached&&performance.now()<cached.until&&verifiedHome(cached.id,m);
+      if(!h){
+        identities.delete(m.from_handle);
+        const id=await this.api('/v2/identity/'+m.from_handle);
+        h=verifiedHome(id,m);
+        if(!h)throw new Error('sender home not verified');
+        // Skip one-off senders and retain only homes represented in this page.
+        if(!last){
+          const homes=id.homes.filter(x=>inboxHomes.has(x?.home_id));
+          identities.set(m.from_handle,{id:{identity_key:id.identity_key,homes},until:performance.now()+1000});
+        }
+      }
       const p=A.open(this.st.device,m.envelope,h.cert.payload.sign_key);if(p.from.handle!==m.from_handle||p.from.home!==m.from_home||p.to.agent!==m.to_agent||p.to.handle!==this.st.handle)throw new Error('routing mismatch');
       out.push({id:m.id,from:p.from,to:p.to,body:p.body,sent_at:p.sent_at});}catch(e){bad.push({id:m.id,from_handle:m.from_handle,from_home:m.from_home,error:e.message});}}
     this.save(this.st);return {messages:out,rejected:bad,cert_warning:res?.cert_warning||null,delivery_alerts:Array.isArray(res?.delivery_alerts)?res.delivery_alerts:[]};}
