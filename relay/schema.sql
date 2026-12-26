@@ -1,5 +1,9 @@
 CREATE TABLE IF NOT EXISTS accounts(handle TEXT PRIMARY KEY, token_hash TEXT NOT NULL, identity_key TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS homes(home_id TEXT PRIMARY KEY, handle TEXT NOT NULL, cert TEXT, token_hash TEXT, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_accounts_token ON accounts(token_hash);
+-- Keep the global home sweep off these partial indexes. Only point lookups imply a non-null key.
+CREATE INDEX IF NOT EXISTS idx_homes_token ON homes(token_hash) WHERE revoked=0 AND token_hash IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_homes_handle ON homes(handle) WHERE revoked=0 AND handle IS NOT NULL;
 CREATE TABLE IF NOT EXISTS pairings(code TEXT PRIMARY KEY, handle TEXT NOT NULL, home_id TEXT NOT NULL, home_sign_key TEXT NOT NULL, home_box_key TEXT NOT NULL, agents TEXT NOT NULL, created_at INTEGER NOT NULL, approved_cert TEXT);
 CREATE TABLE IF NOT EXISTS friendships(a TEXT NOT NULL, b TEXT NOT NULL, state TEXT NOT NULL, requested_by TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(a,b));
 CREATE TABLE IF NOT EXISTS blocks(handle TEXT NOT NULL, blocked TEXT NOT NULL, PRIMARY KEY(handle,blocked));
