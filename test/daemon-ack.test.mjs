@@ -20,7 +20,7 @@ test('a full page of completed receipts is durable before a single ACK and the n
     assert.equal(records(s).filter(row => row.patch?.status === 'delivered').length, 109);
   }, { rows:109, ackDelay:15 }));
 
-test('redelivery retries a dropped ACK without toggling a reaction again', () =>
+for (const tls of [false, true]) test(`${tls ? 'HTTPS' : 'HTTP'} redelivery retries a dropped ACK without toggling a reaction again`, () =>
   withHome(async s => {
     s.drop = true;
     s.receipts(2);
@@ -33,7 +33,7 @@ test('redelivery retries a dropped ACK without toggling a reaction again', () =>
     await s.until(() => s.acked.size === 3);
     assert.deepEqual(s.calls.map(c => c.ids), [s.calls[0].ids, s.calls[0].ids]);
     assert.equal(reactionCount(s), 1);
-  }));
+  }, {tls}));
 
 test('busy and deferred work stay pending, finished messages survive lost ACKs and a cold restart', () =>
   withHome(async s => {
@@ -124,33 +124,71 @@ test('an overlapping poll only ACKs new completions while earlier ACKs are slow'
     await s.until(() => s.acked.size === 3);
   }));
 
-test('stalled ACKs release all four HTTP sockets so a queued inbox poll can recover', () =>
-  withHome(async s => {
-    let release;
-    s.ackGate = new Promise(resolve => { release = resolve; });
-    try {
-      s.receipts(1);
-      s.start();
-      await s.until(() => s.calls.length === 1);
-      for (let i = 1; i < 4; i++) {
-        s.enqueue('r' + i, {receipt:'delivered', for:'m' + i});
+for (const [tls, limit] of [[false, 4], [true, 2]]) {
+  test(`stalled ACKs release all ${limit} ${tls ? 'HTTPS' : 'HTTP'} sockets so a queued inbox poll can recover`, () =>
+    withHome(async s => {
+      let release;
+      s.ackGate = new Promise(resolve => { release = resolve; });
+      try {
+        s.receipts(1);
+        s.start();
+        await s.until(() => s.calls.length === 1);
+        for (let i = 1; i < limit; i++) {
+          s.enqueue('r' + i, {receipt:'delivered', for:'m' + i});
+          s.poll();
+          await s.until(() => s.calls.length === i + 1);
+        }
+        const held = s.calls.slice(), lookups = s.identities;
+        assert.deepEqual(held.map(c => c.ids), Array.from({length:limit}, (_, i) => ['r' + i]));
+        // Leave all current responses blocked. Subsequent requests may succeed.
+        s.ackGate = null;
+        s.enqueue('r' + limit, {receipt:'delivered', for:'m' + limit});
         s.poll();
-        await s.until(() => s.calls.length === i + 1);
-      }
-      const held = s.calls.slice();
-      assert.deepEqual(held.map(c => c.ids), [['r0'], ['r1'], ['r2'], ['r3']]);
-      // Leave these four responses blocked. Subsequent requests may succeed.
-      s.ackGate = null;
-      s.enqueue('r4', {receipt:'delivered', for:'m4'});
-      s.poll();
-      await s.until(() => s.acked.has('r4') && held.every(c => c.aborted), 29000);
-      assert.equal(s.polls, 5);
-      assert.ok(held.every(c => !c.end));
-      // Some of the four requests may still have been in flight when poll five arrived.
-      if (s.acked.size < 5) s.poll();
-      await s.until(() => s.acked.size === 5);
-      release();
-      await s.until(() => held.every(c => c.end));
-      assert.equal(records(s).filter(row => row.patch?.status === 'delivered').length, 5);
-    } finally { release(); }
-  }));
+        await s.until(() => s.acked.has('r' + limit) && held.every(c => c.aborted), 29000);
+        assert.equal(s.polls, limit + 1);
+        assert.ok(s.identities > lookups);
+        assert.ok(held.every(c => !c.end));
+        // A previous ACK may still be in flight when the queued poll arrives.
+        if (s.acked.size < limit + 1) s.poll();
+        await s.until(() => s.acked.size === limit + 1);
+        release();
+        await s.until(() => held.every(c => c.end));
+        assert.equal(records(s).filter(row => row.patch?.status === 'delivered').length, limit + 1);
+      } finally { release(); }
+    }, {tls}));
+}
+
+for (const replayFirst of [true, false]) {
+  test(`a full handled history keeps redeliveries through lost ACK and restart (replay first: ${replayFirst})`, () =>
+    withHome(async s => {
+      const replay = ['old-reaction', 'old-job'];
+      const older = Array.from({length:1998}, (_, i) => 'past-' + i);
+      s.write('handled.json', JSON.stringify([...replay, ...older]));
+      if (!replayFirst) s.receipts(3);
+      s.enqueue(replay[0], {reaction:{emoji:'👀', for:'m10'}});
+      s.enqueue(replay[1], {text:'Already answered'}, 'local');
+      if (replayFirst) s.receipts(3);
+      const fresh = ['r0', 'r1', 'r2'];
+      const expected = replayFirst ? [...replay, ...fresh] : [...fresh, ...replay];
+
+      s.drop = true;
+      s.start();
+      await s.until(() => s.calls.length > 0);
+      assert.deepEqual(s.calls[0].ids, expected);
+      const saved = s.calls[0].persisted;
+      assert.equal(saved.length, 2000);
+      assert.ok(expected.every(id => saved.includes(id)));
+      assert.ok(!saved.includes('past-0'));
+      await s.stop();
+
+      s.drop = false;
+      s.start();
+      await s.until(() => s.calls.length === 2);
+      assert.deepEqual(s.calls[1].ids, expected);
+      assert.equal(s.acked.size, 5);
+      assert.equal(reactionCount(s), 0);
+      assert.equal(s.read('wakes.json'), '');
+      assert.equal(s.read('queue/local/inbox/old-job.json'), '');
+      assert.equal(records(s).filter(row => row.patch?.status === 'delivered').length, 3);
+    }, {agent:true}));
+}

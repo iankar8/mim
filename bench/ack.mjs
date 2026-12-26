@@ -1,17 +1,18 @@
 // From either checkout: node /path/to/bench/ack.mjs [receipts] [ACK delay ms] [other delay ms] [runs] [history rows]
 // ACK_CONSTRAINED=1 runs the child with JS optimizing compilers and Sparkplug disabled and a 48 MiB old-space cap.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { createServer as createSecureServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-export async function withHome(run, { ackDelay = 0, delay = 0, rows = 100, agent = false, inspect = true, root = resolve(import.meta.dirname, '..') } = {}) {
+export async function withHome(run, { ackDelay = 0, delay = 0, rows = 100, agent = false, inspect = true, tls = false, root = resolve(import.meta.dirname, '..') } = {}) {
   const A = await import(pathToFileURL(join(root, 'client/aim.mjs')));
   await A.ready;
   const dir = mkdtempSync(join(tmpdir(), 'mim-ack-'));
@@ -46,7 +47,8 @@ export async function withHome(run, { ackDelay = 0, delay = 0, rows = 100, agent
       const opts = process.env.ACK_CONSTRAINED === '1' ? ['--no-opt', '--no-sparkplug', '--no-maglev', '--max-old-space-size=48'] : [];
       child = spawn(process.execPath, [...opts, join(root, 'home/main.mjs')], { cwd: dir, stdio:['ignore','ignore','pipe'],
         env: { PATH:dir + ':/usr/bin:/bin', HOME:dir, AIM_HOME_DIR:dir, AIM_WORK_DIR:dir, AIM_KEY_NS:'bench',
-          AIM_RELAY:'http://127.0.0.1:' + relay.address().port, AIM_AGENTS:agent ? 'local' : ',', AIM_PORT:'0',
+          ...(tls ? { NODE_EXTRA_CA_CERTS:join(dir, 'loopback.pem') } : {}),
+          AIM_RELAY:(tls ? 'https' : 'http') + '://127.0.0.1:' + relay.address().port, AIM_AGENTS:agent ? 'local' : ',', AIM_PORT:'0',
           AIM_POLL_MS:'120000', AIM_NO_MCP_AUTOCONFIG:'1', AIM_NO_UPDATE:'1', AIM_NO_TRACK:'1',
           AIM_PROJECTS_IDLE_SYNC:'0', AIM_SELFTEST:'0' } });
       child.stderr.on('data', b => { stderr += b; });
@@ -59,7 +61,7 @@ export async function withHome(run, { ackDelay = 0, delay = 0, rows = 100, agent
       ws?.destroy();
     }
   };
-  const relay = createServer(async (req, res) => {
+  const relay = (tls ? createSecureServer : createServer)(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     let body = {ok:true, homes:[], tasks:[]}, call;
@@ -95,6 +97,13 @@ export async function withHome(run, { ackDelay = 0, delay = 0, rows = 100, agent
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
   });
   try {
+    if (tls) {
+      // Only the child trusts this ephemeral loopback certificate.
+      const key = join(dir, 'loopback-key.pem'), cert = join(dir, 'loopback.pem');
+      execFileSync('openssl', ['req', '-new', '-x509', '-nodes', '-newkey', 'rsa:2048', '-keyout', key,
+        '-out', cert, '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'], {stdio:'ignore'});
+      relay.setSecureContext({key:readFileSync(key), cert:readFileSync(cert)});
+    }
     mkdirSync(join(dir, 'secrets'));
     write('secrets/bench.json', JSON.stringify({handle:'test', api_token:'fake',
       home:{handle:'test', home_id:'local', home_token:'fake', device, agents:[]}}));
