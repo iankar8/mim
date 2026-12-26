@@ -674,6 +674,25 @@ async function readJson(req,maxBytes=65536){
   try{const parsed=JSON.parse(raw);return parsed&&typeof parsed==='object'&&!Array.isArray(parsed)?parsed:{};}
   catch{const e=new Error('invalid json');e.status=400;throw e;}
 }
+// Queued HTTP/1.1 responses do not own the socket yet. Share one close listener per pipeline.
+const queuedWaits=new WeakMap();
+function watchQueuedWait(socket,cancel){
+  let group=queuedWaits.get(socket);
+  if(!group){
+    const callbacks=new Set();
+    const close=()=>{for(const stop of callbacks)stop();};
+    group={callbacks,close};
+    queuedWaits.set(socket,group);
+    socket.once('close',close);
+  }
+  group.callbacks.add(cancel);
+  return ()=>{
+    if(group.callbacks.delete(cancel)&&group.callbacks.size===0){
+      socket.off('close',group.close);
+      queuedWaits.delete(socket);
+    }
+  };
+}
 // --- cached status metadata (avoids sync disk reads on every /api/status or /api/tray poll) ---
 let _statusMeta={at:0,val:null},_codexThreadStats={at:0,val:null,inflight:false};
 const STATUS_META_TTL_MS=30000,THREAD_STATS_TTL_MS=30000;
@@ -1379,9 +1398,36 @@ function serve(){http.createServer(async(req,res)=>{
     clearPersistedHealth(a.agent);
     const local=Object.keys(adapters),remote=!local.includes(a.agent);
     await selfTestOne(a.agent,remote,Math.min(Math.max(+a.timeout_s||60,5),240)*1000);invalidateStatusMeta();return send(200,{ok:true,health:healthSummary()});}
-  if(u.pathname==='/api/wait'&&req.method==='POST'){const {agent,timeout_s}=await readJson(req);if(!adapters[agent])return send(400,{error:'unknown agent'});
-    if(pending(agent))return send(200,{ready:true});const ms=Math.min(Math.max(+timeout_s||30,1),300)*1000;
-    const ready=await new Promise(res=>{const f=n=>{if(n===agent){clearTimeout(to);bus.off('arrive',f);res(true);}},to=setTimeout(()=>{bus.off('arrive',f);res(false);},ms);bus.on('arrive',f);});return send(200,{ready});}
+  if(u.pathname==='/api/wait'&&req.method==='POST'){
+    const socket=req.socket; // A body read error can detach req.socket.
+    const disconnected=()=>res.destroyed||socket.destroyed;
+    let body;
+    try{body=await readJson(req);}catch(e){if(disconnected())return;throw e;}
+    if(disconnected())return;
+    const {agent,timeout_s}=body;
+    if(!adapters[agent])return send(400,{error:'unknown agent'});
+    if(pending(agent))return send(200,{ready:true});
+    const ms=Math.min(Math.max(+timeout_s||30,1),300)*1000;
+    const ready=await new Promise(resolve=>{
+      let unwatch;
+      const finish=value=>{
+        clearTimeout(timer);
+        bus.off('arrive',arrive);
+        if(unwatch)unwatch();else res.off('close',cancel);
+        resolve(value);
+      };
+      const arrive=name=>{if(name===agent)finish(true);};
+      const cancel=()=>finish();
+      const timer=setTimeout(()=>finish(false),ms);
+      bus.on('arrive',arrive);
+      // req closes on a fully read POST, even while its response is healthy.
+      if(res.socket)res.once('close',cancel);
+      else unwatch=watchQueuedWait(socket,cancel);
+      if(disconnected())cancel();
+    });
+    if(ready!==undefined&&!disconnected())return send(200,{ready});
+    return;
+  }
   if(u.pathname==='/api/connect/start'&&req.method==='POST'){const {agent}=await readJson(req);if(!/^[a-z0-9_]{2,20}$/.test(agent||''))return send(400,{error:'bad agent'});
     const r=await httpFetch(RELAY+'/v2/connect/create',{method:'POST',headers:{authorization:'Bearer '+sec.account_token,'content-type':'application/json'},body:JSON.stringify({agent})}).then(r=>r.json());if(!r.code)return send(502,{error:r.error||'relay error'});
     cx={agent,code:r.code,stage:'waiting',at:Date.now()};save('connect.json',cx);status.connect=publicConnect();return send(200,status.connect);}
