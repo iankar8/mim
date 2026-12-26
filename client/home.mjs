@@ -45,7 +45,7 @@ export class Home{
         const ccCopies=ccHomes.map(h=>({to_home:h.home_id,envelope:A.seal(this.st.device,from,ccTo,h.cert.payload.box_key,ccBody)}));
         await this.api('/v2/send',{id:'cc_'+id,to_handle:toHandle,to_agent:'me',copies:ccCopies}).catch(()=>{});}}
     return {id,...r};}
-  async inbox({deadline=Infinity}={}){await A.ready;const res=await this.api('/v2/inbox');const messages=Array.isArray(res?.messages)?res.messages:[];const out=[],bad=[];
+  async inbox(){await A.ready;const res=await this.api('/v2/inbox');const messages=Array.isArray(res?.messages)?res.messages:[];const out=[],bad=[];
     // Reuse a sender's directory only within this poll. Bound staleness if other
     // lookups stall, and verify the pin and the specific home's cert on every hit.
     const identities=new Map();
@@ -56,9 +56,9 @@ export class Home{
       const h=id.homes.find(x=>x?.home_id===m.from_home);
       return h&&A.checkCert(id.identity_key,m.from_handle,h.cert)?h:null;
     };
-    for(const m of messages){try{
-      // Let the daemon apply a completed prefix. The relay keeps every untouched row pending.
-      if((out.length||bad.length)&&performance.now()>=deadline)break;
+    const order=messages.map((_,i)=>i);
+    let grouped=false;
+    for(const i of order){const m=messages[i];try{
       const cached=identities.get(m.from_handle);
       const last=lastMessage.get(m.from_handle)===m;
       if(last)identities.delete(m.from_handle);
@@ -68,6 +68,13 @@ export class Home{
       // A slow certificate check can cross the deadline before the envelope opens.
       if(h&&performance.now()>=cached.until)h=null;
       if(!h){
+        if(cached&&!last&&!grouped&&performance.now()>=cached.until){
+          // Avoid repeated directory misses when lookups for other senders outlive the cache.
+          // Keep rows in order per sender. Return results in their original page positions.
+          const batches=Map.groupBy(order.slice(i),j=>messages[j].from_handle);
+          order.splice(i,order.length-i,...[...batches.values()].flat());
+          grouped=true;
+        }
         identities.delete(m.from_handle);
         const id=await this.api('/v2/identity/'+m.from_handle);
         h=verifiedHome(id,m);
@@ -80,8 +87,8 @@ export class Home{
         }
       }
       const p=A.open(this.st.device,m.envelope,h.cert.payload.sign_key);if(p.from.handle!==m.from_handle||p.from.home!==m.from_home||p.to.agent!==m.to_agent||p.to.handle!==this.st.handle)throw new Error('routing mismatch');
-      out.push({id:m.id,from:p.from,to:p.to,body:p.body,sent_at:p.sent_at});}catch(e){bad.push({id:m.id,from_handle:m.from_handle,from_home:m.from_home,error:e.message});}}
-    this.save(this.st);return {messages:out,rejected:bad,cert_warning:res?.cert_warning||null,delivery_alerts:Array.isArray(res?.delivery_alerts)?res.delivery_alerts:[]};}
+      out[i]={id:m.id,from:p.from,to:p.to,body:p.body,sent_at:p.sent_at};}catch(e){bad[i]={id:m.id,from_handle:m.from_handle,from_home:m.from_home,error:e.message};}}
+    this.save(this.st);return {messages:out.filter(Boolean),rejected:bad.filter(Boolean),cert_warning:res?.cert_warning||null,delivery_alerts:Array.isArray(res?.delivery_alerts)?res.delivery_alerts:[]};}
   async attach(toHandle,name,bytes){await A.ready;const L=A.lockFile(bytes);const r=await this.f(this.relay+'/v2/blob?to='+toHandle,{method:'POST',headers:{authorization:'Bearer '+this.st.home_token,'content-type':'application/octet-stream'},body:L.cipher});
     const j=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(j.error||'HTTP '+r.status);e.status=r.status;throw e;}return {blob:j.blob,name:String(name).slice(0,120),size:L.size,sha256:L.sha256,key:L.key,nonce:L.nonce};}
   async fetchFile(att){await A.ready;const r=await this.f(this.relay+'/v2/blob/'+att.blob,{headers:{authorization:'Bearer '+this.st.home_token}});if(!r.ok){const e=new Error('download HTTP '+r.status);e.status=r.status;throw e;}return A.unlockFile(await r.arrayBuffer(),att);}

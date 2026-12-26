@@ -601,8 +601,7 @@ setInterval(connectTick,5000);
 async function done(m){handled.add(m.id);capSet(handled,2000);save('handled.json',[...handled]);try{await home.ack([m.id]);}catch{}}
 let polling=false,lastCertWarnAt=0,lastAutoRenewAt=0;
 const seenDeliveryAlerts=new Set();
-// Stop starting new rows at 25s so a slow page can return before the 30s hard timeout.
-async function poll(){if(polling)return;polling=true;try{const {messages=[],rejected=[],cert_warning=null,delivery_alerts=[]}=await Promise.race([home.inbox({deadline:performance.now()+25000}),new Promise((_,no)=>setTimeout(()=>no(new Error("relay inbox timeout 30s")),30000))]);persistHome();status.last_poll=Date.now();status.last_error=null;
+async function poll(){if(polling)return;polling=true;try{const {messages=[],rejected=[],cert_warning=null,delivery_alerts=[]}=await Promise.race([home.inbox(),new Promise((_,no)=>setTimeout(()=>no(new Error("relay inbox timeout 30s")),30000))]);persistHome();status.last_poll=Date.now();status.last_error=null;
   for(const r of rejected){
     log({id:r.id,outcome:'rejected',error:r.error});
     const errStr=String(r.error||'');

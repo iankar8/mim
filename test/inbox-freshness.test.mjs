@@ -4,7 +4,7 @@ import * as A from '../client/aim.mjs';
 import { Home } from '../client/home.mjs';
 
 await A.ready;
-function page(t, handles) {
+function page(t, handles, bodyAt = i => ({text: 'body ' + i})) {
   const device = A.newDevice(), to = {handle: 'owner', agent: 'codex'};
   const docs = new Map(), devices = new Map();
   for (const handle of new Set(handles)) {
@@ -15,8 +15,9 @@ function page(t, handles) {
   }
   const messages = handles.map((handle, i) => {
     const from = {handle, home: 'h_' + handle, agent: 'claude'};
-    const envelope = A.seal(devices.get(handle), from, to, device.box_pub, {text: 'body ' + i});
-    return {id: 'm' + i, from_handle: handle, from_home: from.home, to_agent: to.agent, envelope};
+    const body = bodyAt(i), target = body.receipt ? {...to, agent: 'me'} : to;
+    const envelope = A.seal(devices.get(handle), from, target, device.box_pub, body);
+    return {id: 'm' + i, from_handle: handle, from_home: from.home, to_agent: target.agent, envelope};
   });
   const f = {clock: 0, messages, docs, lookups: []};
   t.mock.method(performance, 'now', () => f.clock);
@@ -87,29 +88,33 @@ test('revocation is checked again when verification itself crosses the deadline'
   assert.deepEqual(box.rejected.map(m => m.id), ['m1']);
 });
 
-test('an inbox deadline returns processed rows in order and leaves the tail for another poll', async t => {
-  const f = page(t, ['alice', 'bob', 'carol', 'dora', 'ellen', 'alice']);
-  f.metadata = {cert_warning: {status: 'expiring_soon'}, delivery_alerts: [{id: 'alert'}]};
-  f.messages[1].to_agent = 'wrong';
-  f.onLookup = () => { f.clock += 310; };
-  const box = await f.home.inbox({deadline: 900});
-  assert.deepEqual(f.lookups, ['alice', 'bob', 'carol']);
-  assert.deepEqual(box.messages.map(m => m.id), ['m0', 'm2']);
-  assert.deepEqual(box.rejected.map(m => [m.id, m.error]), [['m1', 'routing mismatch']]);
-  assert.deepEqual(box.cert_warning, f.metadata.cert_warning);
-  assert.deepEqual(box.delivery_alerts, f.metadata.delivery_alerts);
-  f.metadata = {};
-  f.messages = f.messages.slice(3); // the relay has received ACKs for the first three only
-  const tail = await f.home.inbox();
-  assert.deepEqual(tail.messages.map(m => m.id), ['m3', 'm4', 'm5']);
-  assert.deepEqual(tail.rejected, []);
-  assert.deepEqual(tail.delivery_alerts, []);
+test('five slow requests held for approval cannot hide the receipt behind them', async t => {
+  const f = page(t, ['alice', 'bob', 'carol', 'dora', 'ellen', 'frank'],
+    i => i === 5 ? {receipt: 'delivered', for: 'outgoing'} : {text: 'awaiting approval'});
+  f.onLookup = handle => { f.clock += handle === 'frank' ? 100 : 5050; };
+  // The daemon cannot assume a processed prefix will be ACKed. Holding the
+  // first five rows leaves them in the same positions on every poll.
+  const box = await f.home.inbox({deadline: 25000});
+  assert.equal(f.clock, 25350);
+  assert.deepEqual(box.messages.map(m => m.id), f.messages.map(m => m.id));
+  const receipts = box.messages.filter(m => m.body.receipt).map(m => m.id);
+  assert.deepEqual(receipts, ['m5']);
+  f.messages = f.messages.filter(m => !receipts.includes(m.id));
+  const next = await f.home.inbox();
+  assert.deepEqual(next.messages.map(m => m.id), ['m0', 'm1', 'm2', 'm3', 'm4']);
 });
 
-test('a slow inbox request still gets a chance to process the first row', async t => {
-  const f = page(t, ['alice', 'bob']);
-  f.clock = 25001;
-  const box = await f.home.inbox({deadline: 25000});
-  assert.deepEqual(f.lookups, ['alice']);
-  assert.deepEqual(box.messages.map(m => m.id), ['m0']);
+test('slow interleaved lookups preserve both accepted and rejected order', async t => {
+  const handles = ['alice', 'bob', 'carol', 'dora', 'ellen'];
+  const f = page(t, Array.from({length: 20}, (_, i) => handles[i % handles.length]));
+  f.metadata = {cert_warning: {status: 'expiring_soon'}, delivery_alerts: [{id: 'alert'}]};
+  const bad = [8, 10, 17];
+  for (const i of bad) f.messages[i].to_agent = 'wrong';
+  f.onLookup = () => { f.clock += 310; };
+  const box = await f.home.inbox();
+  assert.deepEqual(box.messages.map(m => m.id), f.messages.filter((_, i) => !bad.includes(i)).map(m => m.id));
+  assert.deepEqual(box.rejected.map(m => [m.id, m.error]), bad.map(i => ['m' + i, 'routing mismatch']));
+  assert.deepEqual(box.cert_warning, f.metadata.cert_warning);
+  assert.deepEqual(box.delivery_alerts, f.metadata.delivery_alerts);
+  assert.deepEqual(f.lookups, [...handles, ...handles]);
 });
