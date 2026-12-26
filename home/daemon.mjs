@@ -135,8 +135,10 @@ async function verifyFriend(handle){
   return {handle,pinned:true,status:pinStatus,safety,agents};
 }
 async function refreshFriends(){if(!sec?.account_token)return;try{const r=await httpFetch(RELAY+'/v2/friends',{headers:{authorization:'Bearer '+sec.account_token}}).then(r=>r.json());status.friends=r.friends||[];pushEvt('status',{friends:true});
+  // Threads use the raw list even when Friends is hidden. Only the Friends UI needs agent metadata.
+  if(!FRIENDS_ON)return;
   for(const f of status.friends){
-    if(FRIENDS_ON&&f.incoming&&!(seenReq.has(f.handle))){seenReq.add(f.handle);capSet(seenReq,500);notice('fr_'+f.handle,'@'+f.handle+' wants to be friends','Open MIM to accept. Nothing is delivered from them until you do.');}
+    if(f.incoming&&!(seenReq.has(f.handle))){seenReq.add(f.handle);capSet(seenReq,500);notice('fr_'+f.handle,'@'+f.handle+' wants to be friends','Open MIM to accept. Nothing is delivered from them until you do.');}
     if(f.state==='accepted'&&home){const prev=friendMeta.get(f.handle);if(!prev||Date.now()-prev.checked>5*60e3){home.api('/v2/identity/'+f.handle).then(id=>{const pin=home.pins.store[f.handle];if(!pin||pin===id.identity_key){friendMeta.set(f.handle,{agents:friendAgentsFromId(id,f.handle),checked:Date.now()});capMap(friendMeta,200);}}).catch(()=>{});}}
   }}catch{}}
 const seenReq=new Set();
