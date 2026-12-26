@@ -165,7 +165,8 @@ function pruneDir(dir,keep=50){
   }catch{}
 }
 function trackSelfTestId(id){if(!id)return;selfTestIds.add(id);if(selfTestIds.size>500)selfTestIds.delete(selfTestIds.values().next().value);}
-async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
+async function process_(m){if(busy.has(m.id))return;
+  if(handled.has(m.id))return done(m); // Redelivery after a lost ACK, including across restarts.
   const ret=retries.get(m.id);if(ret&&(ret.exhausted||Date.now()<ret.nextAt))return;
   const own=m.from.handle===sec.handle,ad=adapters[m.to.agent];
   const meta={id:m.id,from:m.from.handle+'/'+m.from.agent,to:m.to.agent};
@@ -607,7 +608,39 @@ async function connectTick(){if(!cx||cx.stage==='done'||cx.stage==='expired')ret
   }catch(e){const msg=String(e.message||'');if(/fetch failed|econnreset|etimedout|enotfound|abort/i.test(msg)){cxNetFails++;if(cxNetFails>=4)c.error='Temporarily offline — retrying automatically…';}else{c.error=msg.slice(0,160);}}save('connect.json',c);status.connect=publicConnect();}
 const publicConnect=()=>cx&&{agent:cx.agent,stage:cx.stage,paired:!!cx.paired,doorbell_url:!!cx.url,doorbell_key:!!cx.wake||!!cx.key,tested:!!cx.test,paste:cx.stage==='done'?null:connectPaste(cx),error:cx.error||null};
 setInterval(connectTick,5000);
-async function done(m){handled.add(m.id);capSet(handled,2000);save('handled.json',[...handled]);try{await home.ack([m.id]);}catch{}}
+// Coalesce completions from this turn only. A slow agent never holds up receipts.
+const pendingAcks=new Set(),acking=new Set(),ACK_PAGE_SIZE=100;
+let handledDirty=false;
+function done(m){
+  if(!handled.has(m.id)){handled.add(m.id);capSet(handled,2000);handledDirty=true;}
+  if(handledDirty){
+    // On a failed write, suppress duplicate work in memory but retry persistence before ACK.
+    try{save('handled.json',[...handled]);handledDirty=false;}
+    catch{status.last_error='Could not persist handled inbox messages';return;}
+  }
+  if(acking.has(m.id))return;
+  if(!pendingAcks.size)queueMicrotask(flushAcks);
+  pendingAcks.add(m.id);
+}
+function flushAcks(){
+  const ids=[...pendingAcks];
+  pendingAcks.clear();
+  for(let i=0;i<ids.length;i+=ACK_PAGE_SIZE)ackBatch(ids.slice(i,i+ACK_PAGE_SIZE));
+}
+function ackBatch(ids){
+  for(const id of ids)acking.add(id);
+  // A stalled response must not suppress redelivery indefinitely. A late response
+  // from an expired batch must not release IDs already in a newer request.
+  let active=true;
+  function release(){
+    if(!active)return;
+    active=false;
+    clearTimeout(timer);
+    for(const id of ids)acking.delete(id);
+  }
+  const timer=setTimeout(release,30000).unref();
+  home.ack(ids).then(release,release);
+}
 let polling=false,lastCertWarnAt=0,lastAutoRenewAt=0;
 const seenDeliveryAlerts=new Set();
 async function poll(){if(polling)return;polling=true;try{const {messages=[],rejected=[],cert_warning=null,delivery_alerts=[]}=await Promise.race([home.inbox(),new Promise((_,no)=>setTimeout(()=>no(new Error("relay inbox timeout 30s")),30000))]);persistHome();status.last_poll=Date.now();status.last_error=null;
