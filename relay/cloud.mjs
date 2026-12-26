@@ -477,9 +477,12 @@ export function createCloudBridge({ env, db, sha, now, sealWakeKey, openWakeKey,
     // pass, then keep liveness fresh without rewriting a stale snapshot.
     if (results.length || !ctx.stateSynced) await saveCloudState(ctx);
     else await touchCloudHome(ctx.token_hash);
-    for (const id of ackNow) {
-      await db.prepare('UPDATE messages SET acked=1, envelope=? WHERE id=? AND to_home=?')
-        .bind('', `${id}:${ctx.home_id}`, ctx.home_id).run();
+    if (ackNow.length) {
+      // Keep this page's acknowledgements atomic after the state save.
+      const ack = (id) => db.prepare('UPDATE messages SET acked=1, envelope=? WHERE id=? AND to_home=?')
+        .bind('', `${id}:${ctx.home_id}`, ctx.home_id);
+      if (ackNow.length === 1) await ack(ackNow[0]).run();
+      else await db.batch(ackNow.map(ack));
     }
     const delivery_alerts = await pullDeliveryAlerts(db, ctx.handle, ctx.home_id);
     const cert_warning = certWarning(ctx.cert, t);
