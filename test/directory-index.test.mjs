@@ -49,11 +49,25 @@ test('directory lookups preserve eligibility, order, revocation and global sweep
   db.exec(rollback);
   check();
   const before = all(sweep);
+  const installed = () => all("SELECT name FROM sqlite_schema WHERE type='index' ORDER BY name");
   for (const ddl of [migrate, [...migrate].reverse()]) {
-    db.exec(ddl.join('\n'));
-    db.exec(ddl.join('\n'));
-    for (const analyze of [false, true]) {
-      if (analyze) db.exec('ANALYZE');
+    // An existing installation may stop between statements. An aborted build
+    // must leave the previously installed indexes intact and be safe to retry.
+    for (const sql of ddl) {
+      const prior = installed();
+      db.exec('BEGIN');
+      db.exec(sql);
+      db.exec('ROLLBACK');
+      assert.deepEqual(installed(), prior);
+      check();
+      db.exec(sql);
+      db.exec(sql);
+      check();
+      assert.deepEqual(all(sweep), before);
+    }
+    for (const stats of ['none', 'targeted', 'all']) {
+      if (stats === 'targeted') for (const name of names) db.exec('ANALYZE ' + name);
+      if (stats === 'all') db.exec('ANALYZE');
       check();
       assert.deepEqual(all(sweep), before);
       for (const [sql, name] of [[account, names[0]], [home, names[1]], [directory, names[2]], [listed, names[2]]]) {
@@ -61,10 +75,16 @@ test('directory lookups preserve eligibility, order, revocation and global sweep
         assert.ok(plan.includes('SEARCH') && plan.includes(name), plan);
       }
     }
+    db.exec('BEGIN');
     db.exec("UPDATE homes SET revoked=1 WHERE home_id='z'");
     assert.equal(db.prepare(home).get('live'), undefined);
     assert.deepEqual(ids(directory), ['a']);
-    db.exec("UPDATE homes SET revoked=0 WHERE home_id='z'");
+    db.exec("UPDATE homes SET token_hash='paired', cert='{}' WHERE home_id='new'");
+    assert.equal(db.prepare(home).get('paired').home_id, 'new');
+    assert.deepEqual(ids(directory), ['a', 'new']);
+    db.exec('ROLLBACK');
+    assert.equal(db.prepare(home).get('paired'), undefined);
+    check();
     db.exec(rollback);
     check();
   }
