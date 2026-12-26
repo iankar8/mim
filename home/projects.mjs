@@ -1161,22 +1161,33 @@ export async function syncProject(dir,rawSlug,{
   return results.length===1?results[0]:{ok:true,slug,results,changed:results.some(r=>r.changed)};
 }
 
-// --- Silent idle sync selector (0 tokens on quiet days, max 1x/day per active project) ---
 // quiet (optional Map slug->ms): projects found quiet are not re-checked (git + session scans) for recheckMs.
 // The daemon only picks after 900 s idle, so any activity after a quiet check is re-checked on the first idle tick.
 const IDLE_RECHECK_MS=15*60e3;
+// One idle pass. The selector loop only moves past a checked project when it was quiet (a stale one returns), so the
+// projects checked so far are recorded as quiet on the next read and when the pass ends without a candidate.
+const markQuiet=pass=>{if(pass)for(const s of pass.checked.splice(0))pass.quiet.set(s,pass.now);};
+function idleSyncState(dir,slug,pass){
+  if(!pass)return readSyncState(dir,slug);
+  markQuiet(pass);
+  const q=pass.quiet.get(slug);
+  if(q!==undefined&&pass.now-q<pass.recheckMs)return {last_synced_at:Infinity}; // found quiet recently: reads as cooling down, so it is skipped
+  const st=readSyncState(dir,slug);
+  if(!(st.last_synced_at&&pass.now-st.last_synced_at<pass.cooldownMs))pass.checked.push(slug);
+  return st;
+}
+// --- Silent idle sync selector (0 tokens on quiet days, max 1x/day per active project) ---
 export async function pickIdleSyncCandidate(dir,{homeDir=os.homedir(),cooldownMs=DAY_MS,quiet=null,recheckMs=IDLE_RECHECK_MS}={}){
+  const pass=quiet?{quiet,recheckMs,cooldownMs,now:Date.now(),checked:[]}:null;
   const cfg=loadProjectsConfig(dir);
   if(cfg.idle_sync===false)return null;
   const active=listProjects(dir,{status:'active',includeLocalOnly:true});
   const now=Date.now();
   for(const p of active){
-    const st=readSyncState(dir,p.slug);
+    const st=idleSyncState(dir,p.slug,pass);
     if(st.last_synced_at&&now-st.last_synced_at<cooldownMs)continue;
-    if(quiet&&now-(quiet.get(p.slug)||0)<recheckMs)continue;
     const fresh=await checkProjectFreshness(dir,p.slug,{homeDir});
     if(fresh.stale)return {slug:p.slug,stale_sources:fresh.stale_sources};
-    quiet?.set(p.slug,now);
   }
-  return null;
+  markQuiet(pass);return null;
 }
