@@ -4,6 +4,7 @@ const DIR=process.env.AIM_HOME_DIR||path.join(process.env.HOME,'.aim2'),WORK=pat
 const writeAtomic=(file,obj)=>{mkdirSync(path.dirname(file),{recursive:true,mode:0o700});const tmp=`${file}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;writeFileSync(tmp,JSON.stringify(obj),{mode:0o600});renameSync(tmp,file);};
 const readJsonSafe=(file)=>{try{return JSON.parse(readFileSync(file,'utf8'));}catch{return null;}};
 const _recentCache=new Map(),_recentInflight=new Map(),_statsCache=new Map(),_statsPathCache=new Map(),_binCache=new Map();
+let codexBindingRevision=0;
 const RECENT_TTL_MS=25000,STATS_TTL_MS=30000;
 const isDir=p=>{try{return statSync(p).isDirectory();}catch{return false;}};
 const isFile=p=>{try{return statSync(p).isFile();}catch{return false;}};
@@ -71,6 +72,7 @@ export function setBinding(agent,id,label=null){
   const b=baseAgent(agent);
   if(b!=='codex'&&b!=='claude'&&b!=='opencode'&&b!=='agy')throw new Error('Only codex, claude, opencode, and agy support thread binding');
   const file=path.join(DIR,b==='codex'?'codex-thread.json':b==='claude'?'claude-session.json':b==='opencode'?'opencode-session.json':'agy-session.json');
+  if(b==='codex')codexBindingRevision++;
   for(const map of [_recentCache,_recentInflight]){
     for(const k of map.keys())if(k.endsWith('|'+b))map.delete(k);
   }
@@ -256,18 +258,27 @@ export async function listRecentSessionsAsync(agent,limit=8){
   const b=baseAgent(agent);
   const homeDir=process.env.HOME||os.homedir();
   const ck=`${homeDir}|${b}`;
-  let retriedNarrower=false;
+  let firstPass=true,retriedNarrower=false,previous;
   for(;;){
     const hit=_recentCache.get(ck);
     if(hit&&Date.now()-hit.at<RECENT_TTL_MS&&hit.limit>=limit)return hit.items.slice(0,limit);
     let scan=_recentInflight.get(ck);
-    if(scan)scan.shared=true;
-    else{
-      scan={limit};
-      scan.promise=scanRecentSessions(b,homeDir,scan).then(items=>{
+    // A Codex reader can arrive after the scan has listed its directory.
+    // Those readers share one later snapshot. Earlier readers can finish.
+    const late=firstPass&&scan?.walking&&limit<=scan.limit;
+    firstPass=false;
+    if(scan){
+      scan.shared=true;
+      if(late)scan.recheck=true;
+    }else{
+      scan={limit:previous?.limit??limit};
+      scan.promise=scanRecentSessions(b,homeDir,scan,previous).then(items=>{
         // Rebinding or a new Codex session supersedes this result for all readers.
         if(_recentInflight.get(ck)!==scan)return;
-        if(items&&!scan.incomplete)_recentCache.set(ck,{at:Date.now(),limit,items});
+        if(items&&!scan.incomplete){
+          if(scan.recheck&&(items.length<scan.limit||scan.limit===1))scan.refresh=true;
+          else _recentCache.set(ck,{at:Date.now(),limit:scan.limit,items});
+        }
         return items||[];
       }).finally(()=>{
         if(_recentInflight.get(ck)===scan)_recentInflight.delete(ck);
@@ -278,18 +289,20 @@ export async function listRecentSessionsAsync(agent,limit=8){
     if(items&&scan.rootExhausted)return [];
     // A short list still covers the requested depth. Wider or invalidated
     // readers recheck the slot so only one starts the next scan.
-    if(!items||scan.limit<limit)continue;
+    if(!items||scan.limit<limit){previous=undefined;continue;}
+    if(late&&scan.refresh){previous=scan;continue;}
     // A latest-session lookup waiting on a failed, empty list can still
     // share one lookup at its own depth, as it could before coalescing.
     if(scan.incomplete&&!items.length&&scan.limit>limit&&!retriedNarrower){
       retriedNarrower=true;
+      previous=undefined;
       continue;
     }
     return items.slice(0,limit);
   }
 }
 // A null result is uncached, e.g. a missing Claude or Antigravity root.
-async function scanRecentSessions(b,homeDir,scan){
+async function scanRecentSessions(b,homeDir,scan,previous){
   const {limit}=scan;
   const rootEntries=dir=>fsp.readdir(dir,{withFileTypes:true});
   // A normal scan retries one failed operation. When multiple readers
@@ -315,7 +328,15 @@ async function scanRecentSessions(b,homeDir,scan){
   const found=[];
   if(b==='codex'){
     const root=path.join(homeDir,'.codex','sessions');
-    const indexNames=await read(fsp.readFile,path.join(homeDir,'.codex','session_index.jsonl'),'utf8').then(parseCodexIndexText).catch(()=>new Map());
+    const index=path.join(homeDir,'.codex','session_index.jsonl');
+    // Only reuse the first scan's titles within this group, while the
+    // same ordinary index file is unchanged. Always re-read session files.
+    // Check before opening it so a rename cannot pair old titles with a new file.
+    const stat=await fsp.lstat(index,{bigint:true}).catch(()=>null);
+    if(stat?.isFile())scan.stamp=[stat.dev,stat.ino,stat.ctimeNs,stat.size].join(':');
+    const indexNames=scan.stamp&&scan.stamp===previous?.stamp?previous.titles:
+      await read(fsp.readFile,index,'utf8').then(parseCodexIndexText).catch(()=>new Map());
+    scan.titles=indexNames;
     const pinnedId=getBinding('codex')?.id||null;
     const mimThreadId=readJsonSafe(path.join(DIR,'codex-mim-thread.json'))?.id||null;
     const scanCap=Math.max(limit*8,64);
@@ -337,6 +358,7 @@ async function scanRecentSessions(b,homeDir,scan){
         try{const st=await read(fsp.stat,f.file);found.push({id:f.id,file:f.file,mtime:st.mtimeMs});}catch{}
       });
     };
+    scan.walking=true;
     await walk(root,0);
     found.sort((a,b)=>b.mtime-a.mtime);
     const out=[],cap=Math.min(found.length,scanCap),headBuf=Buffer.allocUnsafe(32768);
@@ -895,7 +917,16 @@ const codex={
   async threadAsync(){
     const j=readJsonSafe(path.join(DIR,'codex-thread.json'));
     if(!j)return null;
-    if(j.id==='auto'||j.mode==='auto')return (await listRecentSessionsAsync('codex',1))[0]?.id||null;
+    if(j.id==='auto'||j.mode==='auto'){
+      const revision=codexBindingRevision;
+      const latest=(await listRecentSessionsAsync('codex',1))[0]?.id||null;
+      // A pin or clear during the scan supersedes the pending automatic choice.
+      if(revision!==codexBindingRevision){
+        const current=getBinding('codex');
+        if(current?.mode!=='auto')return current?.id||null;
+      }
+      return latest;
+    }
     return j.id||null;
   },
   fallbacks:0,

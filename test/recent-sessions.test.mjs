@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import {mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync} from 'node:fs';
 import {syncBuiltinESMExports} from 'node:module';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -314,14 +314,17 @@ test('rebinding while a scan is pending refreshes waiting readers and protects t
     return read(...args);
   });
   const reads = spy(t, 'readFile');
+  const metadata = spy(t, 'lstat');
   const old = recent('codex');
   await ready;
   const waiting = recent('codex');
   setBinding('codex', id(2));
   const fresh = recent('codex');
   try {
-    assert.equal(reads.callCount(), 2);
+    // The new scan must start immediately and finish before releasing the old one.
+    assert.equal(metadata.callCount(), 2);
     assert.equal((await fresh)[0].id, id(2));
+    assert.equal(reads.callCount(), 2);
   } finally {
     release();
     await Promise.all([old, waiting, fresh]);
@@ -331,3 +334,148 @@ test('rebinding while a scan is pending refreshes waiting readers and protects t
   assert.deepEqual(await recent('codex'), await fresh);
   assert.equal(dirs.callCount(), 2);
 });
+
+function onSnapshot(t, folder, act) {
+  const read = fs.readdir;
+  let snapshots = 0;
+  return spy(t, 'readdir', async (...args) => {
+    const entries = await read(...args);
+    if (args[0] === folder) act(++snapshots);
+    return entries;
+  });
+}
+
+for (const start of [0, 1]) {
+  test('a new external session reaches readers arriving after the directory snapshot, start=' + start, async t => {
+    const {dir, recent, setBinding, codex} = await fixture(t);
+    const root = sessions(dir, start);
+    setBinding('codex', 'auto');
+    let lists, latest;
+    const reads = spy(t, 'readFile');
+    const dirs = onSnapshot(t, root, pass => {
+      if (pass !== 1) return;
+      sessions(dir, start + 1);
+      lists = burst(() => recent('codex'));
+      latest = burst(() => codex.threadAsync());
+    });
+    await recent('codex');
+    const expected = start ? [id(2), id(1)] : [id(1)];
+    for (const row of await lists) assert.deepEqual(row.map(s => s.id), expected);
+    for (const sid of await latest) assert.equal(sid, expected[0]);
+    assert.equal(await codex.threadAsync(), expected[0]);
+    assert.deepEqual((await recent('codex')).map(s => s.id), expected);
+    assert.equal(dirs.callCount(), 2);
+    assert.equal(reads.callCount(), 2);
+  });
+}
+
+test('a new day directory reaches a late automatic reader without a matching index entry', async t => {
+  const {dir, setBinding, codex} = await fixture(t);
+  const root = sessions(dir, 1);
+  setBinding('codex', 'auto');
+  const month = join(root, '2026', '12');
+  mkdirSync(join(month, '25'), {recursive: true});
+  const reads = spy(t, 'readFile');
+  let latest;
+  onSnapshot(t, month, pass => {
+    if (pass !== 1) return;
+    const day = join(month, '26');
+    mkdirSync(day);
+    writeFileSync(join(day, id(2) + '.jsonl'), '{"type":"session_meta","payload":{"cwd":"/test/new"}}');
+    latest = codex.threadAsync();
+  });
+  await codex.threadAsync();
+  assert.equal(await latest, id(2));
+  assert.equal(await codex.threadAsync(), id(2));
+  assert.equal(reads.callCount(), 1);
+});
+
+test('a later group during the recheck sees its new session and the last result stays cached', async t => {
+  const {dir, recent, setBinding, codex} = await fixture(t);
+  const root = sessions(dir, 1);
+  setBinding('codex', 'auto');
+  const groups = [];
+  const dirs = onSnapshot(t, root, pass => {
+    if (pass > 2) return;
+    sessions(dir, pass + 1);
+    groups.push(burst(() => codex.threadAsync()));
+  });
+  await recent('codex');
+  for (const sid of await groups[0]) assert.equal(sid, id(2));
+  for (const sid of await groups[1]) assert.equal(sid, id(3));
+  assert.equal(await codex.threadAsync(), id(3));
+  assert.deepEqual((await recent('codex')).map(s => s.id), [3,2,1].map(id));
+  assert.equal(dirs.callCount(), 3);
+});
+
+test('a late title-only edit is visible even if the session file is unchanged', async t => {
+  const {dir, recent} = await fixture(t);
+  const root = sessions(dir, 1);
+  let waiting;
+  onSnapshot(t, root, pass => {
+    if (pass !== 1) return;
+    writeFileSync(join(dir, '.codex', 'session_index.jsonl'), JSON.stringify({id: id(1), thread_name: 'Revised title'}));
+    waiting = recent('codex');
+  });
+  await recent('codex');
+  assert.equal((await waiting)[0].label, 'Revised title');
+  assert.equal((await recent('codex'))[0].label, 'Revised title');
+});
+
+test('an index replaced during a read cannot hide a newly titled work session', async t => {
+  const {dir, recent, setBinding, codex} = await fixture(t);
+  const root = sessions(dir, 1);
+  setBinding('codex', 'auto');
+  const index = join(dir, '.codex', 'session_index.jsonl');
+  writeFileSync(index + '.new', JSON.stringify({id: id(2), thread_name: 'New session'}));
+  const lstat = fs.lstat;
+  const metadata = spy(t, 'lstat', async (...args) => {
+    await new Promise(resolve => setImmediate(resolve));
+    return lstat(...args);
+  });
+  const read = fs.readFile;
+  let replaced = false;
+  const reads = spy(t, 'readFile', async (...args) => {
+    if (replaced) return read(...args);
+    replaced = true;
+    const old = readFileSync(...args);
+    renameSync(index + '.new', index);
+    return old;
+  });
+  let waiting, latest;
+  onSnapshot(t, root, pass => {
+    if (pass !== 1) return;
+    writeFileSync(join(root, id(2) + '.jsonl'), '{"type":"session_meta","payload":{"cwd":"/test/.aim2/codex-work"}}');
+    waiting = recent('codex');
+    latest = codex.threadAsync();
+  });
+  await recent('codex');
+  assert.equal((await waiting)[0].label, 'New session');
+  assert.equal(await latest, id(2));
+  assert.equal(await codex.threadAsync(), id(2));
+  assert.equal(metadata.callCount(), 2);
+  assert.equal(reads.callCount(), 2);
+});
+
+for (const [mode, changes, expected] of [
+  ['pin', [id(1)], id(1)],
+  ['same pin twice', [id(1), id(1)], id(1)],
+  ['clear', [null], null],
+  ['return to automatic', [id(1), 'auto'], id(2)],
+]) {
+  test('a pending automatic target respects a binding change during its scan: ' + mode, async t => {
+    const {dir, codex, setBinding} = await fixture(t);
+    const root = sessions(dir, 2);
+    setBinding('codex', 'auto');
+    let waiting;
+    const dirs = onSnapshot(t, root, pass => {
+      if (pass !== 1) return;
+      waiting = burst(() => codex.threadAsync());
+      for (const next of changes) setBinding('codex', next);
+    });
+    assert.equal(await codex.threadAsync(), expected);
+    for (const sid of await waiting) assert.equal(sid, expected);
+    assert.equal(await codex.threadAsync(), expected);
+    assert.equal(dirs.callCount(), 2);
+  });
+}
