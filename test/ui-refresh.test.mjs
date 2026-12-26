@@ -5,16 +5,17 @@ import { createRefresher } from '../app-ui/src/refresh.ts';
 
 function fixture(t) {
   t.mock.timers.enable({apis:['setTimeout']});
-  const requests = [], applied = [];
+  const requests = [], applied = [], failures = [];
   const resource = createRefresher({
     load(signal) {
       return new Promise((resolve, reject) => requests.push({signal, resolve, reject}));
     },
     apply(value) { applied.push(value); },
+    onFail() { failures.push(true); },
   });
   t.after(() => resource.close());
   return {
-    resource, requests, applied,
+    resource, requests, applied, failures,
     tick: async ms => { t.mock.timers.tick(ms); await flush(); },
   };
 }
@@ -58,9 +59,10 @@ test('manual and fallback reads are immediate, cancel queued work and ignore lat
   resource.invalidate();
   const next = resource.run();
   assert.equal(requests.length, 2);
-  assert.ok(requests[0].signal.aborted);
+  assert.equal(requests[0].signal.aborted, false);
   requests[1].resolve('new');
   await next;
+  assert.equal(requests[0].signal.aborted, true);
   requests[0].resolve('old');
   await first;
   await tick(500);
@@ -120,7 +122,7 @@ test('a slow task list can finish across a fallback poll', async t => {
   assert.deepEqual(applied, ['first', 'latest']);
 });
 
-test('only the two newest pending polls survive and a late retired response is ignored', async t => {
+test('a successful poll cancels only older reads and a retired result is ignored', async t => {
   const {resource, requests, applied, tick} = fixture(t);
   const original = resource.poll();
   await tick(45000);
@@ -128,9 +130,10 @@ test('only the two newest pending polls survive and a late retired response is i
   await tick(45000);
   const third = resource.poll();
   assert.equal(requests.length, 3);
-  assert.deepEqual(requests.map(r => r.signal.aborted), [true, false, false]);
+  assert.deepEqual(requests.map(r => r.signal.aborted), [false, false, false]);
   requests[1].resolve('second');
   await second;
+  assert.deepEqual(requests.map(r => r.signal.aborted), [true, false, false]);
   assert.deepEqual(applied, ['second']);
   requests[2].resolve('latest');
   requests[0].resolve('superseded');
@@ -146,7 +149,8 @@ for (const seconds of [18, 46]) {
       if (second === 45) void resource.poll();
       resource.invalidate();
       await tick(1000);
-      assert.ok(requests.filter(r => !r.signal.aborted).length <= 2);
+      // Independent 45-second polls still start. Events add only one standby.
+      assert.ok(requests.length <= (second < 45 ? 2 : 3));
     }
     assert.equal(requests.length, seconds === 18 ? 2 : 3);
     assert.equal(requests[1].signal.aborted, false);
@@ -156,6 +160,101 @@ for (const seconds of [18, 46]) {
     assert.equal(requests[0].signal.aborted, true);
   });
 }
+
+for (const seconds of [89, 91]) {
+  test(`a ${seconds}s task query makes progress across repeated 45s polls`, async t => {
+    const {resource, requests, applied, tick} = fixture(t);
+    for (let second = 0; second < 270; second++) {
+      if (second % 45 === 0) void resource.poll();
+      const due = second - seconds;
+      if (due >= 0 && due % 45 === 0) requests[due / 45].resolve(due);
+      await tick(1000);
+    }
+    assert.equal(requests.length, 6);
+    assert.ok(requests.every(r => !r.signal.aborted));
+    assert.deepEqual(applied, seconds === 89 ? [0, 45, 90, 135, 180] : [0, 45, 90, 135]);
+  });
+}
+
+test('a free slot serves a dirty snapshot immediately even when the newer read hangs', async t => {
+  const {resource, requests, applied, tick} = fixture(t);
+  const first = resource.poll();
+  void resource.poll();
+  resource.invalidate();
+  requests[0].resolve('first');
+  await first;
+  await tick(4);
+  assert.equal(requests.length, 3);
+  requests[2].resolve('most recent');
+  await flush();
+  assert.deepEqual(applied, ['first', 'most recent']);
+  assert.equal(requests[1].signal.aborted, true);
+});
+
+test('event traffic alone cannot build an unbounded queue when all reads hang', async t => {
+  const {resource, requests, tick} = fixture(t);
+  for (let i = 0; i < 900; i++) {
+    resource.invalidate();
+    await tick(100);
+  }
+  assert.equal(requests.length, 2);
+  assert.ok(requests.every(r => !r.signal.aborted));
+  resource.close();
+  assert.ok(requests.every(r => r.signal.aborted));
+  await tick(45000);
+  assert.equal(requests.length, 2);
+});
+
+test('failed polls cannot launch unbounded event retries while two snapshots hang', async t => {
+  const {resource, requests, applied, tick} = fixture(t);
+  resource.invalidate();
+  await tick(4);
+  resource.invalidate();
+  await tick(15000);
+  for (let i = 0; i < 10; i++) {
+    resource.invalidate();
+    const probe = resource.poll();
+    requests.at(-1).resolve(undefined);
+    await probe;
+    await tick(300);
+    assert.equal(requests.length, 2 + i + 1);
+  }
+  requests[0].resolve('old');
+  await flush();
+  await tick(4);
+  assert.equal(requests.length, 13);
+  requests.at(-1).resolve('new');
+  await flush();
+  assert.deepEqual(applied, ['old', 'new']);
+  assert.ok(requests[1].signal.aborted);
+});
+
+test('unmount cancels every pending independent fallback poll', async t => {
+  const {resource, requests, tick} = fixture(t);
+  for (let i = 0; i < 6; i++) {
+    void resource.poll();
+    await tick(45000);
+  }
+  assert.equal(requests.length, 6);
+  assert.ok(requests.every(r => !r.signal.aborted));
+  resource.close();
+  assert.ok(requests.every(r => r.signal.aborted));
+});
+
+test('a late failure after a successful replacement cannot set an error or schedule a retry', async t => {
+  const {resource, requests, applied, failures, tick} = fixture(t);
+  resource.invalidate();
+  await tick(4);
+  const next = resource.poll();
+  requests[1].resolve('good');
+  await next;
+  requests[0].reject(Error('disconnected'));
+  await flush();
+  await tick(1000);
+  assert.deepEqual(applied, ['good']);
+  assert.deepEqual(failures, []);
+  assert.equal(requests.length, 2);
+});
 
 test('a failed refresh does not discard a pending fallback result', async t => {
   const {resource, requests, applied} = fixture(t);

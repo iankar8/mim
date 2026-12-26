@@ -5,79 +5,69 @@ export function createRefresher<T>(options: {
   apply: (value: T) => void;
   onFail?: () => void;
 }) {
+  const pending = new Map<number, AbortController>();
+  let sequence = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let active: AbortController | undefined;
-  let previous: AbortController | undefined;
   let dirty = false;
   let closed = false;
+
+  function schedule(delay: number) {
+    clearTimeout(timer);
+    timer = setTimeout(() => void run(), delay);
+  }
 
   function invalidate() {
     if (closed) return;
     dirty = true;
-    // Never reset the window on further events. If a snapshot is already
-    // loading, it normally schedules the follow-up as soon as it finishes.
-    // With two reads outstanding, wait for either progress or the next poll.
-    if (timer !== undefined || (active && previous)) return;
-    timer = setTimeout(() => void read(), active ? 15000 : 4);
+    // Events never postpone an existing timer. A stalled read can get one
+    // standby after 15 seconds, without imposing a deadline on the first.
+    if (timer === undefined && pending.size < 2) schedule(pending.size ? 15000 : 4);
   }
 
-  function cancel() {
-    active?.abort();
-    previous?.abort();
-    active = previous = undefined;
-    clearTimeout(timer);
-    timer = undefined;
-  }
-
-  async function read(manual = false) {
+  // Manual refreshes and the 45s fallback poll always start immediately.
+  async function run() {
     if (closed) return;
     const retryOnFailure = dirty;
     dirty = false;
     clearTimeout(timer);
     timer = undefined;
-    if (manual) cancel();
-    // Let slow queries cross a poll boundary. Retire the oldest first so
-    // a hung initial request cannot starve every later response.
-    if (active) {
-      previous?.abort();
-      previous = active;
-    }
+    const id = ++sequence;
     const request = new AbortController();
-    active = request;
+    pending.set(id, request);
     const value = await options.load(request.signal).catch(() => undefined);
-    if (request.signal.aborted) return;
-    if (request === previous) {
-      previous = undefined;
-      if (value !== undefined) options.apply(value);
-      return;
-    }
-    active = undefined;
+    if (!pending.delete(id)) return; // Superseded or unmounted.
+
     if (value !== undefined) {
-      previous?.abort();
-      previous = undefined;
+      // A successful snapshot supersedes every earlier read. Starting a
+      // newer request alone must never discard a valid, slow task list.
+      for (const [older, controller] of pending) {
+        if (older > id) break;
+        pending.delete(older);
+        controller.abort();
+      }
       options.apply(value);
-    } else {
+    } else if (id === sequence) {
       options.onFail?.();
+      if (retryOnFailure && !dirty) {
+        if (pending.size < 2) schedule(300);
+        else dirty = true; // A failed poll must not add a third event read.
+      }
     }
-    if (dirty) {
-      clearTimeout(timer);
-      timer = undefined;
-      invalidate();
-    } else if (value === undefined && retryOnFailure) {
-      // Retry a dropped event read once, without waiting for the 45s poll.
-      timer = setTimeout(() => void read(), 300);
-    }
+    if (dirty && pending.size < 2) schedule(4);
   }
 
   return {
-    run: () => read(true),
-    poll: () => read(),
+    run,
+    poll: run,
     invalidate,
     open: () => { closed = false; },
     close() {
       closed = true;
       dirty = false;
-      cancel();
+      clearTimeout(timer);
+      timer = undefined;
+      for (const controller of pending.values()) controller.abort();
+      pending.clear();
     },
   };
 }
