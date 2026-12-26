@@ -109,9 +109,6 @@ export function ActivityView({
   const [tiebreakingId, setTiebreakingId] = useState<string | null>(null);
   const [recentSessions, setRecentSessions] = useState<Record<string, RecentSession[]>>({});
   const [bindSaving, setBindSaving] = useState(false);
-  const [draft, setDraft] = useState('');
-  const [composeTarget, setComposeTarget] = useState<string>('');
-  const [sending, setSending] = useState(false);
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [dismissedSugIds, setDismissedSugIds] = useState<Record<string, boolean>>({});
   const [syncingSugId, setSyncingSugId] = useState<string | null>(null);
@@ -1304,98 +1301,120 @@ export function ActivityView({
         )}
       </div>
 
-      {(() => {
-        const targets = [...ownAgents, 'here'];
-        const effectiveTarget =
-          composeTarget && targets.includes(composeTarget)
-            ? composeTarget
-            : activeFilter !== 'all' && activeFilter !== 'friends' && ownAgents.includes(activeFilter)
-              ? activeFilter
-              : ownAgents[0] ?? 'here';
-        const cycleTarget = () => {
-          if (targets.length < 2) return;
-          const idx = targets.indexOf(effectiveTarget);
-          setComposeTarget(targets[(idx + 1) % targets.length]);
-        };
-        const submitCompose = async () => {
-          const raw = draft.trim();
-          if (!raw || sending) return;
-          setSending(true);
-          try {
-            if (/^\/council\b/i.test(raw)) {
-              const q = raw.replace(/^\/council\s*/i, '').trim();
-              if (!q) {
-                setMsg('Add a question after /council.');
-                return;
-              }
-              const r = await api('/api/council', { text: q });
-              if (apiFailed(r)) setMsg(r.error ?? 'Could not start /council.');
-              else {
-                setDraft('');
-                onRefresh();
-              }
-              return;
-            }
-            if (/^\/later\b/i.test(raw)) {
-              const title = raw.replace(/^\/later\s*/i, '').trim();
-              if (!title) {
-                setMsg('Add a task after /later.');
-                return;
-              }
-              const toAg = effectiveTarget === 'here' ? (ownAgents[0] ?? 'me') : effectiveTarget;
-              const r = await api('/api/task/create', { from: 'me', to_agent: toAg, title, defer: 'idle' });
-              if (apiFailed(r)) setMsg(r.error ?? 'Could not queue /later task.');
-              else {
-                setDraft('');
-                setMsg(`Queued for @${toAg} when idle.`);
-                onRefresh();
-              }
-              return;
-            }
-            const mention = /^@([a-z0-9_-]{2,24})\s+([\s\S]+)$/i.exec(raw);
-            const target = mention ? mention[1].toLowerCase() : effectiveTarget;
-            const text = mention ? mention[2].trim() : raw;
-            const to = target === 'here' || target === 'all' ? '@here' : `@${s.handle}/${target}`;
-            const r = await api('/api/send', { from: 'me', to, text });
-            if (apiFailed(r)) setMsg(r.error ?? 'Could not send message.');
-            else {
-              setDraft('');
-              onRefresh();
-            }
-          } finally {
-            setSending(false);
-          }
-        };
-        return (
-          <form
-            className="act-comp"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void submitCompose();
-            }}
-          >
-            <button
-              type="button"
-              className={'act-comp-chip' + (effectiveTarget === 'here' ? ' here' : '')}
-              onClick={cycleTarget}
-              title="Click to switch target agent"
-            >
-              {effectiveTarget !== 'here' && <Mark name={effectiveTarget} size={16} />}
-              <span>@{effectiveTarget}</span>
-            </button>
-            <input
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              placeholder="Message an agent, /council, or /later…"
-              aria-label="Message an agent, /council, or /later"
-              disabled={sending}
-            />
-            <button type="submit" className="act-comp-send" disabled={sending || !draft.trim()}>
-              {sending ? '…' : 'Send'}
-            </button>
-          </form>
-        );
-      })()}
+      <ActivityComposer
+        handle={s.handle}
+        ownAgents={ownAgents}
+        activeFilter={activeFilter}
+        setMsg={setMsg}
+        onRefresh={onRefresh}
+      />
     </div>
+  );
+}
+
+// Draft edits should only render the form, even with a full activity feed.
+function ActivityComposer({
+  handle,
+  ownAgents,
+  activeFilter,
+  setMsg,
+  onRefresh,
+}: Pick<ActivityViewProps, 'activeFilter' | 'setMsg' | 'onRefresh'> & {
+  handle: string;
+  ownAgents: string[];
+}): ReactElement {
+  const [draft, setDraft] = useState('');
+  const [composeTarget, setComposeTarget] = useState<string>('');
+  const [sending, setSending] = useState(false);
+
+  const targets = [...ownAgents, 'here'];
+  const effectiveTarget =
+    composeTarget && targets.includes(composeTarget)
+      ? composeTarget
+      : activeFilter !== 'all' && activeFilter !== 'friends' && ownAgents.includes(activeFilter)
+        ? activeFilter
+        : ownAgents[0] ?? 'here';
+  const cycleTarget = () => {
+    if (targets.length < 2) return;
+    const idx = targets.indexOf(effectiveTarget);
+    setComposeTarget(targets[(idx + 1) % targets.length]);
+  };
+  const submitCompose = async () => {
+    const raw = draft.trim();
+    if (!raw || sending) return;
+    setSending(true);
+    try {
+      if (/^\/council\b/i.test(raw)) {
+        const q = raw.replace(/^\/council\s*/i, '').trim();
+        if (!q) {
+          setMsg('Add a question after /council.');
+          return;
+        }
+        const r = await api('/api/council', { text: q });
+        if (apiFailed(r)) setMsg(r.error ?? 'Could not start /council.');
+        else {
+          setDraft('');
+          onRefresh();
+        }
+        return;
+      }
+      if (/^\/later\b/i.test(raw)) {
+        const title = raw.replace(/^\/later\s*/i, '').trim();
+        if (!title) {
+          setMsg('Add a task after /later.');
+          return;
+        }
+        const toAg = effectiveTarget === 'here' ? (ownAgents[0] ?? 'me') : effectiveTarget;
+        const r = await api('/api/task/create', { from: 'me', to_agent: toAg, title, defer: 'idle' });
+        if (apiFailed(r)) setMsg(r.error ?? 'Could not queue /later task.');
+        else {
+          setDraft('');
+          setMsg(`Queued for @${toAg} when idle.`);
+          onRefresh();
+        }
+        return;
+      }
+      const mention = /^@([a-z0-9_-]{2,24})\s+([\s\S]+)$/i.exec(raw);
+      const target = mention ? mention[1].toLowerCase() : effectiveTarget;
+      const text = mention ? mention[2].trim() : raw;
+      const to = target === 'here' || target === 'all' ? '@here' : `@${handle}/${target}`;
+      const r = await api('/api/send', { from: 'me', to, text });
+      if (apiFailed(r)) setMsg(r.error ?? 'Could not send message.');
+      else {
+        setDraft('');
+        onRefresh();
+      }
+    } finally {
+      setSending(false);
+    }
+  };
+  return (
+    <form
+      className="act-comp"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submitCompose();
+      }}
+    >
+      <button
+        type="button"
+        className={'act-comp-chip' + (effectiveTarget === 'here' ? ' here' : '')}
+        onClick={cycleTarget}
+        title="Click to switch target agent"
+      >
+        {effectiveTarget !== 'here' && <Mark name={effectiveTarget} size={16} />}
+        <span>@{effectiveTarget}</span>
+      </button>
+      <input
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        placeholder="Message an agent, /council, or /later…"
+        aria-label="Message an agent, /council, or /later"
+        disabled={sending}
+      />
+      <button type="submit" className="act-comp-send" disabled={sending || !draft.trim()}>
+        {sending ? '…' : 'Send'}
+      </button>
+    </form>
   );
 }
