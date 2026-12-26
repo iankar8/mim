@@ -1,10 +1,10 @@
 // Home: holds device keys, pairs, renews its certificate, sends and receives for local agents.
 import * as A from './aim.mjs';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
-const closedSocket=new Set(['ECONNRESET','EPIPE','UND_ERR_SOCKET']);
+const closedSocket=new Set(['ECONNRESET','EPIPE','UND_ERR_SOCKET','ERR_STREAM_PREMATURE_CLOSE']);
 const transportErrors=new Set([
   ...closedSocket,'ECONNABORTED','ECONNREFUSED','ETIMEDOUT','EAI_AGAIN','ENOTFOUND',
-  'EHOSTUNREACH','ENETUNREACH','ENETDOWN','ENETRESET','UND_ERR_CONNECT_TIMEOUT',
+  'EHOSTDOWN','EADDRNOTAVAIL','EHOSTUNREACH','ENETUNREACH','ENETDOWN','ENETRESET','UND_ERR_CONNECT_TIMEOUT',
   'UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT'
 ]);
 const transportCode=e=>e?.code??e?.cause?.code;

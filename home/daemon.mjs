@@ -604,6 +604,7 @@ const seenDeliveryAlerts=new Set();
 async function poll(){if(polling)return;polling=true;try{const {messages=[],rejected=[],deferred=[],cert_warning=null,delivery_alerts=[]}=await Promise.race([home.inbox(),new Promise((_,no)=>setTimeout(()=>no(new Error("relay inbox timeout 30s")),30000))]);persistHome();status.last_poll=Date.now();status.last_error=null;
   if(deferred.length){
     status.last_error=`Sender lookup unavailable. Retrying ${deferred.length} message${deferred.length===1?'':'s'} on the next poll.`;
+    if(deferred.length>=100)status.last_error+=' Newer messages may be queued behind this full page.';
     log({outcome:'sender_lookup_deferred',count:deferred.length});
   }
   for(const r of rejected){

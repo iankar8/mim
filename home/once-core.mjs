@@ -36,9 +36,15 @@ export async function runOnce(cmd,args=[],opt={}){
       for(const al of delivery_alerts)log({outcome:'delivery_alert',alert_id:al.id,kind:al.kind,msg_id:al.msg_id,task_id:al.task_id,to_agent:al.to_agent});
       const notes=[];
       if(mine.length)notes.push('Answer each with: once reply <id> "<text>"');
+      if(replies.length)notes.push('See replies_to_you for new replies.');
+      if(tasks.length)notes.push('See new_tasks for new tasks.');
       if(deferred.length){
         log({outcome:'sender_lookup_deferred',count:deferred.length});
         notes.push('Sender lookup unavailable. Run once inbox again to retry deferred messages.');
+      }
+      // The relay returns the oldest 100 unacknowledged rows, without a cursor.
+      if(messages.length+rejected.length+deferred.length>=100){
+        notes.push(deferred.length?'Newer messages may be queued behind this full page.':'This page was full. Run once inbox again to check for newer messages.');
       }
       return {waiting:mine,replies_to_you:replies,new_tasks:tasks,rejected:rejected.length,...(deferred.length?{deferred:deferred.length}:{}),...(cert_warning?{cert_warning}:{}),...(delivery_alerts.length?{delivery_alerts}:{}),note:notes.join(' ')||'Nothing waiting.'};}
     if(cmd==='reply'){const p=pend[a];if(!p)return {error:'no fetched message with that id (run once inbox first)',code:2};

@@ -40,7 +40,7 @@ async function fixture(t) {
     let body = '';
     for await (const chunk of req) body += chunk;
     const json = data => res.end(JSON.stringify(data));
-    if (req.url === '/v2/inbox') return json({messages: messages.filter(m => !acks.includes(m.id)),
+    if (req.url === '/v2/inbox') return json({messages: messages.filter(m => !acks.includes(m.id)).slice(0, 100),
       cert_warning: f.warning, delivery_alerts: f.alerts});
     if (req.url.startsWith('/v2/identity/')) {
       const handle = req.url.split('/').at(-1);
@@ -153,6 +153,30 @@ test('permanent lookup failures and invalid documents still reject individual me
   assert.deepEqual((await home.inbox()).rejected.map(m => m.error), ids.map(() => 'sender home not verified'));
 });
 
+test('host, address and premature-close errors retain messages before and after HTTP headers', async t => {
+  const f = await fixture(t);
+  const ids = [f.add('alice'), f.add('alice')];
+  for (const code of ['EHOSTDOWN', 'EADDRNOTAVAIL', 'ERR_STREAM_PREMATURE_CLOSE']) {
+    for (const body of [false, true]) {
+      let calls = 0, offline = true;
+      const home = new Home({relay: f.relay, state: structuredClone(f.state), fetchImpl: async (url, opts) => {
+        if (!offline || !url.includes('/identity/')) return httpFetch(url, opts);
+        calls++;
+        const failure = Object.assign(new Error('interrupted'), {code});
+        if (!body) throw failure;
+        return {ok: true, status: 200, json: async () => { throw new TypeError('terminated', {cause: failure}); }};
+      }});
+      const box = await home.inbox();
+      assert.deepEqual(box.rejected, [], code);
+      assert.deepEqual(box.deferred, ids, code);
+      assert.equal(calls, code === 'ERR_STREAM_PREMATURE_CLOSE' ? 2 : 1);
+      assert.equal(home.st.pins.alice, undefined);
+      offline = false;
+      assert.deepEqual((await home.inbox()).messages.map(m => m.id), ids);
+    }
+  }
+});
+
 function localHome(t, f) {
   const dir = mkdtempSync(join(tmpdir(), 'mim-offline-'));
   t.after(() => rmSync(dir, {recursive: true, force: true}));
@@ -200,6 +224,29 @@ test('one-shot inbox keeps an owner message until recovery and reply, with other
   assert.deepEqual(replies, [{receipt: 'thinking', for: owner}, {text: 'received', in_reply_to: owner}]);
 });
 
+test('one-shot recovery reports a full page before a healthy reply becomes visible', async t => {
+  const f = await fixture(t), opts = localHome(t, f);
+  const run = async () => JSON.parse((await promisify(execFile)(process.execPath, [main, 'once', 'inbox'], opts)).stdout);
+  const page = Array.from({length: 100}, (_, i) => f.add('alice', {receipt: 'delivered', for: 'm' + i}, 'claude', 'me'));
+  const tail = f.add('carol', {text: 'ready', in_reply_to: 'prior'});
+  f.fault = 503;
+  const blocked = await run();
+  assert.equal(blocked.deferred, 100);
+  assert.match(blocked.note, /newer messages/i);
+  assert.deepEqual(f.lookups, ['alice']);
+  assert.deepEqual(f.acks, []);
+  f.fault = null;
+  const recovered = await run();
+  assert.deepEqual(f.acks, page);
+  assert.deepEqual(recovered.replies_to_you, []);
+  assert.match(recovered.note, /once inbox again/i);
+  const next = await run();
+  assert.deepEqual(next.replies_to_you.map(m => m.id), [tail]);
+  assert.doesNotMatch(next.note, /Nothing waiting/);
+  assert.deepEqual(f.acks, [...page, tail]);
+  assert.equal((await run()).note, 'Nothing waiting.');
+});
+
 test('daemon reports an outage, keeps the unverified receipts and processes each exactly once after recovery', async t => {
   const f = await fixture(t), opts = localHome(t, f);
   const reserve = createServer(), port = await listen(reserve);
@@ -232,6 +279,15 @@ test('daemon reports an outage, keeps the unverified receipts and processes each
     assert.deepEqual((await api('threads/all')).messages.map(m => m.status), rows.map(() => 'delivered'));
     const handled = JSON.parse(readFileSync(join(opts.cwd, 'handled.json'), 'utf8'));
     assert.deepEqual(handled.sort(), ids);
+    // A full unavailable page can hide a healthy sender from the relay's response.
+    const before = f.lookups.length;
+    f.fault = 503;
+    for (let i = 0; i < 100; i++) f.add('alice', {receipt: 'delivered', for: 'late' + i}, 'claude', 'me');
+    f.add('carol', {receipt: 'delivered', for: 'tail'}, 'claude', 'me');
+    await waitFor(() => f.lookups.length >= before + 2);
+    assert.match((await api('status')).last_error, /newer messages/i);
+    assert.ok(f.lookups.slice(before).every(h => h === 'alice'));
+    assert.deepEqual(f.acks.slice().sort(), ids);
   } finally {
     if (child.exitCode === null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
   }
