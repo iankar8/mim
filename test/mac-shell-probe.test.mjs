@@ -53,6 +53,12 @@ case "$1" in
   inherited)
     (/bin/sleep 1.5; echo /late/node) &
     echo /early/codex ;;
+  fragment)
+    echo /early/node; printf '/wrong/codex'
+    (/bin/sleep 0.3; echo /other) & ;;
+  silent) printf '/valid/codex'; (/bin/sleep 0.3) & ;;
+  interrupted) echo /early/node; printf '/wrong/codex'; exec /bin/sleep 1.5 ;;
+  eof) printf '/valid/codex' ;;
   closed) exec >&-; exec /bin/sleep 1.5 ;;
   stalled) echo /early/claude; exec /bin/sleep 1.5 ;;
   slow) echo /first/codex; /bin/sleep 0.1; echo /second/claude ;;
@@ -64,6 +70,11 @@ esac
       }));
     }
     assert.deepEqual(run('inherited', 0.75), { timeout: false, paths: ['/early/codex'] });
+    assert.deepEqual(run('silent', 0.75), { timeout: false, paths: ['/valid/codex'] });
+    assert.deepEqual(run('fragment', 0.75), { timeout: false, paths: ['/early/node', '/wrong/codex/other'] });
+    assert.deepEqual(run('fragment', 0.15), { timeout: false, paths: ['/early/node'] });
+    assert.deepEqual(run('interrupted', 0.15), { timeout: true, paths: ['/early/node'] });
+    assert.deepEqual(run('eof', 0.75), { timeout: false, paths: ['/valid/codex'] });
     assert.deepEqual(run('noisy', 0.75), { timeout: false, paths: ['/first/codex', '/second/claude', '/third/node'] });
     assert.deepEqual(run('trailing', 0.75), { timeout: false, paths: ['/early/codex'] });
     assert.deepEqual(run('aliases', 0.75), { timeout: false, paths: [

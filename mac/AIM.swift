@@ -1662,7 +1662,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     defer { reader.closeFile() }
     var fd = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
     var bytes = [UInt8](repeating: 0, count: 16 * 1024)
-    let lineLimit = 128 * 1024
+    let lineLimit = 128 * 1024, outputLimit = 512 * 1024
     var line = Data(), paths: [String] = []
     var retained = 0, malformed = false
     // Search once per unquoted word, not again from every slash of a long banner.
@@ -1684,12 +1684,13 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         path = String(text[range])
       } else { return }
       retained += path.utf8.count + 1
-      if retained <= 512 * 1024 { paths.append(path) }
+      if retained <= outputLimit { paths.append(path) }
     }
 
     // Read as the shell writes so a banner cannot fill the pipe and block exit.
-    // A background job can inherit stdout. After shell exit, drain only ready bytes.
-    func drain(until deadline: DispatchTime) {
+    // A background job can inherit stdout. After shell exit, wait only to finish
+    // a pending line within the original deadline, otherwise drain ready bytes.
+    func drain(until deadline: DispatchTime, terminating: Bool = false) {
       var afterExit = 128 * 1024
       while true {
         let now = DispatchTime.now()
@@ -1697,15 +1698,19 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         let running = p.isRunning
         let remaining = (deadline.uptimeNanoseconds - now.uptimeNanoseconds + 999_999) / 1_000_000
         if !running && afterExit == 0 { line.removeAll(); return }
-        let ready = poll(&fd, 1, running ? Int32(min(50, remaining)) : 0)
+        let pending = !terminating && !line.isEmpty && line.count <= lineLimit && retained < outputLimit
+        let wait = running || pending
+        let ready = poll(&fd, 1, wait ? Int32(min(50, remaining)) : 0)
         if ready == 0 {
-          if !running { return }
+          if !wait { return }
           continue
         }
         if ready < 0 && errno == EINTR { continue }
         guard ready > 0 else { break }
         let count = Darwin.read(fd.fd, &bytes, running ? bytes.count : min(afterExit, bytes.count))
         if count < 0 && errno == EINTR { continue }
+        // A pause in an inherited pipe or EOF caused by TERM can split a path.
+        if count == 0 && !terminating { finishLine() }
         guard count > 0 else { break }
         if !running { afterExit -= count }
         var chunk = bytes.prefix(count)
@@ -1722,8 +1727,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     }
     drain(until: .now() + timeout)
     let timedOut = p.isRunning
-    if timedOut { p.terminate(); drain(until: .now() + .milliseconds(50)) }
-    finishLine()
+    if timedOut { p.terminate(); drain(until: .now() + .milliseconds(50), terminating: true) }
     return (malformed ? [] : paths, timedOut)
   }
 
