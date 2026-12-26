@@ -344,36 +344,55 @@ function listArtifacts(dir,slug){
 }
 
 // --- Stage 0: Zero-token freshness check (stat-only + short-timeout git rev-parse) ---
-function scanRecentMtimes(rootDir,sinceMs,{maxDepth=3,maxFiles=60,ext='.jsonl'}={}){
+function scanRecentMtimes(rootDir,sinceMs,agent,sessionScans){
+  const cached=sessionScans?.get(rootDir);
+  if(cached&&sinceMs>=cached.floor&&sinceMs<cached.ceiling){
+    return cached.files.filter(f=>f.mtime>sinceMs);
+  }
+  if(!existsSync(rootDir))return [];
+  const agy=agent==='agy';
+  const maxDepth=agent==='codex'?4:2;
+  const maxFiles=agy?Infinity:60;
+  const deadline=agy?Infinity:Date.now()+600;
   const changed=[];
-  if(!rootDir||!existsSync(rootDir))return changed;
-  const deadline=Date.now()+600;
+  let floor=0,ceiling=Infinity,complete=true;
+  function consider(full){
+    try{
+      const st=statSync(full);
+      if(st.size<=(agy?3000:800))return;
+      if(st.mtimeMs<=sinceMs){floor=Math.max(floor,st.mtimeMs);return;}
+      ceiling=Math.min(ceiling,st.mtimeMs);
+      changed.push({path:full,mtime:st.mtimeMs,size:st.size});
+    }catch{complete=false;}
+  }
   function walk(d,depth){
-    if(depth>maxDepth||changed.length>=maxFiles||Date.now()>deadline)return;
+    if(depth>maxDepth||changed.length>=maxFiles)return;
+    if(Date.now()>deadline){complete=false;return;}
     let entries;
-    try{entries=readdirSync(d,{withFileTypes:true});}catch{return;}
+    try{entries=readdirSync(d,{withFileTypes:true});}catch{complete=false;return;}
     for(const e of entries){
-      if(Date.now()>deadline||changed.length>=maxFiles)return;
+      if(changed.length>=maxFiles)return;
+      if(Date.now()>deadline){complete=false;return;}
       const full=path.join(d,e.name);
-      if(e.isDirectory()){
+      if(agy){
+        if(e.isDirectory())consider(path.join(full,'.system_generated','logs','transcript.jsonl'));
+      }else if(e.isDirectory()){
         if(e.name==='node_modules'||e.name==='.git'||e.name.includes('codex-work')||e.name.includes('brain-state-runner'))continue;
         walk(full,depth+1);
-      }else if(e.name.endsWith(ext)){
-        try{
-          const st=statSync(full);
-          if(st.mtimeMs>sinceMs&&st.size>800){
-            changed.push({path:full,mtime:st.mtimeMs,size:st.size});
-          }
-        }catch{}
-      }
+      }else if(e.name.endsWith('.jsonl'))consider(full);
     }
   }
   walk(rootDir,0);
   changed.sort((a,b)=>b.mtime-a.mtime);
-  return changed.slice(0,6);
+  const files=changed.slice(0,agy?4:6);
+  // Earlier cutoffs can admit excluded files. After a complete walk, stricter
+  // cutoffs only trim the sorted results. At 60 matches, dropping even one
+  // may admit a newer file past the traversal limit, so repeat that scan.
+  if(complete)sessionScans?.set(rootDir,{floor,ceiling:changed.length===maxFiles?ceiling:Infinity,files});
+  return files;
 }
 
-export async function checkProjectFreshness(dir,slug,{homeDir=os.homedir(),timeoutMs=STAGE0_TIMEOUT_MS}={}){
+export async function checkProjectFreshness(dir,slug,{homeDir=os.homedir(),timeoutMs=STAGE0_TIMEOUT_MS,sessionScans}={}){
   const rec=readRawMeta(dir,slug);
   if(!rec)return {stale:false,stale_sources:[],changed_repos:[],changed_sessions:{}};
   const st=readSyncState(dir,slug);
@@ -409,34 +428,16 @@ export async function checkProjectFreshness(dir,slug,{homeDir=os.homedir(),timeo
   const changedSessions={};
   const agents=new Set(rec.meta.agents||[]);
   if(sinceMs>0){
-    if(agents.has('codex')){
-      const files=scanRecentMtimes(path.join(homeDir,'.codex','sessions'),sinceMs,{maxDepth:4,ext:'.jsonl'});
-      if(files.length){changedSessions.codex=files;staleSources.push(`codex:${files.length} session${files.length===1?'':'s'}`);}
-    }
-    if(agents.has('claude')){
-      const files=scanRecentMtimes(path.join(homeDir,'.claude','projects'),sinceMs,{maxDepth:2,ext:'.jsonl'});
-      if(files.length){changedSessions.claude=files;staleSources.push(`claude:${files.length} session${files.length===1?'':'s'}`);}
-    }
-    if(agents.has('agy')){
-      const brainRoot=path.join(homeDir,'.gemini','antigravity-cli','brain');
-      if(existsSync(brainRoot)){
-        const hits=[];
-        try{
-          for(const d of readdirSync(brainRoot,{withFileTypes:true})){
-            if(!d.isDirectory())continue;
-            const tf=path.join(brainRoot,d.name,'.system_generated','logs','transcript.jsonl');
-            try{
-              const s=statSync(tf);
-              if(s.mtimeMs>sinceMs&&s.size>3000)hits.push({path:tf,mtime:s.mtimeMs,size:s.size});
-            }catch{}
-          }
-        }catch{}
-        hits.sort((a,b)=>b.mtime-a.mtime);
-        if(hits.length){changedSessions.agy=hits.slice(0,4);staleSources.push(`agy:${Math.min(hits.length,4)} session${hits.length===1?'':'s'}`);}
+    const roots={codex:['.codex','sessions'],claude:['.claude','projects'],agy:['.gemini','antigravity-cli','brain']};
+    for(const [agent,parts] of Object.entries(roots)){
+      if(!agents.has(agent))continue;
+      const files=scanRecentMtimes(path.join(homeDir,...parts),sinceMs,agent,sessionScans);
+      if(files.length){
+        changedSessions[agent]=files;
+        staleSources.push(`${agent}:${files.length} session${files.length===1?'':'s'}`);
       }
     }
   }
-
   return {
     stale:staleSources.length>0,
     stale_sources:staleSources,
@@ -1166,11 +1167,11 @@ export async function pickIdleSyncCandidate(dir,{homeDir=os.homedir(),cooldownMs
   const cfg=loadProjectsConfig(dir);
   if(cfg.idle_sync===false)return null;
   const active=listProjects(dir,{status:'active',includeLocalOnly:true});
-  const now=Date.now();
+  const now=Date.now(),sessionScans=new Map();
   for(const p of active){
     const st=readSyncState(dir,p.slug);
     if(st.last_synced_at&&now-st.last_synced_at<cooldownMs)continue;
-    const fresh=await checkProjectFreshness(dir,p.slug,{homeDir});
+    const fresh=await checkProjectFreshness(dir,p.slug,{homeDir,sessionScans});
     if(fresh.stale)return {slug:p.slug,stale_sources:fresh.stale_sources};
   }
   return null;
