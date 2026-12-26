@@ -102,7 +102,13 @@ async function decide(id,verdict,via){if(!['approve','decline'].includes(verdict
 let phone;
 const nfiles=d=>{try{return readdirSync(d).filter(f=>f.endsWith('.json')).length;}catch{return 0;}};
 const pending=a=>nfiles(P('queue/'+a+'/inbox'))+nfiles(P('queue/'+a+'/replies'))+nfiles(P('queue/'+a+'/tasks'));
-function titleOf(t){const o=load('task-titles.json',{})[t.id];if(o)return o;for(const sub of ['','/seen']){try{return JSON.parse(readFileSync(P('queue/'+t.to_agent+'/tasks'+sub+'/'+t.id+'.json'),'utf8')).title;}catch{}}return null;}
+function titleOf(t,titles=load('task-titles.json',{})){const o=titles[t.id];if(o)return o;for(const sub of ['','/seen']){try{return JSON.parse(readFileSync(P('queue/'+t.to_agent+'/tasks'+sub+'/'+t.id+'.json'),'utf8')).title;}catch{}}return null;}
+// One snapshot per response. Renames and writes from other processes are visible on the next request.
+function mapWithTitles(tasks,project){
+  if(tasks.length===0)return [];
+  const titles=load('task-titles.json',{});
+  return tasks.map(t=>project(t,titleOf(t,titles)));
+}
 const friendMeta=new Map();
 function friendAgentsFromId(id,handle){
   if(!id||!Array.isArray(id.homes))return [];
@@ -134,7 +140,7 @@ async function refreshFriends(){if(!sec?.account_token)return;try{const r=await 
     if(f.state==='accepted'&&home){const prev=friendMeta.get(f.handle);if(!prev||Date.now()-prev.checked>5*60e3){home.api('/v2/identity/'+f.handle).then(id=>{const pin=home.pins.store[f.handle];if(!pin||pin===id.identity_key){friendMeta.set(f.handle,{agents:friendAgentsFromId(id,f.handle),checked:Date.now()});capMap(friendMeta,200);}}).catch(()=>{});}}
   }}catch{}}
 const seenReq=new Set();
-async function refreshTasks(){try{const r=await home.api('/v2/task/list');status.working=r.tasks.filter(t=>t.state==='claimed').map(t=>({agent:t.claimed_by,task:titleOf(t),until:t.lease_until}));pushEvt('tasks',{});}catch{}}
+async function refreshTasks(){try{const r=await home.api('/v2/task/list');status.working=mapWithTitles(r.tasks.filter(t=>t.state==='claimed'),(t,title)=>({agent:t.claimed_by,task:title,until:t.lease_until}));pushEvt('tasks',{});}catch{}}
 // --- policy ---------------------------------------------------------------
 // What "Include app details" attaches: version, macOS, agent states and the last error codes. No message text, keys or paths.
 function supportContext(){let errs=[];try{errs=readFileSync(P('events.jsonl'),'utf8').trim().split('\n').slice(-400).map(l=>{try{return JSON.parse(l);}catch{return null;}}).filter(e=>e&&(e.error_code||/error|fail|down|skipped/.test(e.outcome||''))).slice(-8).map(e=>({at:e.t,outcome:e.outcome,code:e.error_code||e.code||undefined,agent:e.agent||undefined}));}catch{}
@@ -1337,7 +1343,7 @@ function serve(){http.createServer(async(req,res)=>{
         refreshTasks();
         return send(200,{ok:true,id,to_agent:toAgent});
       }
-      if(op==='list'){const r=await home.api('/v2/task/list');const meta=loadTaskMeta(DIR);return send(200,{tasks:r.tasks.map(t=>({...t,title:titleOf(t),...(meta[t.id]?.defer?{defer:meta[t.id].defer}:{})}))});}}
+      if(op==='list'){const r=await home.api('/v2/task/list');const meta=loadTaskMeta(DIR);return send(200,{tasks:mapWithTitles(r.tasks,(t,title)=>({...t,title,...(meta[t.id]?.defer?{defer:meta[t.id].defer}:{})}))});}}
     catch(e){return send(e.status||502,{error:String(e.message).slice(0,160)});}
     return send(404,{error:'unknown task call'});}
   // "Message Ian": one built-in support thread, text only. Diagnostics are attached only when the user ticks the box.
