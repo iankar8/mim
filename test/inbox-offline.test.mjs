@@ -346,3 +346,25 @@ test('a deferred replay survives new completions at the history limit without a 
   assert.ok(saved.includes(reaction) && saved.includes(job));
   assert.ok(!saved.includes(fresh));
 });
+
+test('regrouping after a slow lookup preserves deferred IDs in page order, including empty IDs', async t => {
+  const f = await fixture(t);
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  for (let i = 0; i < 8; i++) f.add(i % 2 ? 'carol' : 'alice');
+  f.messages[3].id = ''; // failure on the refreshed directory
+  f.messages[6].id = ''; // sender already deferred
+  const home = new Home({relay: f.relay, state: f.state, fetchImpl: async url => {
+    if (url.endsWith('/inbox')) return Response.json({messages: f.messages});
+    const handle = url.split('/').at(-1);
+    now += 310;
+    f.lookups.push(handle);
+    if (f.lookups.length > 2) return Response.json({}, {status: 503});
+    return Response.json(f.docs[handle]);
+  }});
+  const box = await home.inbox();
+  assert.deepEqual(f.lookups, ['alice', 'carol', 'alice', 'carol']);
+  assert.deepEqual(box.messages.map(m => m.id), ['msg0', 'msg1']);
+  assert.deepEqual(box.rejected, []);
+  assert.deepEqual(box.deferred, ['msg2', '', 'msg4', 'msg5', '', 'msg7']);
+});

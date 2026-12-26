@@ -82,22 +82,33 @@ export class Home{
       const h=id.homes.find(x=>x?.home_id===m.from_home);
       return h&&A.checkCert(id.identity_key,m.from_handle,h.cert)?h:null;
     };
-    for(const m of messages){try{
-      if(unavailable.has(m.from_handle)){deferred.push(m.id);continue;}
+    const order=messages.map((_,i)=>i);
+    let grouped=false;
+    for(const i of order){const m=messages[i];try{
+      if(unavailable.has(m.from_handle)){deferred[i]=m.id;continue;}
       const cached=identities.get(m.from_handle);
       const last=lastMessage.get(m.from_handle)===m;
       if(last)identities.delete(m.from_handle);
       // A cache hit skips network I/O. Let the daemon service other work between opens.
       if(cached)await yieldToEventLoop();
       let h=cached&&performance.now()<cached.until&&verifiedHome(cached.id,m);
+      // A slow certificate check can cross the deadline before the envelope opens.
+      if(h&&performance.now()>=cached.until)h=null;
       if(!h){
+        if(cached&&!last&&!grouped&&performance.now()>=cached.until){
+          // Avoid repeated directory misses when lookups for other senders outlive the cache.
+          // Keep rows in order per sender. Return results in their original page positions.
+          const batches=Map.groupBy(order.slice(i),j=>messages[j].from_handle);
+          order.splice(i,order.length-i,...[...batches.values()].flat());
+          grouped=true;
+        }
         identities.delete(m.from_handle);
         let id;
         try{id=await lookup(m.from_handle);}
         catch(e){
           if(!retryLookup(e))throw e;
           unavailable.add(m.from_handle);
-          deferred.push(m.id);
+          deferred[i]=m.id;
           continue;
         }
         h=verifiedHome(id,m);
@@ -105,12 +116,14 @@ export class Home{
         // Skip one-off senders and retain only homes represented in this page.
         if(!last){
           const homes=id.homes.filter(x=>inboxHomes.has(x?.home_id));
-          identities.set(m.from_handle,{id:{identity_key:id.identity_key,homes},until:performance.now()+1000});
+          // Limit reuse to a short burst. Hits must not extend this revocation window.
+          identities.set(m.from_handle,{id:{identity_key:id.identity_key,homes},until:performance.now()+200});
         }
       }
       const p=A.open(this.st.device,m.envelope,h.cert.payload.sign_key);if(p.from.handle!==m.from_handle||p.from.home!==m.from_home||p.to.agent!==m.to_agent||p.to.handle!==this.st.handle)throw new Error('routing mismatch');
-      out.push({id:m.id,from:p.from,to:p.to,body:p.body,sent_at:p.sent_at});}catch(e){bad.push({id:m.id,from_handle:m.from_handle,from_home:m.from_home,error:e.message});}}
-    this.save(this.st);return {messages:out,rejected:bad,deferred,cert_warning:res?.cert_warning||null,delivery_alerts:Array.isArray(res?.delivery_alerts)?res.delivery_alerts:[]};}
+      out[i]={id:m.id,from:p.from,to:p.to,body:p.body,sent_at:p.sent_at};}catch(e){bad[i]={id:m.id,from_handle:m.from_handle,from_home:m.from_home,error:e.message};}}
+    // Skip holes in the original page order without dropping an empty deferred ID.
+    this.save(this.st);return {messages:out.filter(Boolean),rejected:bad.filter(Boolean),deferred:deferred.filter(()=>true),cert_warning:res?.cert_warning||null,delivery_alerts:Array.isArray(res?.delivery_alerts)?res.delivery_alerts:[]};}
   async attach(toHandle,name,bytes){await A.ready;const L=A.lockFile(bytes);const r=await this.f(this.relay+'/v2/blob?to='+toHandle,{method:'POST',headers:{authorization:'Bearer '+this.st.home_token,'content-type':'application/octet-stream'},body:L.cipher});
     const j=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(j.error||'HTTP '+r.status);e.status=r.status;throw e;}return {blob:j.blob,name:String(name).slice(0,120),size:L.size,sha256:L.sha256,key:L.key,nonce:L.nonce};}
   async fetchFile(att){await A.ready;const r=await this.f(this.relay+'/v2/blob/'+att.blob,{headers:{authorization:'Bearer '+this.st.home_token}});if(!r.ok){const e=new Error('download HTTP '+r.status);e.status=r.status;throw e;}return A.unlockFile(await r.arrayBuffer(),att);}
