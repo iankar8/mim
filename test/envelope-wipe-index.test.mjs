@@ -10,7 +10,7 @@ const { ensureDeliveryAlertsTable, formatAlertMessage, findAckedCopy } = cloudHe
 const read = (name) => readFileSync(new URL('../relay/' + name, import.meta.url), 'utf8');
 const schema = read('schema.sql'), worker = read('worker.js'), cloud = read('cloud.mjs');
 const migration = read('migrations/0002_messages_unwiped.sql');
-const index = schema.match(/CREATE INDEX IF NOT EXISTS idx_messages_unwiped [^;]+;/)?.[0];
+const index = migration.match(/CREATE INDEX IF NOT EXISTS idx_messages_unwiped [^;]+;/)?.[0];
 const WIPE = "UPDATE messages SET envelope=? WHERE acked=1 AND envelope<>''";
 const T = 1750000000;
 
@@ -44,7 +44,6 @@ function cleanupFor(sq, log) {
 function fixture(steps, legacy) {
   const sq = new DatabaseSync(':memory:');
   sq.exec(schema);
-  sq.exec('DROP INDEX IF EXISTS idx_messages_unwiped');
   const msg = sq.prepare('INSERT INTO messages(id,from_handle,from_home,to_handle,to_agent,to_home,envelope,created_at,expires_at,acked) VALUES(?,?,?,?,?,?,?,?,?,?)');
   const cipher = JSON.stringify({ ct: 'c'.repeat(64) });
   sq.exec("INSERT INTO homes(home_id,handle,cert,created_at) VALUES('h_a','ian','{\"payload\":{\"agents\":[\"codex\"]}}',0)");
@@ -72,8 +71,39 @@ const dump = (sq) => Object.fromEntries(['messages', 'delivery_alerts', 'rate', 
 const plan = (sq, sql) => sq.prepare('EXPLAIN QUERY PLAN ' + sql).all().map((r) => r.detail).join(' | ');
 const unwiped = (sq) => sq.prepare("SELECT count(*) n FROM messages WHERE acked=1 AND envelope<>''").get().n;
 
+test('fresh schema and repeated cleanup leave the index to migration 0002, including after rollback', async (t) => {
+  const sq = fixture([], 3);
+  t.after(() => sq.close());
+  const installed = () => sq.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_messages_unwiped'").get();
+  assert.equal(installed(), undefined);
+  const before = plan(sq, WIPE);
+  const run = cleanupFor(sq, []);
+  assert.ok(unwiped(sq) > 50);
+  await run();
+  await run();
+  assert.equal(unwiped(sq), 0);
+  assert.equal(installed(), undefined);
+
+  sq.exec('BEGIN;\n' + migration + '\nCOMMIT;');
+  assert.ok(installed());
+  assert.match(plan(sq, WIPE), /SEARCH messages USING INDEX idx_messages_unwiped/);
+  const addLegacy = () => sq.exec("UPDATE messages SET envelope='legacy-cipher' WHERE rowid=(SELECT rowid FROM messages WHERE acked=1 LIMIT 1)");
+  addLegacy();
+  assert.equal(unwiped(sq), 1);
+  await run();
+  assert.equal(unwiped(sq), 0);
+
+  sq.exec('DROP INDEX idx_messages_unwiped');
+  addLegacy();
+  assert.equal(unwiped(sq), 1);
+  await cleanupFor(sq, [])(); // A cold Worker must leave the index dropped.
+  assert.equal(unwiped(sq), 0);
+  assert.equal(installed(), undefined);
+  assert.equal(plan(sq, WIPE), before);
+});
+
 test('the legacy envelope wipe searches a near-empty partial index instead of scanning messages', () => {
-  assert.ok(index, 'schema.sql defines idx_messages_unwiped');
+  assert.ok(index, 'migration 0002 defines idx_messages_unwiped');
   assert.ok(worker.includes(`db.prepare("${WIPE}").bind('')`), 'cleanup() issues the wipe with a literal predicate');
   for (const [, [, steps]] of Object.entries(states)) {
     const sq = fixture(steps, 200);
