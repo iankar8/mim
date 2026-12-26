@@ -11,6 +11,10 @@ CREATE TABLE IF NOT EXISTS support(id TEXT PRIMARY KEY, handle TEXT NOT NULL, te
 CREATE TABLE IF NOT EXISTS chans(chan TEXT PRIMARY KEY, handle TEXT NOT NULL, token_hash TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS chan_msgs(seq INTEGER PRIMARY KEY AUTOINCREMENT, chan TEXT NOT NULL, dir TEXT NOT NULL, blob TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, handle TEXT NOT NULL, creator_agent TEXT NOT NULL, to_agent TEXT NOT NULL, state TEXT NOT NULL, claimed_by TEXT, lease_until INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, done_at INTEGER);
+-- Scope these indexes to queries that constrain handle. Otherwise ANALYZE can
+-- switch the global LIMIT 200 alert sweep to a skip-scan and change its batch.
+CREATE INDEX IF NOT EXISTS idx_tasks_history ON tasks(handle, created_at DESC) WHERE handle IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_tasks_active ON tasks(handle, created_at DESC) WHERE handle IS NOT NULL AND state NOT IN ('done','failed');
 CREATE TABLE IF NOT EXISTS invites(code TEXT PRIMARY KEY, inviter TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_by TEXT, used_at INTEGER, uses INTEGER DEFAULT 0, max_uses INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS invite_redemptions(code TEXT NOT NULL, handle TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS outages(id INTEGER PRIMARY KEY AUTOINCREMENT, home_id TEXT NOT NULL, handle TEXT NOT NULL, agents TEXT, started_at INTEGER NOT NULL, detected_at INTEGER, ended_at INTEGER, ended_reason TEXT);
