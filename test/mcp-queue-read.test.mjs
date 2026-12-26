@@ -43,14 +43,15 @@ async function fixture(t) {
   return {call, queue, intercept};
 }
 
-test('overlapping inbox reads share a file budget and keep directory order past a slow read', {timeout: 5000}, async t => {
+test('overlapping task reads share a file budget and keep directory order past a slow read', {timeout: 5000}, async t => {
   const {call, queue, intercept} = await fixture(t);
-  mkdirSync(queue('inbox'), {recursive: true});
+  mkdirSync(queue('tasks'), {recursive: true});
   for (let i = 0; i < 200; i++) {
-    writeFileSync(queue('inbox', i + '.json'), JSON.stringify({id: String(i), own: false}));
+    writeFileSync(queue('tasks', i + '.json'), JSON.stringify({id: String(i), own: false}));
   }
-  const expected = readdirSync(queue('inbox')).map(f => ({id: f.slice(0, -5), own: false}));
+  const expected = readdirSync(queue('tasks')).map(f => ({id: f.slice(0, -5), own: false}));
   const started = Promise.withResolvers(), unblock = Promise.withResolvers();
+  // Simulate failed moves so both callers can check the same complete input.
   let active = 0, peak = 0, first = true;
   intercept(async (read, ...args) => {
     peak = Math.max(peak, ++active);
@@ -64,19 +65,19 @@ test('overlapping inbox reads share a file budget and keep directory order past 
     } finally {
       active--;
     }
-  });
+  }, async () => { throw Object.assign(new Error('Unavailable archive'), {code: 'EIO'}); });
   const initial = call('aim_inbox');
   await started.promise;
   try {
     const second = await call('aim_wait');
     assert.equal(second.ready, true);
-    assert.deepEqual(second.waiting, expected);
-    assert.deepEqual(second.new_tasks, []);
+    assert.deepEqual(second.new_tasks, expected);
+    assert.deepEqual(second.waiting, []);
     assert.equal(second.recent_thread[0].id, 'recent');
   } finally {
     unblock.resolve();
   }
-  assert.deepEqual((await initial).waiting, expected);
+  assert.deepEqual((await initial).new_tasks, expected);
   assert.equal(active, 0);
   assert.ok(peak <= 8, 'peak concurrent reads: ' + peak);
 });
@@ -115,35 +116,94 @@ test('only parsed replies and tasks move to seen, with later arrivals left for t
   }
 });
 
-test('retry notices cannot hide completed replacements during the scan or rename', async t => {
+test('tasks changed during the scan stay pending in order, including a Run now with the same ID', {timeout: 5000}, async t => {
   const {call, queue, intercept} = await fixture(t);
-  const dir = queue('replies');
-  const file = key => join(dir, key + '.json');
-  const reply = (key, id) => JSON.stringify({in_reply_to: key, id, retrying: id === 'retry'});
+  const dir = queue('tasks');
   mkdirSync(dir, {recursive: true});
-  for (let i = 0; i < 50; i++) {
-    const key = String(i).padStart(2, '0');
-    writeFileSync(file(key), reply(key, ['00', '15', '49'].includes(key) ? 'retry' : 'ordinary'));
-  }
-  const reads = new Map();
-  intercept(async (read, path, ...args) => {
-    const data = await read(path, ...args);
-    reads.set(path, (reads.get(path) || 0) + 1);
-    if (reads.get(path) === 1) {
-      if (path === file('00')) writeFileSync(path, reply('00', 'finished'));
-      if (path === file('15')) writeFileSync(path, '{');
+  const save = (id, title) => writeFileSync(join(dir, id + '.json'), JSON.stringify({id, title}));
+  const ids = Array.from({length: 50}, (_, i) => 't_' + String(i).padStart(8, '0'));
+  for (const id of ids) save(id, 'original');
+  const first = ids[0], last = ids.at(-1);
+  const captured = Promise.withResolvers(), blocked = Promise.withResolvers(), resume = Promise.withResolvers();
+  let hold = true;
+  intercept(async (read, file, ...args) => {
+    const data = await read(file, ...args);
+    if (file === join(dir, first + '.json')) captured.resolve();
+    if (hold && file === join(dir, last + '.json')) {
+      hold = false;
+      blocked.resolve();
+      await resume.promise;
     }
     return data;
-  }, (rename, path, dest) => {
-    if (path === file('49')) writeFileSync(path, reply('49', 'finished'));
-    return rename(path, dest);
   });
-  const {replies_to_you} = await call('aim_inbox');
-  assert.equal(replies_to_you.length, 49);
-  assert.equal(replies_to_you.filter(r => r.id === 'ordinary').length, 47);
-  assert.deepEqual(replies_to_you.filter(r => r.id === 'finished').map(r => r.in_reply_to), ['00', '49']);
-  assert.equal(reads.get(file('10')), 1);
-  assert.deepEqual(readdirSync(dir).sort(), ['15.json', 'seen']);
-  writeFileSync(file('15'), reply('15', 'later'));
-  assert.deepEqual((await call('aim_inbox')).replies_to_you.map(r => r.id), ['later']);
+  const initial = call('aim_inbox');
+  try {
+    await Promise.all([captured.promise, blocked.promise]);
+    assert.deepEqual(readdirSync(dir), ids.map(id => id + '.json'));
+    save(first, 'reissued first');
+    save(last, 'reissued last');
+  } finally {
+    resume.resolve();
+  }
+  assert.deepEqual((await initial).new_tasks, ids.map(id => ({id, title: 'original'})));
+  assert.deepEqual((await call('aim_inbox')).new_tasks, [
+    {id: first, title: 'reissued first'}, {id: last, title: 'reissued last'}
+  ]);
+  assert.deepEqual((await call('aim_inbox')).new_tasks, []);
+});
+
+test('a failed task recheck cannot move a newer task into seen', async t => {
+  const {call, queue, intercept} = await fixture(t);
+  const file = queue('tasks', 't1.json');
+  mkdirSync(queue('tasks'), {recursive: true});
+  writeFileSync(file, JSON.stringify({id: 't1', title: 'first'}));
+  let reads = 0;
+  intercept(async (read, path, ...args) => {
+    if (path === file && ++reads === 2) throw Object.assign(new Error('Read failed'), {code: 'EIO'});
+    const data = await read(path, ...args);
+    if (path === file && reads === 1) writeFileSync(file, JSON.stringify({id: 't1', title: 'new'}));
+    return data;
+  });
+  assert.deepEqual((await call('aim_inbox')).new_tasks, [{id: 't1', title: 'first'}]);
+  assert.deepEqual(readdirSync(queue('tasks', 'seen')), []);
+  assert.deepEqual((await call('aim_inbox')).new_tasks, [{id: 't1', title: 'new'}]);
+});
+
+test('ordinary replies, reactions and retry notices keep their original scan and follow-up order', async t => {
+  const {call, queue, intercept} = await fixture(t);
+  const dir = queue('replies');
+  mkdirSync(dir, {recursive: true});
+  const file = i => join(dir, String(i).padStart(2, '0') + '.json');
+  const texts = ['First reply', '👀', '[MIM] Retrying…'];
+  const originals = new Map();
+  const changed = new Set();
+  for (let i = 0; i < 50; i++) {
+    const row = {id: 'r' + i, in_reply_to: String(i).padStart(2, '0'), text: texts[i] || 'other'};
+    if (i === 2) row.retrying = true;
+    writeFileSync(file(i), JSON.stringify(row));
+    if (i < 3) originals.set(file(i), row);
+  }
+  function replace(path) {
+    if (!originals.has(path) || changed.has(path)) return;
+    changed.add(path);
+    const row = originals.get(path);
+    writeFileSync(path, JSON.stringify({id: row.id + '-final', in_reply_to: row.in_reply_to, text: 'Final'}));
+  }
+  const readFirst = new Set();
+  intercept(async (read, path, ...args) => {
+    // If later files start in a second wave, the next reply can arrive before
+    // the first is archived. Otherwise deliver it just after that move.
+    if (path === file(49)) for (const key of readFirst) replace(key);
+    const data = await read(path, ...args);
+    if (originals.has(path)) readFirst.add(path);
+    return data;
+  }, async (rename, path, dest) => {
+    await rename(path, dest);
+    replace(path);
+  });
+  const first = await call('aim_inbox');
+  assert.equal(first.replies_to_you.length, 50);
+  assert.deepEqual(first.replies_to_you.slice(0, 3), [...originals.values()]);
+  assert.deepEqual((await call('aim_inbox')).replies_to_you.map(r => r.id), ['r0-final', 'r1-final', 'r2-final']);
+  assert.deepEqual((await call('aim_inbox')).replies_to_you, []);
 });
