@@ -8,7 +8,7 @@ function fixture(t, handle = async () => {}, {held=()=>[], failLoad=false, getRu
   const key = Buffer.alloc(32, 4).toString('base64url');
   let saved = {chan:'old', k:key, after:0};
   if (held().length) saved.cred={id:'fixture',pub:'fixture'};
-  const rows = [], received = [], reads = [], errors = [];
+  const rows = [], received = [], reads = [], errors = [], writes = [], overflows = [];
   let socket;
   const home = {
     st: {home_token:'local'},
@@ -24,15 +24,23 @@ function fixture(t, handle = async () => {}, {held=()=>[], failLoad=false, getRu
       return {msgs};
     }
   };
-  const channel = phoneChannel({
-    relay:'https://local.invalid', every:60000, held, getHome:()=>home, getRun,
-    store:{get:()=>{
+  const store = {
+    get:()=>{
       if (failLoad) {failLoad=false;throw Error('temporary store failure')}
       return structuredClone(saved);
-    }, set:value=>{saved=structuredClone(value)}, del:()=>{saved=null}},
+    },
+    set:value=>{saved=structuredClone(value);writes.push(value.after)},
+    del:()=>{saved=null}
+  };
+  const channel = phoneChannel({
+    relay:'https://local.invalid', every:60000, held, getHome:()=>home, getRun,
+    store,
     connectWs:()=>socket={close(){}},
     onCommand:async ({req_id}, reply) => {await handle(req_id, reply); received.push(req_id)},
-    log:event=>{if (event.outcome==='phone_poll_error') errors.push(event)}
+    log:event=>{
+      if (event.outcome==='phone_poll_error') errors.push(event);
+      if (event.outcome==='phone_frame_overflow') overflows.push(event);
+    }
   });
   t.after(()=>channel.stop());
   async function append(id, seq=id, type='cmd.fixture', run_id) {
@@ -41,9 +49,95 @@ function fixture(t, handle = async () => {}, {held=()=>[], failLoad=false, getRu
     return row;
   }
   const frame = row => socket.onmessage({data:JSON.stringify({type:'msg', ...row})});
-  return {home, channel, rows, received, reads, errors, append, frame,
+  return {home, channel, rows, received, reads, errors, writes, overflows, store, append, frame,
     get socket(){return socket}, get saved(){return saved}};
 }
+
+test('restart after an interrupted dispatch retries only the unfinished action',async t=>{
+  const f=fixture(t,async id=>{if(id===50)throw Error('interrupted before dispatch')});
+  for(let i=1;i<=75;i++)await f.append(i,2*i,'cmd.dispatch');
+  await f.channel.tick();
+  f.channel.stop();
+  assert.equal(f.saved.after,98);
+  assert.equal(f.errors.length,1);
+  const next=phoneChannel({
+    relay:'https://local.invalid',store:f.store,held:()=>[],every:60000,getHome:()=>f.home,
+    onCommand:o=>f.received.push(o.req_id)
+  });
+  t.after(()=>next.stop());
+  await next.tick();
+  assert.deepEqual(f.reads,[0,98]);
+  assert.deepEqual(f.received,Array.from({length:75},(_,i)=>i+1));
+  assert.equal(f.saved.after,150);
+});
+
+test('a failed action checkpoint pauses replay and is retried without repeating the action',async t=>{
+  const f=fixture(t);
+  for(let i=1;i<=3;i++)await f.append(i,i,'cmd.dispatch');
+  const set=f.store.set;
+  f.store.set=()=>{throw Error('store unavailable')};
+  await f.channel.tick();
+  await f.channel.tick();
+  assert.equal(f.saved.after,0);
+  assert.deepEqual(f.received,[1]);
+  assert.equal(f.errors.length,2);
+  f.store.set=set;
+  await f.channel.tick();
+  assert.deepEqual(f.writes,[1,2,3]);
+  assert.deepEqual(f.received,[1,2,3]);
+});
+
+test('read-only snapshots and previews keep one store write per page',async t=>{
+  const f=fixture(t);
+  for(let i=1;i<=75;i++)await f.append(i,i,i%2?'cmd.snapshot':'cmd.request_preview');
+  await f.channel.tick();
+  assert.deepEqual(f.writes,[50,75]);
+  assert.equal(f.received.length,75);
+});
+
+test('a matching notification covered in flight does not cause another GET',async t=>{
+  const f=fixture(t);
+  const row=await f.append(1);
+  let live;
+  f.home.onRead=page=>{if(page===1)live=f.frame(row)};
+  await f.channel.tick();
+  await live;
+  assert.deepEqual(f.reads,[0]);
+  assert.deepEqual(f.received,[1]);
+});
+
+test('a reconnect still catches up when a matching notification coalesces with it',async t=>{
+  const f=fixture(t);
+  const first=await f.append(1);
+  let live;
+  f.home.onRead=async page=>{
+    if(page!==1)return;
+    live=f.frame(first);
+    await f.append(2);
+    f.socket.onopen();
+  };
+  await f.channel.tick();
+  await live;
+  assert.deepEqual(f.reads,[0,1]);
+  assert.deepEqual(f.received,[1,2]);
+});
+
+test('a failed read with a full hour of broadcasts retains direct frames without moving the cursor',async t=>{
+  const f=fixture(t);
+  for(let i=1;i<=1200;i++)await f.append(i);
+  await f.append('numbered',1201);
+  await f.append('direct',0);
+  const direct=f.rows.splice(1200);
+  f.home.onRead=()=>{throw Error('offline')};
+  await Promise.all([...f.rows,...direct].map(f.frame));
+  assert.deepEqual(f.received,[]);
+  assert.equal(f.saved.after,0);
+  f.home.onRead=null;
+  await f.channel.tick();
+  assert.deepEqual(f.received,[...f.rows.map(row=>row.seq),'numbered','direct']);
+  assert.equal(f.overflows.length,0);
+  assert.equal(f.saved.after,1200);
+});
 
 for (const n of [1, 50, 75, 500]) {
   test('live command during a held replay snapshot of '+n+' rows stays in order', async t => {

@@ -72,6 +72,7 @@ export function phoneChannel({
   let receiving = Promise.resolve();
   let wake = null;
   let lastSaved = '';
+  let savedAfter = 0;
   let stopped = false;
   let ws = null;
   let wsConnected = false;
@@ -83,7 +84,18 @@ export function phoneChannel({
   const pending = new Map();
   const recent = new Map();
   const frameId = blob => b64u(sha(blob));
-  const frameLimit = 500;
+  // The relay permits 1,200 puts/hour and 48,000 bytes per sealed row. Retain
+  // a full burst of small notifications, leaving room for socket-only frames
+  // within the original 500 x 65,536-byte ChanHub payload budget.
+  const frameLimit = 1200 + 500;
+  let pendingBytes = 0;
+  function forgetPending(id) {
+    const blob = pending.get(id);
+    if (blob) {
+      pendingBytes -= Buffer.byteLength(blob);
+      pending.delete(id);
+    }
+  }
   // IVs (first 16 b64u chars) of our own pushes: an echo of one must never move the phone->Mac cursor past an unread command.
   const ownIv = new Set();
 
@@ -91,6 +103,7 @@ export function phoneChannel({
     try {
       cfg = store.get();
       lastSaved = cfg ? JSON.stringify(cfg) : '';
+      savedAfter = cfg?.after || 0;
       loadFailed = false;
     } catch (e) {
       loadFailed = true;
@@ -104,6 +117,7 @@ export function phoneChannel({
     if (j === lastSaved) return;
     store.set(cfg);
     lastSaved = j;
+    savedAfter = cfg.after || 0;
   };
 
   const origin = new URL(relay).origin;
@@ -207,7 +221,7 @@ export function phoneChannel({
     }
     if (!active(session)) return false;
     await handleIncomingObject(o, session);
-    return true;
+    return o;
   }
 
   function pollError(e) {
@@ -217,19 +231,29 @@ export function phoneChannel({
 
   // Polls, reconnects and live frames share one consumer with at most one
   // follow-up read. A failed read leaves pending frames for the next attempt.
-  function wakeReplay(session) {
-    if (wake) return wake;
+  function wakeReplay(session, required = true) {
+    if (wake) {
+      if (required) wake.required = true;
+      return wake.promise;
+    }
+    const request = { required };
     receiving = receiving.then(async () => {
       if (!active(session)) return false;
       wake = null;
-      await replay(session);
+      // The active read may have covered every queued notification. Polls,
+      // reconnects and overflow still require a read even if the queue emptied.
+      if (request.required || pending.size) await replay(session);
       return true;
     }).catch(pollError);
-    wake = receiving;
-    return wake;
+    request.promise = receiving;
+    wake = request;
+    return receiving;
   }
 
   async function replay(session) {
+    // A failed checkpoint must be retried before dispatching more actions.
+    // Keep the in-memory cursor so recovery here doesn't repeat the last one.
+    if ((session.after || 0) !== savedAfter) save();
     // Only frames already here before the read can be classified as socket-only.
     // A later broadcast may be newer than the snapshot returned by this GET.
     const snapshot = [...pending.keys()];
@@ -247,12 +271,16 @@ export function phoneChannel({
       for (const { seq, blob } of msgs) {
         if (!active(session)) return;
         const id = frameId(blob);
-        if (!direct.delete(id)) await processBlob(session, blob);
+        const matched = direct.delete(id);
+        const delivered = matched ? null : await processBlob(session, blob);
         if (!active(session)) return;
-        pending.delete(id);
+        forgetPending(id);
         recent.set(seq, id);
         if (recent.size > frameLimit) recent.delete(recent.keys().next().value);
         session.after = seq;
+        // Checkpoint actions before starting the next row. A crash within
+        // an action can still repeat it. Read-only replies can share a write.
+        if (matched || (delivered && delivered.type !== 'cmd.snapshot' && delivered.type !== 'cmd.request_preview')) save();
       }
       if (!active(session)) return;
       save();
@@ -266,7 +294,7 @@ export function phoneChannel({
       if (!blob) continue;
       const ok = await processBlob(session, blob);
       if (!active(session)) return;
-      pending.delete(id);
+      forgetPending(id);
       if (ok) {
         direct.add(id);
         if (direct.size > frameLimit) direct.delete(direct.values().next().value);
@@ -325,11 +353,15 @@ export function phoneChannel({
             if (seq && seq <= session.after && (!recent.has(seq) || recent.get(seq) === id)) return;
             if (!seq && [...recent.values()].includes(id)) return;
             if (pending.has(id)) return receiving;
-            // A durable backlog can be arbitrarily large. Never retain it all
-            // in memory. Overflow still wakes the authoritative replay reader.
-            if (pending.size < frameLimit) pending.set(id, parsed.blob);
-            else log({ outcome: 'phone_frame_overflow' });
-            return wakeReplay(session);
+            const bytes = Buffer.byteLength(parsed.blob);
+            const mayBeDurable = seq > 0 && bytes <= 48000;
+            if (pending.size >= frameLimit || pendingBytes + bytes > 500 * (mayBeDurable ? 48000 : 65536)) {
+              log({ outcome: 'phone_frame_overflow' });
+              return wakeReplay(session);
+            }
+            pending.set(id, parsed.blob);
+            pendingBytes += bytes;
+            return wakeReplay(session, false);
           }
         } catch {}
       };
@@ -409,6 +441,7 @@ export function phoneChannel({
     polling = null;
     wake = null;
     pending.clear();
+    pendingBytes = 0;
     recent.clear();
     direct.clear();
     ownIv.clear();
