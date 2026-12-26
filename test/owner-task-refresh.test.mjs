@@ -1,0 +1,149 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { setTimeout as wait } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import * as A from '../client/aim.mjs';
+
+test('owner tasks share a refresh within a page, recover from a drop and ignore stale responses', async t => {
+  await A.ready;
+  const sender = A.newDevice(), device = A.newDevice(), identity = A.newIdentity();
+  const cert = A.certify(identity, { handle:'test', home_id:'sender', sign_key:sender.sign_pub, box_key:sender.box_pub, agents:['claude'] });
+  const titles = {}, acked = new Set();
+  let page = [], tasks = [], reads = 0, polls = 0, nextRead;
+  function deliver(start, count) {
+    tasks = [];
+    page = Array.from({length:count}, (_, i) => {
+      const id = 't_' + String(start+i).padStart(8, '0');
+      const title = titles[id] = 'Owner task ' + id;
+      tasks.push({id, state:'claimed', claimed_by:'claude', lease_until:123});
+      const envelope = A.seal(sender, {handle:'test', agent:'claude', home:'sender'},
+        {handle:'test', agent:'me'}, device.box_pub, {task:{id, title}});
+      return {id:'msg'+(start+i), from_handle:'test', from_home:'sender', to_agent:'me', envelope};
+    });
+  }
+
+  const relay = createServer(async (req, res) => {
+    const body = [];
+    for await (const chunk of req) body.push(chunk);
+    const send = value => res.end(JSON.stringify(value));
+    if (req.url === '/v2/inbox') {
+      polls++;
+      return send({messages:page.filter(row => !acked.has(row.id))});
+    }
+    if (req.url === '/v2/identity/test') return send({identity_key:identity.pub, homes:[{home_id:'sender', cert}]});
+    if (req.url === '/v2/ack') for (const id of JSON.parse(Buffer.concat(body)).ids) acked.add(id);
+    if (req.url === '/v2/task/list') {
+      reads++;
+      const action = nextRead;
+      nextRead = undefined;
+      if (action) return action(res, tasks);
+      return send({tasks});
+    }
+    send({ok:true, homes:[]});
+  });
+  relay.on('upgrade', (_req, socket) => socket.destroy());
+  async function listen(server) {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    return server.address().port;
+  }
+  const relayPort = await listen(relay);
+  const picker = createServer(), port = await listen(picker);
+  await new Promise(resolve => picker.close(resolve));
+  const dir = mkdtempSync(join(tmpdir(), 'mim-owner-tasks-'));
+  mkdirSync(join(dir, 'secrets'));
+  writeFileSync(join(dir, 'secrets/bench.json'), JSON.stringify({handle:'test', api_token:'local',
+    home:{device, home_id:'receiver', handle:'test', home_token:'test', agents:[]}}), {mode:0o600});
+  writeFileSync(join(dir, 'security'), `#!/bin/sh
+case "$1:$5" in
+find-generic-password:bench) /bin/cat "$HOME/secrets/bench.json";;
+find-generic-password:*) exit 44;;
+esac
+`, {mode:0o700});
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../home/main.mjs', import.meta.url))], {
+    cwd:dir, stdio:['ignore','ignore','inherit'], env:{PATH:dir, HOME:dir, AIM_HOME_DIR:dir, AIM_WORK_DIR:dir,
+      AIM_KEY_NS:'bench', AIM_PORT:String(port), AIM_RELAY:'http://127.0.0.1:'+relayPort, AIM_POLL_MS:'150',
+      AIM_AGENTS:',', AIM_NO_UPDATE:'1', AIM_NO_TRACK:'1', AIM_SELFTEST:'0', AIM_NO_MCP_AUTOCONFIG:'1',
+      AIM_PROJECTS_IDLE_SYNC:'0', AIM_IDLE_QUEUE:'0'}
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exit = once(child, 'exit');
+      child.kill();
+      await exit;
+    }
+    relay.closeAllConnections();
+    relay.close();
+    rmSync(dir, {recursive:true, force:true});
+  });
+  const api = async (route, body) => {
+    const response = await fetch('http://127.0.0.1:'+port+'/api/'+route, {
+      headers:{'x-aim-token':'local'}, ...(body && {method:'POST', body:JSON.stringify(body)})
+    });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  async function until(label, check) {
+    const end = Date.now()+20000;
+    while (Date.now()<end) {
+      assert.equal(child.exitCode, null);
+      if (await check()) return;
+      await wait(35);
+    }
+    assert.fail('Timed out waiting for '+label);
+  }
+  const working = async () => (await api('tray')).working.map(row => row.task);
+  const expected = () => tasks.map(task => titles[task.id]);
+  const applied = async n => acked.size === n && (await working())[0] === expected()[0];
+  await until('startup', () => polls > 0);
+
+  deliver(0, 12);
+  await until('first page', () => applied(12));
+  assert.deepEqual(await working(), expected());
+  assert.equal(reads, 1, 'one background read per owner page');
+
+  let release;
+  nextRead = (res, snapshot) => { release = () => res.end(JSON.stringify({tasks:snapshot})); };
+  await api('task/close', {id:tasks[0].id});
+  await until('held response', () => release);
+  nextRead = res => res.destroy();
+  deliver(12, 3);
+  await until('retry after a dropped read', () => applied(15));
+  assert.equal(reads, 4, 'one blocked read, one failed read and one retry after the initial page');
+  assert.deepEqual((await api('task/list', {})).tasks.map(row => row.title), expected());
+  assert.equal(reads, 5, 'manual list requests still read the relay');
+  release();
+  const boundary = polls;
+  await until('late response and next polls', () => polls >= boundary+2);
+  assert.deepEqual(await working(), expected(), 'the late response cannot replace newer work');
+
+  const prior = expected();
+  const drop = res => { nextRead = drop; res.destroy(); };
+  nextRead = drop;
+  deliver(15, 2);
+  await until('persistent outage', () => acked.size === 17 && reads >= 7);
+  const offline = polls;
+  await until('retry bound', () => polls >= offline+2);
+  assert.equal(reads, 7);
+  assert.deepEqual(await working(), prior);
+
+  nextRead = res => res.writeHead(429).end('{}');
+  deliver(17, 2);
+  await until('rate limit', () => acked.size === 19 && reads >= 8);
+  const limited = polls;
+  await until('no retry after an HTTP rejection', () => polls >= limited+2);
+  assert.equal(reads, 8);
+  assert.deepEqual(await working(), prior);
+
+  deliver(19, 1);
+  await until('new page after failures', () => applied(20));
+  assert.equal(reads, 9);
+  assert.deepEqual(await working(), expected());
+  assert.deepEqual(JSON.parse(readFileSync(join(dir, 'task-titles.json'), 'utf8')), titles);
+});

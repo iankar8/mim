@@ -143,7 +143,28 @@ async function refreshFriends(){if(!sec?.account_token)return;try{const r=await 
     if(f.state==='accepted'&&home){const prev=friendMeta.get(f.handle);if(!prev||Date.now()-prev.checked>5*60e3){home.api('/v2/identity/'+f.handle).then(id=>{const pin=home.pins.store[f.handle];if(!pin||pin===id.identity_key){friendMeta.set(f.handle,{agents:friendAgentsFromId(id,f.handle),checked:Date.now()});capMap(friendMeta,200);}}).catch(()=>{});}}
   }}catch{}}
 const seenReq=new Set();
-async function refreshTasks(){try{const r=await home.api('/v2/task/list');status.working=mapWithTitles(r.tasks.filter(t=>t.state==='claimed'),(t,title)=>({agent:t.claimed_by,task:title,until:t.lease_until}));pushEvt('tasks',{});}catch{}}
+let taskRead=0,appliedTaskRead=0,ownerRefreshStarted=false;
+async function refreshTasks(retryOnDrop=false){
+  const read=++taskRead;
+  try{
+    const r=await home.api('/v2/task/list');
+    if(read<appliedTaskRead)return; // A newer snapshot already reached the tray.
+    status.working=mapWithTitles(r.tasks.filter(t=>t.state==='claimed'),(t,title)=>({agent:t.claimed_by,task:title,until:t.lease_until}));
+    appliedTaskRead=read;
+    pushEvt('tasks',{});
+  }catch(e){
+    // Give a shared read one replacement on a disconnect. Respect HTTP errors.
+    if(retryOnDrop&&!e?.status&&read===taskRead)return refreshTasks();
+  }
+}
+function refreshOwnerTasks(){
+  // poll dispatches the page synchronously. Start ahead of ACK traffic, then
+  // read all saved titles when the response arrives. Later pages never wait.
+  if(ownerRefreshStarted)return;
+  ownerRefreshStarted=true;
+  queueMicrotask(()=>{ownerRefreshStarted=false;});
+  void refreshTasks(true);
+}
 // --- policy ---------------------------------------------------------------
 // What "Include app details" attaches: version, macOS, agent states and the last error codes. No message text, keys or paths.
 function supportContext(){const errs=recentSupportErrors(P('events.jsonl'));
@@ -239,7 +260,7 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
     if(ad){const R=P('queue/'+m.to.agent+'/replies');await fsp.mkdir(R,{recursive:true,mode:0o700});await fsp.writeFile(path.join(R,m.body.in_reply_to+'.json'),JSON.stringify({id:m.id,in_reply_to:m.body.in_reply_to,from:'@'+meta.from,own,text:own?rawTxt:wrap({own,from:m.from,text:rawTxt})},null,1),{mode:0o600});pruneDir(R,50);bus.emit('arrive',m.to.agent);ad.wake?.('reply');}
     return done(m);}
   if(m.body?.task&&m.to.agent==='me'){const t=m.body.task;if(!own||!/^t_[a-z0-9]{8,40}$/.test(t?.id||'')){log({...meta,outcome:'task_rejected'});return done(m);}
-    const tt=load('task-titles.json',{});tt[t.id]=String(t.title||'').slice(0,200);save('task-titles.json',tt);log({...meta,outcome:'owner_todo_received',task_id:t.id});refreshTasks();return done(m);}
+    const tt=load('task-titles.json',{});tt[t.id]=String(t.title||'').slice(0,200);save('task-titles.json',tt);log({...meta,outcome:'owner_todo_received',task_id:t.id});refreshOwnerTasks();return done(m);}
   if(m.body?.task){const t=m.body.task;if(!own){log({...meta,outcome:'task_from_outsider_ignored'});return done(m);}
     if(!ad||!/^t_[a-z0-9]{8,40}$/.test(t?.id||'')){log({...meta,outcome:'task_rejected'});return done(m);}
     const title=String(t.title||'').slice(0,200),text=String(t.text||'').slice(0,6000),sc=screen(title+'\n'+text);const D=P('queue/'+m.to.agent+'/tasks');await fsp.mkdir(D,{recursive:true,mode:0o700});
