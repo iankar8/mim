@@ -143,7 +143,83 @@ async function refreshFriends(){if(!sec?.account_token)return;try{const r=await 
     if(f.state==='accepted'&&home){const prev=friendMeta.get(f.handle);if(!prev||Date.now()-prev.checked>5*60e3){home.api('/v2/identity/'+f.handle).then(id=>{const pin=home.pins.store[f.handle];if(!pin||pin===id.identity_key){friendMeta.set(f.handle,{agents:friendAgentsFromId(id,f.handle),checked:Date.now()});capMap(friendMeta,200);}}).catch(()=>{});}}
   }}catch{}}
 const seenReq=new Set();
-async function refreshTasks(){try{const r=await home.api('/v2/task/list');status.working=mapWithTitles(r.tasks.filter(t=>t.state==='claimed'),(t,title)=>({agent:t.claimed_by,task:title,until:t.lease_until}));pushEvt('tasks',{});}catch{}}
+let taskRead=0,appliedTaskRead=0,ownerBatch;
+async function readOwnerTaskList(read,batch){
+  const primary=new AbortController(),backup=new AbortController();
+  let timer,socketTimer,primaryWaiting,standbyWaiting,retryable=true;
+  async function get(ms,controller,standby=false){
+    const token=home.st.home_token;
+    const response=await home.f(home.relay+'/v2/task/list',{
+      headers:{'content-type':'application/json',...(token?{authorization:'Bearer '+token}:{})},
+      signal:AbortSignal.any([controller.signal,AbortSignal.timeout(ms)]),
+      // Keep the backup only while its socket is spare. Allow the same
+      // one-second budget as before whenever another request needs it.
+      onSocket:waiting=>{
+        if(controller===primary){primaryWaiting=waiting;return;}
+        if(!standby)return;
+        if(read!==taskRead)return backup.abort();
+        if(!batch.shared){standbyWaiting=waiting;return;}
+        clearInterval(socketTimer);
+        socketTimer=setInterval(()=>{if(read!==taskRead||waiting())backup.abort();},1000);
+      },
+      // Remember backoff even if the body stalls or the connection drops.
+      onHeaders(status,headers){
+        if(controller===backup)return;
+        retryable=headers['retry-after']==null&&((status>=200&&status<300)||[500,502,503,504].includes(status));
+        if(!retryable)backup.abort();
+      }
+    }).finally(()=>{if(standby){standbyWaiting=undefined;clearInterval(socketTimer);}});
+    if(!response.ok)throw new Error('task list HTTP '+response.status);
+    const value=await response.json();
+    if(!Array.isArray(value?.tasks))throw new Error('missing tasks');
+    return value;
+  }
+  try{
+    const first=get(30000,primary);
+    try{
+      // The first GET has already started. Let this turn finish marking siblings.
+      await Promise.resolve();
+      const result=await Promise.race([first,new Promise(resolve=>{timer=setTimeout(resolve,batch.shared?5000:15000);})]);
+      if(result)return result;
+      // After 15s, retain a spare socket until a newer list actually succeeds.
+      timer=setTimeout(function yieldIfBusy(){
+        // A singleton's standby yields first. Recheck the original on the next tick.
+        if(standbyWaiting&&(read!==taskRead||standbyWaiting()))backup.abort();
+        else if(!retryable||read<appliedTaskRead||primaryWaiting?.())return primary.abort();
+        timer=setTimeout(yieldIfBusy,batch.shared?1000:100);
+      },batch.shared?10000:0);
+      if(!retryable||read!==taskRead)return await first;
+    }catch{
+      if(!retryable||read!==taskRead)return;
+      return await get(10000,backup);
+    }
+    // Keep a slow original viable for at most one normal inbox interval.
+    return await Promise.any([first,get(10000,backup,true)]);
+  }finally{
+    clearTimeout(timer);
+    clearInterval(socketTimer);
+    primary.abort();
+    backup.abort();
+  }
+}
+async function refreshTasks(batch){
+  const read=++taskRead;
+  try{
+    const r=batch?await readOwnerTaskList(read,batch):await home.api('/v2/task/list');
+    if(!r||read<appliedTaskRead)return; // A newer snapshot already reached the tray.
+    status.working=mapWithTitles(r.tasks.filter(t=>t.state==='claimed'),(t,title)=>({agent:t.claimed_by,task:title,until:t.lease_until}));
+    appliedTaskRead=read;
+    pushEvt('tasks',{});
+  }catch{}
+}
+function refreshOwnerTasks(){
+  // Start ahead of ACK traffic. Siblings dispatched in this turn share
+  // the read. Later pages never have to wait for this page to finish.
+  if(ownerBatch){ownerBatch.shared=true;return;}
+  ownerBatch={shared:false};
+  queueMicrotask(()=>{ownerBatch=undefined;});
+  void refreshTasks(ownerBatch);
+}
 // --- policy ---------------------------------------------------------------
 // What "Include app details" attaches: version, macOS, agent states and the last error codes. No message text, keys or paths.
 function supportContext(){const errs=recentSupportErrors(P('events.jsonl'));
@@ -239,7 +315,7 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
     if(ad){const R=P('queue/'+m.to.agent+'/replies');await fsp.mkdir(R,{recursive:true,mode:0o700});await fsp.writeFile(path.join(R,m.body.in_reply_to+'.json'),JSON.stringify({id:m.id,in_reply_to:m.body.in_reply_to,from:'@'+meta.from,own,text:own?rawTxt:wrap({own,from:m.from,text:rawTxt})},null,1),{mode:0o600});pruneDir(R,50);bus.emit('arrive',m.to.agent);ad.wake?.('reply');}
     return done(m);}
   if(m.body?.task&&m.to.agent==='me'){const t=m.body.task;if(!own||!/^t_[a-z0-9]{8,40}$/.test(t?.id||'')){log({...meta,outcome:'task_rejected'});return done(m);}
-    const tt=load('task-titles.json',{});tt[t.id]=String(t.title||'').slice(0,200);save('task-titles.json',tt);log({...meta,outcome:'owner_todo_received',task_id:t.id});refreshTasks();return done(m);}
+    const tt=load('task-titles.json',{});tt[t.id]=String(t.title||'').slice(0,200);save('task-titles.json',tt);log({...meta,outcome:'owner_todo_received',task_id:t.id});refreshOwnerTasks();return done(m);}
   if(m.body?.task){const t=m.body.task;if(!own){log({...meta,outcome:'task_from_outsider_ignored'});return done(m);}
     if(!ad||!/^t_[a-z0-9]{8,40}$/.test(t?.id||'')){log({...meta,outcome:'task_rejected'});return done(m);}
     const title=String(t.title||'').slice(0,200),text=String(t.text||'').slice(0,6000),sc=screen(title+'\n'+text);const D=P('queue/'+m.to.agent+'/tasks');await fsp.mkdir(D,{recursive:true,mode:0o700});
