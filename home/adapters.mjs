@@ -964,8 +964,8 @@ async function cliPath(name){return await onPath(name)||({claude:findClaudeBin,c
 // `<cli> --version` starts the whole CLI on every health poll. Reuse its last good output while the file it
 // runs (after symlinks), a script's interpreter and the environment are unchanged, for one canary interval at most.
 // Any lookup error runs it again. A failed run is never cached, and an invalidated canary forgets the output.
-// Version-manager shims and shell wrappers start another file that can change while they don't: never cached.
-const _verCache=new Map(),_verGen=new Map(),SHELLS=new Set(['sh','bash','zsh','dash','ksh']);
+// Version-manager shims and wrappers start another file that can change while they don't: never cached.
+const _verCache=new Map(),_verGen=new Map();
 const SHIM_DIRS=['.volta','.asdf/shims','.local/share/mise/shims','.mise','.nodenv/shims','.rbenv/shims','.pyenv/shims'];
 function forgetVersion(name){_verCache.delete(name);_verGen.set(name,(_verGen.get(name)||0)+1);}
 async function cliIdentity(name){
@@ -978,13 +978,14 @@ async function cliIdentity(name){
   if(!head.startsWith('#!')&&!/^(\x7fELF|\xcf\xfa\xed\xfe|\xce\xfa\xed\xfe|\xca\xfe\xba\xbe|\xfe\xed\xfa\xcf|\xfe\xed\xfa\xce)/.test(head))return null;
   if(head.startsWith('#!')){
     const [interp,...args]=head.slice(2).split('\n')[0].trim().split(/\s+/);
-    if(SHELLS.has(path.basename(interp)))return null;
-    parts.push(await id(interp));
     // `#!/usr/bin/env [-S] node` runs whichever node is first on PATH.
     const prog=path.basename(interp)==='env'&&args.find(a=>!a.startsWith('-')&&!a.includes('='));
-    if(prog&&SHELLS.has(path.basename(prog)))return null;
+    // Only an installed package's node entry file is cached: its installer replaces the package as a whole.
+    // A shell, perl or python launcher, or a node wrapper outside node_modules, can start a file that changed.
+    if(path.basename(prog||interp)!=='node'||!bin[1].includes(path.sep+'node_modules'+path.sep))return null;
+    parts.push(await id(interp));
     if(prog)parts.push(await id(prog.includes('/')?prog:await onPath(prog)));
-  }
+  }else if(bin[4]<16*2**20)return null; // Agent CLIs ship as binaries of tens of MB. A small one is a compiled launcher or shim.
   return JSON.stringify([parts,createHash('sha256').update(JSON.stringify(Object.entries(process.env).sort())).digest('hex')]);
 }
 async function cliVersion(name){
