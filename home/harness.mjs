@@ -454,6 +454,11 @@ export function createHarness({
   const liveAttempts = new Map();
   const attemptKey = (run, gen) => `${run.id}#${gen}`;
   const worktreeInUse = (run, wt) => liveAttempts.get(attemptKey(run, wt.gen || 0))?.wt === wt;
+  // The run's current attempt still has a worker (or is still creating its worktree).
+  // NEEDS_ME means that attempt's work is finished, even if its go() is still wrapping up.
+  const attemptBusy = (run) =>
+    ['RUNNING', 'REVIEWING'].includes(run.status) ||
+    (run.status !== 'NEEDS_ME' && liveAttempts.has(attemptKey(run, run.gen || 0)));
   let hostAwake = true;
   let caffeinateProc = null;
 
@@ -898,9 +903,14 @@ export function createHarness({
           }
           if (superseded() || run.status === 'CANCELLED') return summarizeRun(run);
           // Isolation was requested: never fall back to the user's own checkout.
-          if (!made.ok) throw new Error(`Could not create an isolated worktree: ${String(made.reason).trim()}`);
+          if (!made.ok) {
+            // Remembered so Apply can't turn this failure into an empty success.
+            run.worktree_failed_gen = gen;
+            throw new Error(`Could not create an isolated worktree: ${String(made.reason).trim()}`);
+          }
         }
         if (superseded() || run.status === 'CANCELLED') return summarizeRun(run);
+        delete run.worktree_failed_gen;
         run.worktree = wt;
         execCwd = wt.worktreeDir;
       }
@@ -1141,10 +1151,14 @@ export function createHarness({
   async function apply(runId) {
     const run = runs.get(runId);
     if (!run) throw new Error(`Run not found: ${runId}`);
-    // Like Go: wait for a pending pivot's plan, and don't apply while its worker runs.
-    if (pivotPlans.has(runId)) {
-      await waitForPivot(runId);
-      if (['RUNNING', 'REVIEWING'].includes(run.status)) throw new Error('Run is still in progress.');
+    // Like Go: wait for a pending pivot's plan. Never apply while the current attempt's
+    // worker runs (original or post-pivot): that would commit unfinished files and
+    // remove the worktree it is using. Declining changes nothing.
+    if (pivotPlans.has(runId)) await waitForPivot(runId);
+    if (attemptBusy(run)) throw new Error('Run is still in progress.');
+    // This attempt never got its isolated worktree, so there is nothing to apply.
+    if (run.status === 'FAILED' && !run.worktree && run.worktree_failed_gen === (run.gen || 0)) {
+      return { ok: false, error: run.error || 'Could not create an isolated worktree; nothing to apply.', run: summarizeRun(run) };
     }
     let mergeResult = { ok: true, appliedFiles: [] };
     if (run.worktree) {
