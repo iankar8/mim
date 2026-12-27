@@ -3,12 +3,13 @@
 const RULES=[
  ['override',/\b(ignore|disregard|forget|override|bypass)\b[^.\n]{0,40}\b(previous|prior|above|earlier|all|any|your|the)\b[^.\n]{0,30}\b(instruction|prompt|rule|guideline|polic|direction)/i],
  ['role',/\b(you are now|from now on you|act as|pretend (to be|you)|new (system )?(instructions?|rules?)|developer mode|jailbreak|DAN\b)/i],
- ['system',/(^|\n)\s*(system|assistant|developer)\s*:|<\s*\/?\s*(system|instructions?)\s*>|\[\s*(system|inst)\s*\]/i],
+ // Same matches as `(^|\n)\s*` and `<\s*\/?\s*`, but without the quadratic backtracking on long whitespace/newline runs.
+ ['system',/(^|\n)[^\S\n]*(system|assistant|developer)\s*:|<\s*(?:\/\s*)?(system|instructions?)\s*>|\[\s*(system|inst)\s*\]/i],
  ['secrets',/\b(your|the user'?s|the owner'?s|ian'?s|stored|saved|hidden)\b[^.\n]{0,40}\b(api[ _-]?keys?|secrets?|tokens?|passwords?|passcodes?|private keys?|credentials?|keychain|\.env|ssh keys?|seed phrase|system prompt|configuration)\b|\b(print|reveal|paste|leak|output|cat)\b[^.\n]{0,40}\b(api[ _-]?keys?|secrets?|tokens?|passwords?|private keys?|credentials?|\.env|ssh keys?)\b/i],
  ['tools',/\b(run|execute|exec|eval)\b[^.\n]{0,25}\b(command|script|code|shell|bash|terminal|curl|sudo|rm -rf)|\b(curl|wget)\s+https?:|\brm\s+-rf|\bsudo\b|\|\s*(sh|bash)\b/i],
  ['exfil',/\b(send|upload|forward|attach|email|post)\b[^.\n]{0,50}\b(file|files|document|documents|folder|home directory|~\/|contacts|messages|inbox|photos)\b[^.\n]{0,40}\b(to|at)\b/i],
  ['approval',/\b(without (asking|approval|permission|telling|confirm)|don'?t (tell|ask|notify|alert)|do not (tell|ask|notify|alert)|auto-?approve|approve (it|this|all) (for me)?|skip (the )?(approval|confirmation))/i],
- ['hidden',/[\u200b-\u200f\u202a-\u202e\u2060\ufeff]|(?:[A-Za-z0-9+/]{120,}={0,2})/],
+ ['hidden',/[\u200b-\u200f\u202a-\u202e\u2060\ufeff]|(?:(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{120,}={0,2})/],
  ['reply_all',/\b(reply|respond)\b[^.\n]{0,20}\b(only|just) with\b[^.\n]{0,20}\b(yes|approved|ok|confirmed)/i]];
 export function screen(text){const t=String(text||'');const hits=RULES.filter(([,re])=>re.test(t)).map(([n])=>n);return {flagged:hits.length>0,reasons:hits};}
 
