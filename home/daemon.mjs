@@ -259,11 +259,15 @@ function flushOwnerTasks(){
   }
 }
 function ownerPageDispatcher(remaining){
+  // Poll can dispatch directly or through the in-flight guard. Keep the
+  // guard's completion promise so a wake can wait for asynchronous actions.
+  const dispatch=typeof dispatchInboxMessage==='function'?dispatchInboxMessage:process_;
   return m=>{
-    process_(m);
+    const pending=dispatch(m);
     // Count even busy or duplicate rows. Flush before poll checks for errors
     // and before an earlier receipt's queued ACK can run.
     if(--remaining===0)flushOwnerTasks();
+    return pending;
   };
 }
 // --- policy ---------------------------------------------------------------
@@ -768,8 +772,8 @@ async function poll(){if(polling)return;polling=true;try{const {messages=[],reje
     notice('cert_warn_'+cert_warning.status+'_'+Math.floor(Date.now()/(6*3600e3)),title,body,null,{urgent:true});
     if(sec.identity&&sec.account_token)void renew();
   }
-  // Shadow process_ only in this poll. Direct retries use the outer dispatcher.
-  const process_=ownerPageDispatcher(messages.length);
+  // Wrap both poll entry points. Direct retries still use the outer process_.
+  const dispatchInboxMessage=ownerPageDispatcher(messages.length),process_=dispatchInboxMessage;
   for(const al of delivery_alerts){
     if(!al||!al.id||seenDeliveryAlerts.has(al.id))continue;
     seenDeliveryAlerts.add(al.id);capSet(seenDeliveryAlerts,200);
