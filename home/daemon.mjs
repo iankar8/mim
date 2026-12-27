@@ -625,6 +625,7 @@ async function poll({recovery=false}={}){if(polling)return;polling=true;try{cons
     for(const id of deferred)if(handled.delete(id))handled.add(id);
     status.last_error=`Sender lookup unavailable. Retrying ${deferred.length} message${deferred.length===1?'':'s'} on the next poll.`;
     if(deferred.length>=100)status.last_error+=' Newer messages may be queued behind this full page.';
+    if(status.last_error.startsWith('Sender lookup unavailable.'))status.last_error+=' Sender identity could not be verified.';
     log({outcome:'sender_lookup_deferred',count:deferred.length});
   }
   // The directory can still be offline when the inbox comes back. Home.inbox
