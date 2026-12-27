@@ -25,3 +25,5 @@ CREATE TABLE IF NOT EXISTS downloads(file TEXT, at INTEGER, country TEXT, visito
 CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages(to_home, acked, expires_at);
 CREATE INDEX IF NOT EXISTS idx_rate_lookup ON rate(handle, kind, at);
 CREATE INDEX IF NOT EXISTS idx_wake_log_lookup ON wake_log(handle, agent, at);
+-- For existing databases apply only the next statement. SQLite implicitly appends the rowid (seq).
+CREATE INDEX IF NOT EXISTS idx_chan_replay ON chan_msgs(chan, dir);

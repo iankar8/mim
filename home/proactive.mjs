@@ -9,7 +9,7 @@ import {readFileSync,writeFileSync,existsSync,mkdirSync,renameSync,statSync} fro
 import path from 'node:path';
 import os from 'node:os';
 import {randomBytes} from 'node:crypto';
-import {getSystemIdleSecondsAsync} from './update.mjs';
+import {createIdleReader} from './update.mjs';
 
 export const DISMISS_TTL_MS=4*3600e3;
 export const AGENT_SUGGESTION_TTL_MS=4*3600e3;
@@ -110,7 +110,7 @@ export function sanitizeNoticeAction(raw){
 // --- Away-idle & quiet-hours notice coalescing gate ---
 export function createNoticeGate({
   emitNotice,
-  getIdleSeconds=getSystemIdleSecondsAsync,
+  getIdleSeconds=createIdleReader({ttlMs:2000}),
   now=()=>new Date(),
   quietHours=process.env.AIM_QUIET_HOURS??'22:00-07:30',
   awayThresholdS=AWAY_IDLE_THRESHOLD_S,
@@ -151,6 +151,8 @@ export function createNoticeGate({
     if(inQuietHours(cur,quietHours))return {flushed:0,reason:'quiet_hours'};
     let idle=null;
     try{idle=await getIdleSeconds();}catch{idle=null;}
+    // Another notice or tick may have flushed this queue while we waited.
+    if(!queued.length)return {flushed:0};
     if(typeof idle==='number'&&idle>awayThresholdS)return {flushed:0,reason:'still_away'};
     const batch=queued.splice(0,queued.length);
     seenIds.clear();
