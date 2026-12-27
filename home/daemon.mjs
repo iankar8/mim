@@ -486,9 +486,11 @@ function guard(m){const t=Date.now(),a=m.from.agent,b=m.to.agent,pair=[a,b].sort
 // v1 room: every message between Ian's own agents is an ask; a reply resolves it. Open asks = the shared to-do list.
 const asks=load('asks.json',{});
 // A message that asks for something becomes a shared to-do for the agent it names; updates stay as notes.
-function isRequest(text){const t=String(text||'').trim();if(!t)return false;if(/\?/.test(t))return true;if(/(^|[.!\n]\s*)(@\w+[,:]?\s+)?(what|when|where|who|why|how|which|is|are|does|did|do|should|could)\b/i.test(t)&&!/^(fyi|heads up|done|shipped)\b/i.test(t))return true;
+function isRequest(text){const t=String(text||'').trim();if(!t)return false;if(/\?/.test(t))return true;
+  // Each LF is itself a delimiter. Stop whitespace there so blank lines don't rescan the same suffix.
+  if(/(^|[.!\n][^\S\n]*)(@\w+[,:]?\s+)?(what|when|where|who|why|how|which|is|are|does|did|do|should|could)\b/i.test(t)&&!/^(fyi|heads up|done|shipped)\b/i.test(t))return true;
   if(/\b(can|could|would|will) you\b|\bplease\b|\bneed (you|to)\b|\blet me know\b|\bget back to me\b|\bmake sure\b/i.test(t))return true;
-  return /(^|[.!\n]\s*)(@\w+[,:]?\s+)?(check|review|look( into| at)?|fix|send|draft|write|find|run|update|confirm|summari[sz]e|research|add|test|ship|figure out|tell me|reply|answer|investigate|compare|prepare)\b/i.test(t);}
+  return /(^|[.!\n][^\S\n]*)(@\w+[,:]?\s+)?(check|review|look( into| at)?|fix|send|draft|write|find|run|update|confirm|summari[sz]e|research|add|test|ship|figure out|tell me|reply|answer|investigate|compare|prepare)\b/i.test(t);}
 const NEEDS_S=+(process.env.AIM_NEEDS_RESPONSE_S||300);
 function ask(id,from,to,text){if(!id||asks[id])return;const kind=isRequest(text)?'request':'note';
   asks[id]={id,from,to,kind,text:String(text||'').replace(/\s+/g,' ').slice(0,160),at:Date.now(),state:kind==='request'?'open':'note'};pruneAsks();
