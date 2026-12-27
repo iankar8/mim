@@ -311,9 +311,15 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
       if(cd&&cd.until>Date.now()&&order.length>1){if(cand===m.to.agent){firstErr=firstErr||Object.assign(new Error(cd.raw||cd.copy||cd.code||'agent unavailable'),{stderr:''});failedFrom=failedFrom||{agent:cand,copy:cd.copy};}continue;}
       if(cand!==m.to.agent&&status.agents[cand]?.state==='down')continue;
       const C=adapters[cand];C.lastUsage=null;C.lastSessionId=null;C.lastWorkdir=null;
+      const generation=C.canaryGeneration;
       try{text=await C.run({id:m.id,own,from:m.from,text:String(m.body?.text??'').slice(0,8000)+fileNote,mode,canary:isSelfTest,onStatus:(st,note)=>threads?.updateStatus(m.id,{status:st,status_note:note,force:true})});answerer=cand;A=C;break;}
       catch(e){const c=classifyAgentError(cand,e);if(!canFail||!FAILOVER.has(c.code))throw e;setCooldown(cand,c,e,{suppressNotice:true});firstErr=firstErr||e;if(cand===m.to.agent)failedFrom={agent:cand,copy:c.copy};
         log({...meta,outcome:'failover_skip',agent:cand,error_code:c.code});}
+      finally{
+        // A first empty reply or transient error can invalidate a restored
+        // pass without tripping the normal two-failure threshold.
+        if(C.canaryGeneration!==generation&&status.agents[cand]?.canary_restored)setAgent(cand,'unknown');
+      }
     }
     // All-local-exhausted failover (own account only): optional direct API key or configured remote/cloud agent fallback.
     if(text===undefined&&canFail&&firstErr){
@@ -335,7 +341,7 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
       }
     }
     if(text===undefined){if(firstErr)throw firstErr;throw new Error('No local agent could answer.');}
-    const answeredState=status.agents[answerer],answeredFailures=failCounts.get(answerer);
+    const answeredState=status.agents[answerer],answeredFailures=failCounts.get(answerer),answeredGeneration=A.canaryGeneration;
     // Only a still-pending, validated local challenge can prove CLI recovery.
     // A late question, an onboarding greeting or a relay timeout is not a health result.
     const checkLocal=own&&isSelfTest?selftests.get(m.id)?.checkLocal:null;
@@ -381,7 +387,7 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
     persistHome();
     deleteRetry(m.id);failedJobs.delete(m.id);
     // A slow relay can finish sending an older reply after a newer task has failed.
-    const stillCurrent=validAnswer&&answeredState===status.agents[answerer]&&answeredFailures===failCounts.get(answerer);
+    const stillCurrent=validAnswer&&answeredGeneration===A.canaryGeneration&&answeredState===status.agents[answerer]&&answeredFailures===failCounts.get(answerer);
     if(stillCurrent)failCounts.set(answerer,0);
     const fallbackNote=apiFallbackMeta?`Answered via fallback API (${apiFallbackMeta.model}). ${failedFrom?.copy||''}`.trim():failedFrom&&answerer!==m.to.agent?`Answered by ${agentLabel(answerer)}. ${failedFrom.copy}`:A.lastMode==='fresh_fallback'?'Replied in a fresh session (pinned thread was busy)':roHandoff?`${agentLabel(answerer)} ran in read-only mode`:undefined;
     if(failedFrom&&answerer!==m.to.agent){log({...meta,outcome:'failover_answered',from_agent:m.to.agent,answered_by:answerer});track('agent_failover',{err:m.to.agent+'>'+answerer});}
@@ -422,7 +428,8 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
       }
     }
     status.held=status.held.filter(h=>h.id!==m.id);pushEvt('held',{id:m.id,cleared:true});
-    if(stillCurrent&&own&&!m.canary&&!apiFallbackMeta&&failedFrom?.agent!==answerer&&answeredState?.state==='down'){
+    if(stillCurrent&&own&&!m.canary&&!apiFallbackMeta&&failedFrom?.agent!==answerer&&
+       (answeredState?.state==='down'||(A.hasVerifiedCanary&&answeredState?.state==='unknown'))){
       markCanaryAlive(answerer);setAgent(answerer,'up');
     }
     done(m);
@@ -1517,12 +1524,15 @@ async function checkAgentCanary(name,ad){
   const cd=cooldowns.get(name);
   if(cd&&cd.until>Date.now())return;
   const before=status.agents[name];
+  const current=()=>cooldowns.get(name)===cd&&(!ad.hasVerifiedCanary||status.agents[name]===before);
   try{
     const ok=await ad.health();
-    if(status.agents[name]!==before||cooldowns.get(name)!==cd)return;
+    // A superseded CLI probe has no result. A queue adapter can legitimately
+    // report unknown while another poll is still finishing.
+    if(!current()||(ad.hasVerifiedCanary&&ok===null))return;
     const ci=ad.canaryInfo?.()||canaryInfo(name);
-    setAgent(name,ok===null?'unknown':ok?'up':'down',ci?{canary_at:ci.at,canary_ms:ci.ran,next_at:ci.at+ci.every}:{});
-  }catch(e){if(status.agents[name]===before&&cooldowns.get(name)===cd)setAgent(name,'down',{error:String(e.message).slice(0,120)});}
+    setAgent(name,ok===null?'unknown':ok?'up':'down',ci?{canary_at:ci.at,canary_ms:ci.ran,next_at:ci.at+ci.every,...(ci.restored?{canary_restored:true}:{})}:{});
+  }catch(e){if(current())setAgent(name,'down',{error:String(e.message).slice(0,120)});}
 }
 async function canaries(){
   for(const [name,ad] of Object.entries(adapters))await checkAgentCanary(name,ad);
@@ -1693,12 +1703,13 @@ async function proactiveTick(){
         const dec=shouldRunIdleQueue({idleSeconds,onAcPower,runsThisSession:idleQueueRunsThisSession,busy:busy.size>0||(status.working||[]).length>0});
         if(dec.run){
           const [taskId,info]=pendingIdle[0];
-          const cd=cooldowns.get(info.to_agent);
-          // A restart pass alone cannot release a deferred job. Refresh just this
-          // agent and let a later tick recheck idle time, AC power and the queue.
-          if(canaryInfo(info.to_agent)?.restored){
-            await checkAgentCanary(info.to_agent,adapters[info.to_agent]);
-          }else if(!(cd&&cd.until>Date.now())&&status.agents[info.to_agent]?.state!=='down'){
+          const target=info.to_agent,ad=adapters[target],cd=cooldowns.get(target),state=status.agents[target]?.state;
+          const eligible=!(cd&&cd.until>Date.now())&&state!=='down';
+          // A first empty or retryable failure can leave the UI up. Require a
+          // verified local pass, then reconsider idle and power on a later tick.
+          if(eligible&&ad.hasVerifiedCanary&&(state!=='up'||!ad.hasVerifiedCanary())){
+            await checkAgentCanary(target,ad);
+          }else if(eligible){
             setTaskMeta(DIR,taskId,{dispatched:true,dispatched_at:Date.now()});
             idleQueueRunsThisSession++;
             const from=info.from&&adapters[info.from]?info.from:Object.keys(adapters)[0];
@@ -1710,6 +1721,16 @@ async function proactiveTick(){
       }
     }
   }catch{}
+  // A rapid restart may defer a prompt, but the next normal health poll can
+  // be ten minutes away. Recheck expired or invalidated startup passes on this
+  // one-minute tick. Idle tasks above still need their own later decision.
+  for(const [name,ad] of Object.entries(adapters)){
+    if(!ad.hasVerifiedCanary)continue;
+    const ci=canaryInfo(name),current=status.agents[name],now=Date.now();
+    // A harness worker can call the adapter directly, bypassing process_.
+    const invalidated=current?.state==='unknown'||(current?.canary_restored&&!ci?.restored);
+    if(invalidated||(ci?.restored&&(now<ci.at||now-ci.at>=ci.every)))void checkAgentCanary(name,ad);
+  }
   // Silent background sync for Dynamic Projects (0 tokens on quiet days, max 1x/day per active project, zero popups/briefings).
   if(!projectIdleSyncing&&process.env.AIM_PROJECTS_IDLE_SYNC!=='0'){
     projectIdleSyncing=true;

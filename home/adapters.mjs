@@ -979,7 +979,9 @@ async function canaryKey(name,version){
   return createHash('sha256').update(JSON.stringify([version.trim(),e.PATH,files,settings])).digest('hex').slice(0,16);
 }
 function cliAdapter(name,ad){
+  let generation=0;
   return {...ad,
+    get canaryGeneration(){return generation;},
     async run(m){
       // A local self-test uses canary mode too. Only the scheduled probe manages its own retries.
       if(!m.own||m[internalProbe])return ad.run.call(this,m);
@@ -988,11 +990,17 @@ function cliAdapter(name,ad){
       finally{if(!reply)this.invalidateCanary();}
     },
     invalidateCanary(){
-      // Replacing the entry also prevents an older in-flight check from publishing a pass.
+      // Even repeated failures supersede any reply still waiting on the relay.
+      generation++;
       const c=CAN[name];
       if(c?.ok===false&&!c.key&&!c.pending)return;
       const failure={ok:false,at:Date.now()};
       CAN[name]=failure;saveCanary(name,failure);
+    },
+    hasVerifiedCanary(){
+      const c=CAN[name];
+      const age=Date.now()-c?.at;
+      return c?.ok===true&&!c.restored&&!c.pending&&age>=0&&age<canaryTTL(c);
     },
     health(){
       const c=CAN[name]||={};
@@ -1003,7 +1011,7 @@ function cliAdapter(name,ad){
 async function checkCanary(ad,name,c){
   let key;
   try{const v=await run(name,['--version'],{timeout:20000});key=await canaryKey(name,v);}
-  catch(e){if(CAN[name]===c)ad.invalidateCanary();throw e;}
+  catch(e){if(CAN[name]!==c)return null;ad.invalidateCanary();throw e;}
   if(CAN[name]!==c)return null;
   const now=Date.now();
   if(!c.at){

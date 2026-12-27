@@ -15,6 +15,7 @@ writeFileSync(path.join(T,'bin','claude'),`#!/bin/sh
 if [ "$1" = "--version" ]; then echo version >> "${LOG}.versions"; echo "\${FAKE_VER:-2.1.0 (Claude Code)}"; exit 0; fi
 IN=$(cat); echo llm >> "${LOG}"
 if [ "$FAKE_FAIL" = "quota" ]; then echo '{"is_error":true,"result":"usage limit reached"}'; exit 1; fi
+if [ "$FAKE_FAIL" = "network" ]; then echo '{"is_error":true,"result":"network disconnected"}'; exit 1; fi
 if [ -n "$FAKE_FAIL" ] || [ -f "$HOME/deny" ]; then echo '{"is_error":true,"result":"Not logged in · Please run /login"}'; exit 1; fi
 printf '{"counter":%d}' "$$" > "$HOME/.claude.json"
 N=$(printf '%s' "$IN" | grep -o 'number [0-9]*' | head -1 | grep -o '[0-9]*')
@@ -81,6 +82,7 @@ test('only the inherited pass expires early and a shorter configured interval wi
   assert.equal(warm.canaryInfo('claude').every,6*3600e3);
   now+=10*60e3;assert.equal(await ad.health(),true);assert.equal(llmCalls(),calls+1);
   process.env.AIM_CANARY_EVERY_MS='900';
+  assert.equal(ad.hasVerifiedCanary(),false,'the in-memory pass is now too old for idle dispatch');
   assert.equal(await (await boot()).health(),true);assert.equal(llmCalls(),calls+2);
   now+=900;assert.equal(await (await boot()).health(),true);assert.equal(llmCalls(),calls+3);
 });
@@ -132,6 +134,29 @@ test('same version with a different PATH, executable or settings needs a new ans
 });
 
 const task={own:true,from:{handle:'fixture',agent:'me'},text:'Test the local runner'};
+test('idle jobs require a verified pass after startup, an empty reply or a first network error',async t=>{
+  t.after(()=>{delete process.env.FAKE_FAIL;});
+  const cold=await boot();
+  assert.equal(cold.hasVerifiedCanary(),false,'no answer yet');
+  const pending=cold.health();assert.equal(cold.hasVerifiedCanary(),false);
+  assert.equal(await pending,true);assert.equal(cold.hasVerifiedCanary(),true);
+  const ad=await boot();assert.equal(await ad.health(),true);
+  assert.equal(ad.hasVerifiedCanary(),false,'only a saved pass');
+  for(const fault of ['empty','network']){
+    const calls=llmCalls();
+    if(fault==='empty')assert.equal(await ad.run(task),'');
+    else{
+      process.env.FAKE_FAIL='network';
+      await assert.rejects(ad.run(task),/network disconnected/);
+      delete process.env.FAKE_FAIL;
+    }
+    assert.equal(ad.hasVerifiedCanary(),false,fault);
+    const refresh=ad.health();assert.equal(ad.hasVerifiedCanary(),false);
+    assert.equal(await refresh,true);assert.equal(ad.hasVerifiedCanary(),true);
+    assert.equal(llmCalls(),calls+2,'one task and one fresh check');
+  }
+});
+
 test('a failed task invalidates a warm pass in memory and on disk before any restart',async t=>{
   t.after(()=>{delete process.env.FAKE_FAIL;});
   await (await boot()).health();const ad=await boot();
@@ -185,7 +210,7 @@ test('an older version probe or answer cannot restore a pass after a failure',as
   assert.equal(await (await boot()).health(),false);
 });
 
-test('the first idle tick verifies a restored pass before marking a deferred job dispatched',async t=>{
+for(const evidence of ['restored','invalidated','no queued work','invalidated without a job','superseded check','superseded error'])test(`the one-minute tick rechecks CLI health with ${evidence}`,async t=>{
   const dir=mkdtempSync(path.join(T,'idle-')),file=name=>path.join(dir,name);
   mkdirSync(file('secrets'));
   writeFileSync(file('secrets/fixture.json'),JSON.stringify({handle:'fixture',api_token:'fixture',home:{handle:'fixture',home_id:'local',home_token:'fixture',agents:['claude']}}));
@@ -193,13 +218,19 @@ test('the first idle tick verifies a restored pass before marking a deferred job
   try{assert.equal(await (await boot()).health(),true);}
   finally{Object.assign(process.env,{HOME:home,AIM_HOME_DIR:home});}
   const n=llmCalls();
-  writeFileSync(file('task-meta.json'),JSON.stringify({job:{defer:'idle',to_agent:'claude'}}));
+  const superseded=evidence.startsWith('superseded');
+  const queued=evidence!=='no queued work'&&evidence!=='invalidated without a job';
+  if(queued)writeFileSync(file('task-meta.json'),JSON.stringify({job:{defer:'idle',to_agent:'claude'}}));
   // Advance the daemon's intervals only after startup. Give the isolated child
   // deterministic Mac idle and power readings, including on non-Mac CI.
   writeFileSync(file('idle.cjs'),`
     Object.defineProperty(process,'platform',{value:'darwin'});
-    const cp=require('node:child_process'),exec=cp.execFile;
+    const cp=require('node:child_process'),exec=cp.execFile,versions=[];
     cp.execFile=function(file,args,opts,cb){
+      if(${superseded}&&file==='claude'&&args[0]==='--version'){
+        versions.push(cb);process.send('version'+versions.length);
+        return {};
+      }
       if(file==='/usr/sbin/ioreg')return queueMicrotask(()=>cb(null,'"HIDIdleTime" = 1900000000000'));
       if(file==='/usr/bin/pmset')return queueMicrotask(()=>cb(null,'AC Power'));
       return exec.apply(this,arguments);
@@ -207,16 +238,27 @@ test('the first idle tick verifies a restored pass before marking a deferred job
     require('node:module').syncBuiltinESMExports();
     const {mock}=require('node:test');
     mock.timers.enable({apis:['Date','setInterval'],now:Date.now()});
-    process.on('message',ms=>mock.timers.tick(ms));
+    process.on('message',async ({invalidate,ms,release,error})=>{
+      if(release)return versions[release-1](error?new Error('expired probe'):null,'2.1.0 (Claude Code)','');
+      if(invalidate){
+        const {adapters}=await import(${JSON.stringify(new URL('../home/adapters.mjs',import.meta.url).href)});
+        if(versions.length)adapters.claude.health().then(
+          ok=>process.send(ok===null?'cancelled':'unexpected result'),
+          ()=>process.send('unexpected error')
+        );
+        adapters.claude.invalidateCanary();
+      }
+      mock.timers.tick(ms);
+    });
   `);
   const reserve=createServer();reserve.listen(0,'127.0.0.1');await once(reserve,'listening');
   const port=reserve.address().port;await new Promise(done=>reserve.close(done));
   const child=spawn(process.execPath,['--require',file('idle.cjs'),fileURLToPath(new URL('../home/main.mjs',import.meta.url))],{
     cwd:dir,stdio:['ignore','ignore','ignore','ipc'],env:{HOME:dir,PATH:process.env.PATH,AIM_HOME_DIR:dir,AIM_KEY_NS:'fixture',AIM_AGENTS:'claude',
       AIM_PORT:String(port),AIM_RELAY:'http://127.0.0.1:1',AIM_NO_UPDATE:'1',AIM_NO_TRACK:'1',AIM_NO_RELAUNCH:'1',
-      AIM_NO_MCP_AUTOCONFIG:'1',AIM_PROJECTS_IDLE_SYNC:'0',AIM_SELFTEST:'0',FAKE_FAIL:'quota'}});
+      AIM_NO_MCP_AUTOCONFIG:'1',AIM_PROJECTS_IDLE_SYNC:'0',AIM_SELFTEST:'0',FAKE_FAIL:evidence==='superseded check'?'':'quota'}});
   t.after(async()=>{if(child.exitCode===null&&!child.signalCode){const exit=once(child,'exit');child.kill();await exit;}});
-  const pending=()=>!JSON.parse(readFileSync(file('task-meta.json'),'utf8')).job.dispatched;
+  const pending=()=>queued?!JSON.parse(readFileSync(file('task-meta.json'),'utf8')).job.dispatched:!existsSync(file('task-meta.json'));
   async function untilState(expected){
     const end=Date.now()+6000;
     for(;;){
@@ -226,8 +268,20 @@ test('the first idle tick verifies a restored pass before marking a deferred job
       assert.ok(Date.now()<end,'waiting for '+expected);await wait(20);
     }
   }
+  if(superseded){
+    // Cancel startup while --version is pending. Start a replacement before
+    // delivering the canceled result. Only the new check can update status.
+    const expect=async value=>assert.equal((await once(child,'message',{signal:AbortSignal.timeout(6000)}))[0],value);
+    await expect('version1');
+    child.send({invalidate:true,ms:60_000});await expect('version2');
+    child.send({release:1,error:evidence==='superseded error'});await expect('cancelled');
+    child.send({release:2});
+    await untilState(evidence==='superseded check'?'up':'down');
+    assert.equal(llmCalls(),n+1);assert.ok(pending());
+    return;
+  }
   await untilState('up');assert.equal(llmCalls(),n);
-  child.send(60_000);
+  child.send({invalidate:evidence.startsWith('invalidated'),ms:60_000});
   await untilState('down');assert.equal(llmCalls(),n+1);assert.ok(pending());
 });
 
@@ -268,7 +322,7 @@ test('a nonempty wrong local self-test answer invalidates a pass and cannot repo
   writeFileSync(path.join(dir,'secrets/fixture.json'),JSON.stringify({...local,api_token:'fixture',account_token:'fixture',home:{...local,home_token:'fixture',device}}));
   writeFileSync(path.join(dir,'queue/local/canary-state.json'),JSON.stringify({ok:true,at:Date.now()}));
   // Only this disposable home sees the sealed questions and replies.
-  const messages=[];let question;
+  const messages=[];let question,heldReply;
   const relay=createServer(async(req,res)=>{
     let body={ok:true,homes:[],tasks:[]};
     if(req.url==='/v2/identity/fixture')body={identity_key:identity.pub,homes:[{home_id:'local',cert}]};
@@ -276,6 +330,10 @@ test('a nonempty wrong local self-test answer invalidates a pass and cannot repo
     if(req.url==='/v2/send'){
       let raw='';for await(const part of req)raw+=part;
       const m=JSON.parse(raw);
+      if(heldReply&&m.to_agent==='local'){
+        const gate=heldReply;heldReply=null;gate.started.resolve();
+        await gate.release.promise;
+      }
       messages.push({id:m.id,from_handle:'fixture',from_home:'local',to_agent:m.to_agent,envelope:m.copies[0].envelope});
       if(m.to_agent==='claude')question=messages.at(-1);
     }
@@ -312,6 +370,23 @@ test('a nonempty wrong local self-test answer invalidates a pass and cannot repo
   }
   assert.equal((await request('status')).agents.claude.state,'down');
   unlinkSync(path.join(dir,'wrong'));
+  // The earlier correct answer is still waiting for its relay send. A newer
+  // empty reply invalidates it even though neither the down state nor the
+  // consecutive network-failure count changes.
+  const gate=heldReply={started:Promise.withResolvers(),release:Promise.withResolvers()};
+  const older=request('selftest',{agent:'claude',timeout_s:5});
+  try{
+    await Promise.race([gate.started.promise,older.then(()=>assert.fail('missed held reply'))]);
+    const envelope=A.seal(device,{handle:'fixture',home:'local',agent:'local'},
+      {handle:'fixture',agent:'claude'},device.box_pub,{text:'empty fixture'});
+    messages.push({id:'empty_fixture',from_handle:'fixture',from_home:'local',to_agent:'claude',envelope});
+    const events=path.join(dir,'events.jsonl'),end=Date.now()+4000;
+    while(!readFileSync(events,'utf8').includes('empty_reply')){
+      assert.ok(Date.now()<end,'later empty reply was not processed');await wait(15);
+    }
+  }finally{gate.release.resolve();}
+  await older;
+  assert.equal((await request('status')).agents.claude.state,'down','stale success cannot revive the agent');
   assert.equal((await request('selftest',{agent:'claude',timeout_s:5})).health.bad.length,0);
   assert.equal((await request('status')).agents.claude.state,'up');
 });
