@@ -970,22 +970,27 @@ const SHIM_DIRS=['.volta','.asdf/shims','.local/share/mise/shims','.mise','.node
 function forgetVersion(name){_verCache.delete(name);_verGen.set(name,(_verGen.get(name)||0)+1);}
 async function cliIdentity(name){
   const id=async f=>{const r=await fsp.realpath(f),s=await fsp.stat(r);return [f,r,s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs];};
-  const bin=await id(await cliPath(name)),parts=[bin],home=process.env.HOME||os.homedir();
-  if(bin.slice(0,2).some(f=>SHIM_DIRS.some(d=>f.startsWith(path.join(home,d)+path.sep))))return null;
-  const fh=await fsp.open(bin[1],'r');let head;
-  try{const b=Buffer.alloc(256),{bytesRead}=await fh.read(b,0,256,0);head=b.toString('latin1',0,bytesRead);}finally{await fh.close();}
-  // Without `#!` only a Mach-O or ELF executable is cacheable; a text script runs under /bin/sh.
-  if(!head.startsWith('#!')&&!/^(\x7fELF|\xcf\xfa\xed\xfe|\xce\xfa\xed\xfe|\xca\xfe\xba\xbe|\xfe\xed\xfa\xcf|\xfe\xed\xfa\xce)/.test(head))return null;
-  if(head.startsWith('#!')){
-    const [interp,...args]=head.slice(2).split('\n')[0].trim().split(/\s+/);
+  const head=async f=>{const fh=await fsp.open(f,'r');try{const b=Buffer.alloc(256),{bytesRead}=await fh.read(b,0,256,0);return b.toString('latin1',0,bytesRead);}finally{await fh.close();}};
+  const home=process.env.HOME||os.homedir();
+  // The file that actually runs (the CLI, or the node that runs its entry) must be a full-size Mach-O or ELF outside the
+  // shim directories. A `#!` script, a text file run by /bin/sh, or a native file under 16 MiB is a shim, wrapper or
+  // launcher that can start another file, or select another runtime, while it stays the same. Agent CLIs and node ship
+  // as binaries of tens of MB.
+  const shim=f=>f.slice(0,2).some(p=>SHIM_DIRS.some(d=>p.startsWith(path.join(home,d)+path.sep)));
+  const runsItself=(f,h)=>!shim(f)&&f[4]>=16*2**20&&/^(\x7fELF|\xcf\xfa\xed\xfe|\xce\xfa\xed\xfe|\xca\xfe\xba\xbe|\xfe\xed\xfa\xcf|\xfe\xed\xfa\xce)/.test(h);
+  const bin=await id(await cliPath(name)),parts=[bin],h=await head(bin[1]);
+  if(shim(bin))return null;
+  if(h.startsWith('#!')){
+    const [interp,...args]=h.slice(2).split('\n')[0].trim().split(/\s+/);
     // `#!/usr/bin/env [-S] node` runs whichever node is first on PATH.
     const prog=path.basename(interp)==='env'&&args.find(a=>!a.startsWith('-')&&!a.includes('='));
     // Only an installed package's node entry file is cached: its installer replaces the package as a whole.
     // A shell, perl or python launcher, or a node wrapper outside node_modules, can start a file that changed.
     if(path.basename(prog||interp)!=='node'||!bin[1].includes(path.sep+'node_modules'+path.sep))return null;
-    parts.push(await id(interp));
-    if(prog)parts.push(await id(prog.includes('/')?prog:await onPath(prog)));
-  }else if(bin[4]<16*2**20)return null; // Agent CLIs ship as binaries of tens of MB. A small one is a compiled launcher or shim.
+    const ip=await id(interp),node=prog?await id(prog.includes('/')?prog:await onPath(prog)):ip;
+    parts.push(ip);if(prog)parts.push(node);
+    if(!runsItself(node,await head(node[1])))return null;
+  }else if(!runsItself(bin,h))return null;
   return JSON.stringify([parts,createHash('sha256').update(JSON.stringify(Object.entries(process.env).sort())).digest('hex')]);
 }
 async function cliVersion(name){
