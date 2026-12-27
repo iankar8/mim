@@ -87,7 +87,10 @@ async function fixture(t){
   });
   relay.listen(0,'127.0.0.1');await once(relay,'listening');
   let child,port;
-  const f={dir,read,rows,attempts,faults:[],outage:null,minute:0,
+  const f={dir,read,rows,attempts,faults:[],outage:null,minute:0,received:[],
+    // A receiving home: takes each new row once and acks it. Acked rows stay on the relay (relay/worker.js
+    // /v2/ack only sets acked=1), so a later send under the same id is still ignored.
+    drain(){for(const r of rows.values())if(!r.acked){r.acked=true;f.received.push(r);}return f.received;},
     write:(name,data)=>writeFileSync(file(name),data),
     remove:name=>rmSync(file(name),{force:true}),
     job:()=>JSON.parse(read('task-meta.json')||'{}').job,
@@ -107,6 +110,10 @@ async function fixture(t){
     async api(route,body){
       const r=await fetch('http://127.0.0.1:'+port+'/api/'+route,{method:body?'POST':'GET',headers:{'x-aim-token':'fixture'},body:body?JSON.stringify(body):undefined}).catch(()=>null);
       return r?.ok?r.json():undefined;
+    },
+    async call(route,body){
+      const r=await fetch('http://127.0.0.1:'+port+'/api/'+route,{method:'POST',headers:{'x-aim-token':'fixture'},body:JSON.stringify(body)});
+      return {status:r.status,body:await r.json().catch(()=>null)};
     },
     async tick(){f.minute++;const ack=once(child,'message');child.send(60_000);await ack;},
     // One tick, then wait until the attempt it may start has finished (or until nothing happens).
@@ -183,12 +190,13 @@ for(const change of ['cancelled','deleted','run now','edited'])
     if(change==='run now')assert.ok(await f.api('task/run-now',{id:'job'}));
     if(change==='edited')f.write('task-meta.json',JSON.stringify({job:{...f.job(),text:'edited text'}}));
     for(let i=0;i<5;i++)await f.step();
-    const idle=f.delivered().filter(d=>d.id===first||d.id.startsWith('it_'));
     if(change==='edited'){
       assert.equal(f.delivered().length,1);assert.equal(f.delivered()[0].body.task.text,'edited text','only the new body goes out');
       assert.notEqual(f.delivered()[0].id,first,'new content, new id');
     }else if(change==='run now'){
-      assert.equal(f.delivered().length,1,'only the run-now send');assert.equal(idle.length,0);
+      // Run now resends the refused attempt under its id; the idle queue sends nothing after it.
+      assert.equal(f.delivered().length,1,'only the run-now send');assert.equal(f.attempts.length,2);
+      assert.equal(f.events('idle_task_dispatched').length,0,'no idle send after Run now');
     }else{
       assert.equal(f.delivered().length,0,'nothing is sent');assert.equal(f.attempts.length,1,'no further attempts');
     }
@@ -242,3 +250,120 @@ test('a persistent outage makes bounded, spaced attempts, then stops visibly',as
   for(let i=0;i<3;i++)await f.step();
   assert.equal(f.delivered().length,1);
 });
+
+// Run now. The "Idle task not sent" notice points users here, so it must not deliver a task twice.
+const OK={ok:true,id:'job',to_agent:'claude'};
+const runNow=f=>f.call('task/run-now',{id:'job'});
+const settle=async f=>{for(let i=0;i<3;i++)await f.step();return f.drain();};
+const ranNow=f=>{const j=f.job();assert.equal(j.dispatched,true,'Run now marks it dispatched');assert.equal(j.defer,undefined,'Run now clears defer');};
+
+test('Run now after an accepted send whose reply was lost delivers once, even after the receiver acked it',async t=>{
+  const f=await fixture(t);
+  f.faults.push('drop-after');
+  await f.step();
+  const j=f.job();
+  assert.equal(j.sending,false);assert.notEqual(j.dispatched,true);assert.ok(j.last_error,'the attempt looks failed');
+  assert.equal(f.drain().length,1,'the receiver drained and acked the first copy');
+  const r=await runNow(f);
+  assert.equal(r.status,200);assert.deepEqual(r.body,OK);ranNow(f);
+  assert.equal((await settle(f)).length,1,'the recipient got one message');
+  assert.equal(f.attempts.length,2);assert.equal(ids(f).size,1,'Run now reused the attempt id');
+});
+
+for(const fault of ['hang','commit-hang'])
+  test(`Run now while an idle send is in flight (${fault}) does not start a second send`,async t=>{
+    const f=await fixture(t);
+    f.faults.push(fault);
+    await f.tick();
+    await f.until(()=>f.held()===1,'send in flight');
+    const r=await runNow(f);
+    assert.equal(r.status,409);assert.match(r.body.error,/already being sent/);
+    assert.equal(f.job().defer,'idle','the task stays as it was');
+    assert.equal(f.attempts.length,1,'no second send');
+    f.release();
+    await f.until(dispatched(f),'idle send accepted');
+    assert.equal((await settle(f)).length,1,'the recipient got one message');
+    assert.equal(f.attempts.length,1);
+  });
+
+test('Run now after a crash mid-send (relay committed) resends under the same id',async t=>{
+  const f=await fixture(t);
+  f.faults.push('commit-hang');
+  await f.tick();
+  await f.until(()=>f.held()===1,'send in flight');
+  await f.kill('SIGKILL');
+  await f.start();
+  assert.equal(f.job().sending,true,'left in progress by the crash');
+  const r=await runNow(f);
+  assert.equal(r.status,200);assert.deepEqual(r.body,OK);ranNow(f);
+  assert.equal((await settle(f)).length,1,'the recipient got one message');
+  assert.equal(ids(f).size,1);
+});
+
+test('overlapping Run now clicks send once',async t=>{
+  const f=await fixture(t);
+  f.write('idle-s','0');
+  f.faults.push('hang');
+  const first=runNow(f);
+  await f.until(()=>f.held()===1,'first click in flight');
+  const second=await runNow(f);
+  assert.equal(second.status,409);assert.match(second.body.error,/already being sent/);
+  assert.equal(f.attempts.length,1,'the second click sends nothing');
+  f.release();
+  const r=await first;
+  assert.equal(r.status,200);assert.deepEqual(r.body,OK);ranNow(f);
+  assert.equal((await settle(f)).length,1,'the recipient got one message');
+  assert.equal(f.attempts.length,1);
+});
+
+test('Run now after a refused send delivers it once',async t=>{
+  const f=await fixture(t);
+  f.faults.push('503');
+  await f.step();
+  assert.equal(f.delivered().length,0);
+  const r=await runNow(f);
+  assert.equal(r.status,200);assert.deepEqual(r.body,OK);ranNow(f);
+  const got=await settle(f);
+  assert.equal(got.length,1,'delivered once');assert.equal(got[0].body.task.id,'job');
+  assert.equal(f.attempts.length,2);
+});
+
+test('a deliberate Run now after a confirmed send is a new run',async t=>{
+  const f=await fixture(t);
+  await f.step();
+  await f.until(dispatched(f),'idle send accepted');
+  assert.equal(f.drain().length,1);
+  for(let n=2;n<=3;n++){
+    const r=await runNow(f);
+    assert.equal(r.status,200);assert.deepEqual(r.body,OK);ranNow(f);
+    assert.equal((await settle(f)).length,n,'each repeat is a new message');
+  }
+  assert.equal(ids(f).size,3,'each run has its own id');
+});
+
+test('Run now on an edited task sends the new content once',async t=>{
+  const f=await fixture(t);
+  f.faults.push('drop-after');
+  await f.step();
+  const first=f.attempts[0].id;
+  f.write('task-meta.json',JSON.stringify({job:{...f.job(),text:'edited text'}}));
+  const r=await runNow(f);
+  assert.equal(r.status,200);assert.deepEqual(r.body,OK);ranNow(f);
+  const got=await settle(f);
+  const edited=got.filter(m=>m.body.task.text==='edited text');
+  assert.equal(edited.length,1,'the new content arrives once');assert.notEqual(edited[0].id,first,'new content, new id');
+  assert.equal(got.filter(m=>m.body.task.text==='local fixture').length,1,'the old content never twice');
+});
+
+for(const meta of ['idle job','task without meta'])
+  test(`Run now on an untouched ${meta} works as before`,async t=>{
+    const f=await fixture(t);
+    f.write('idle-s','0');
+    if(meta==='task without meta')f.write('task-meta.json','{}');
+    const r=await runNow(f);
+    assert.equal(r.status,200);assert.deepEqual(r.body,OK);ranNow(f);
+    const got=await settle(f);
+    assert.equal(got.length,1);assert.match(got[0].id,/^m_/,'a fresh message id');
+    assert.deepEqual(got[0].body.task,{id:'job',title:meta==='idle job'?'Idle job':'Task',text:meta==='idle job'?'local fixture':'Task'});
+    assert.equal(f.attempts.length,1);assert.equal(f.events('task_run_now').length,1);
+  });

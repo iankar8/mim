@@ -1,5 +1,5 @@
 import {release as osRelease} from 'node:os';// MIM home daemon (Mac): live relay connection, policy, agent adapters, local API for the menu bar app.
-import http from 'node:http';import {execFile} from 'node:child_process';import {readFileSync,writeFileSync,mkdirSync,existsSync,chmodSync,readdirSync,statSync,renameSync,rmSync} from 'node:fs';import * as fsp from 'node:fs/promises';import path from 'node:path';import {randomBytes,createHash} from 'node:crypto';
+import http from 'node:http';import {execFile} from 'node:child_process';import {readFileSync,writeFileSync,mkdirSync,existsSync,chmodSync,readdirSync,statSync,renameSync,rmSync} from 'node:fs';import * as fsp from 'node:fs/promises';import path from 'node:path';import {randomBytes} from 'node:crypto';
 import {track} from './track.mjs';import * as A from '../client/aim.mjs';import {Home} from '../client/home.mjs';import {getSecret,setSecret,delSecret} from './keychain.mjs';import {adapters,baseAgent,wrap,isSubstantiveMessage,classifyAgentError,parseResetTime,canaryInfo,markCanaryAlive,getBinding,setBinding,listRecentSessionsAsync,getThreadStatsAsync,apiFallbackReply,getExecPolicy,setExecPolicy,buildResumeCommand,resolveSessionTarget,buildSigninCommand} from './adapters.mjs';import {screenAll,screen} from './screen.mjs';import {bus} from './bus.mjs';import {checkUpdate,getPendingUpdate,applyStagedUpdate,shouldAutoApply,getSystemIdleSecondsAsync,isAppRunningAsync,processAnnouncement,dismissAnnouncement,getActiveAnnouncement,VERSION} from './update.mjs';import {phoneChannel} from './phone.mjs';import {createThreads} from './threads.mjs';import {ensureMcpConfig,mcpStatus,removeMcpConfig,ensurePlaybook,removePlaybook,playbookStatus} from './mcp-install.mjs';import {LONG_JOB_THRESHOLD_MS,agentLabel,sanitizeNoticeAction,createNoticeGate,loadProactiveState,dismissSuggestionInDir,pushAgentSuggestion,markCollisionNotified,markCollisionSynced,loadTaskMeta,setTaskMeta,clearTaskDefer,isOnAcPowerAsync,shouldRunIdleQueue,createQuotaWatchdog,createGitDirtyScanner,selectCouncilAgents,detectRepoCollisions,computeSuggestions} from './proactive.mjs';
 import {projectsRoot,ensureProjectsRepo,listProjects,readProject,createProject,updateProjectRaw,applyProjectDelta,getProjectHistory,getProjectDiff,restoreProjectVersion,syncProject,pickIdleSyncCandidate,loadProjectsConfig,saveProjectsConfig,checkProjectFreshness,updateWorkingRules,EMBLEM_SHAPES,EMBLEM_COLORS} from './projects.mjs';
 import {createHarness} from './harness.mjs';
@@ -79,10 +79,14 @@ let idleQueueRunsThisSession=0;
 // One idle send in flight at a time. Tasks the relay accepted stay here, so a failed
 // task-meta write after an accept cannot cause a resend in this session.
 let idleSendTask=null;const idleAccepted=new Set();
+// Task ids with a Run now in progress. A second click is refused until the first finishes.
+const runNowSending=new Set();
 const IDLE_SEND_MAX_ATTEMPTS=+(process.env.AIM_IDLE_SEND_MAX||5),IDLE_SEND_BACKOFF_MS=60e3,IDLE_SEND_BACKOFF_CAP_MS=8*60e3;
 // The relay keeps one row per message id and home (INSERT OR IGNORE), and the receiving home
 // skips ids it has handled. A retry under the same id is therefore delivered at most once. The id
 // comes from the task and its content, so an edited task never goes out under the old id.
+// Imported here, next to its only use, so the shared import lines above stay untouched.
+import {createHash} from 'node:crypto';
 const idleSendId=(taskId,j)=>'it_'+createHash('sha256').update(JSON.stringify([taskId,j.to_agent,String(j.title||'').slice(0,200),String(j.text||'').slice(0,6000)])).digest('hex').slice(0,32);
 // A task left sending:true by a crash is due at once. After a failure, wait 1, 2, 4, 8 min.
 const idleSendDue=(taskId,j,now)=>!j.send_failed&&!idleAccepted.has(taskId)&&!(j.attempts>0&&!j.sending&&now<(j.last_attempt_at||0)+Math.min(IDLE_SEND_BACKOFF_CAP_MS,IDLE_SEND_BACKOFF_MS*2**(j.attempts-1)));
@@ -1460,8 +1464,17 @@ function serve(){http.createServer(async(req,res)=>{
       if(op==='run-now'){
         const id=String(a.id||'').trim();
         if(!id)return send(400,{error:'need id'});
+        // While an idle or Run now send for this task is in flight, a second send could deliver it
+        // twice. Refuse and leave the task as it is; the click can be repeated once that send ends.
+        if(idleSendTask===id||runNowSending.has(id)){log({task_id:id,outcome:'task_run_now_busy'});return send(409,{error:'This task is already being sent. Try again in a minute.'});}
+        runNowSending.add(id);
+        try{
         const cleared=clearTaskDefer(DIR,id);
         const prev=cleared?.previous||{};
+        // An idle attempt that was never confirmed (reply lost, crash, refusal) is resent under its own
+        // id while its content is unchanged, so the relay and receiver keep it to one delivery. After a
+        // confirmed send, or once the task is edited, Run now is a new run with a new id.
+        const sendId=prev.send_id&&!prev.dispatched&&prev.send_id===idleSendId(id,prev)?prev.send_id:undefined;
         let toAgent=prev.to_agent||null;
         let taskTitle=prev.title||null;
         if(!toAgent||!taskTitle){
@@ -1479,14 +1492,15 @@ function serve(){http.createServer(async(req,res)=>{
         if(toAgent&&toAgent!=='me'){
           const from=prev.from&&adapters[prev.from]?prev.from:Object.keys(adapters)[0];
           if(from){
-            await home.send(from,sec.handle,toAgent,{task:{id,title:taskTitle,text:taskText}});
+            await home.send(from,sec.handle,toAgent,{task:{id,title:taskTitle,text:taskText}},sendId);
             persistHome();
           }
           if(adapters[toAgent]){bus.emit('arrive',toAgent);adapters[toAgent].wake?.('task');}
         }
-        log({task_id:id,outcome:'task_run_now',to:toAgent||undefined});
+        log({task_id:id,outcome:'task_run_now',to:toAgent||undefined,...(sendId?{resent:true}:{})});
         refreshTasks();
         return send(200,{ok:true,id,to_agent:toAgent});
+        }finally{runNowSending.delete(id);}
       }
       if(op==='list'){const r=await home.api('/v2/task/list');const meta=loadTaskMeta(DIR);return send(200,{tasks:mapWithTitles(r.tasks,(t,title)=>({...t,title,...(meta[t.id]?.defer?{defer:meta[t.id].defer}:{}),...(meta[t.id]?.defer==='idle'&&meta[t.id].send_failed?{idle_send:'failed'}:{})}))});}}
     catch(e){return send(e.status||502,{error:String(e.message).slice(0,160)});}
