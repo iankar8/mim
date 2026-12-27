@@ -655,7 +655,8 @@ async function poll({recovery=false}={}){if(polling)return;polling=true;try{cons
     // Protect known replays from eviction by this page's new completions.
     // Never mark a new deferred ID handled or ACK it before verification.
     for(const id of deferred)if(handled.delete(id))handled.add(id);
-    if(timeoutError)for(const {id} of messages)if(handled.delete(id))handled.add(id);
+    // A full deferred page may also deliver a batch of verified replays.
+    if(timeoutError||deferred.length>=100)for(const {id} of messages)if(handled.delete(id))handled.add(id);
     status.last_error=`${timeoutError||'Sender lookup unavailable'}. Retrying ${deferred.length} message${deferred.length===1?'':'s'} on the next poll.`;
     if(deferred.length>=100)status.last_error+=' Newer messages may be queued behind this full page.';
     log({outcome:'sender_lookup_deferred',count:deferred.length});

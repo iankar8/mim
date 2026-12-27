@@ -9,18 +9,32 @@ const transportErrors=new Set([
 ]);
 const transportCode=e=>e?.code??e?.cause?.code;
 const retryLookup=e=>e?.status===408||e?.status===429||(e?.status>=500&&e.status<600)||transportErrors.has(transportCode(e));
-function otherSender(snapshot,page){
-  const next=snapshot?.other,held=snapshot?.held;
+function otherSenders(snapshot,page,blocked,batch){
+  let extra=snapshot?.others,ids=snapshot?.ids;
+  // A relay can roll back between the GET and the optional POST.
+  if(extra===undefined&&ids===undefined&&blocked.size===1&&snapshot?.other&&
+     Array.isArray(snapshot.held)&&snapshot.held.length>=100&&snapshot.held.length<=199){
+    extra=[snapshot.other];
+    ids=snapshot.held.toSpliced(100,0,snapshot.other.id);
+  }else if(!batch||snapshot?.other!==undefined||snapshot?.held!==undefined)return null;
   // The two reads can race another client or expiry. Only extend the exact
   // page we deferred, and never let an extra ACK target an ID in that page.
-  if(!Array.isArray(held)||held.length<100||held.length>199||
-     !page.every((m,i)=>m.id===held[i])||held.some(id=>typeof id!=='string'||id.length>80||id.includes(':'))||
-     new Set(held).size!==held.length)return null;
-  if(typeof next?.id!=='string'||!next.id||next.id.length>80||next.id.includes(':')||held.includes(next.id)||
-     typeof next.from_handle!=='string'||!/^[a-z0-9_]{3,30}$/.test(next.from_handle)||
-     next.from_handle===page[0].from_handle||typeof next.from_home!=='string'||!next.from_home||
-     typeof next.to_agent!=='string'||!next.to_agent||typeof next.envelope?.ct!=='string'||!next.envelope.ct)return null;
-  return next;
+  if(!Array.isArray(extra)||!extra.length||extra.length>20||!Array.isArray(ids)||ids.length<100+extra.length||ids.length>200||
+     !page.every((m,i)=>m.id===ids[i])||ids.some(id=>typeof id!=='string'||id.length>80||id.includes(':'))||
+     new Set(ids).size!==ids.length)return null;
+  let position=99,bytes=0,previous=page.at(-1)?.created_at;
+  for(const next of extra){
+    position=ids.indexOf(next?.id,position+1);
+    if(position<0||!next.id||
+       typeof next.from_handle!=='string'||!/^[a-z0-9_]{3,30}$/.test(next.from_handle)||
+       blocked.has(next.from_handle)||next.from_handle!==extra[0].from_handle||
+       typeof next.from_home!=='string'||!next.from_home||typeof next.to_agent!=='string'||!next.to_agent||
+       typeof next.envelope?.ct!=='string'||!next.envelope.ct)return null;
+    if(snapshot.others&&(!Number.isFinite(next.created_at)||next.created_at<previous))return null;
+    previous=next.created_at;
+    if(extra.length>1&&(bytes+=Buffer.byteLength(JSON.stringify(next.envelope)))>65536)return null;
+  }
+  return {extra,ids};
 }
 export class Home{
   constructor({relay,state={},save=()=>{},fetchImpl=fetch}){this.relay=relay;this.st=state;this.save=save;this.f=fetchImpl;this.pins=new A.Pins(state.pins||(state.pins={}));}
@@ -116,9 +130,10 @@ export class Home{
     const order=messages.map((_,i)=>i);
     // A legacy relay never advertises this read. Deliver alerts and warnings
     // promptly, even if another request would stall until the poll deadline.
-    const canReadOther=res?.can_read_other===true&&messages.length===100&&lastMessage.size===1&&
+    const batch=res?.can_read_batch===true&&lastMessage.size<=2;
+    const canReadOther=(batch||(res?.can_read_other===true&&lastMessage.size===1))&&messages.length===100&&
       !res.delivery_alerts?.length&&!res.cert_warning;
-    let grouped=false,held;
+    let grouped=false,queued;
     const page=(opened,rejected,pending)=>({
       messages:opened.filter(Boolean),rejected:rejected.filter(Boolean),deferred:pending,
       cert_warning:res?.cert_warning||null,delivery_alerts:Array.isArray(res?.delivery_alerts)?res.delivery_alerts:[]
@@ -127,44 +142,48 @@ export class Home{
     // poll. A later sender group may have opened rows beyond the first hole.
     // Leave that entire suffix for a fresh poll, including any known replays.
     onPage?.(()=>{
+      if(queued)return page([],[],queued);
       const ids=messages.map(m=>m.id);
       let end=0;
       // An ambiguous ID could ACK an unfinished row. Keep the whole page then.
       if(ids.every(id=>typeof id==='string')&&new Set(ids).size===ids.length){
         while(end<ids.length&&(out[end]||bad[end]))end++;
       }
-      return page(out.slice(0,end),bad.slice(0,end),ids.slice(end).concat(held||[]));
+      return page(out.slice(0,end),bad.slice(0,end),ids.slice(end));
     });
-    for(const i of order){const m=messages[i];
-      if(unavailable.has(m.from_handle)){
-        deferred[i]=m.id;
-        if(canReadOther&&!backoff&&i===99&&!out.length&&!bad.length){
-          // One-shot has no enclosing deadline. Bound the entire optional
-          // path, including the directory read and any remaining socket retry.
-          if(!signal)extraDeadline=AbortSignal.timeout(2000);
-          const snapshot=await read('/v2/inbox',{other_sender:true}).catch(()=>{signal?.throwIfAborted();});
-          const next=!backoff&&otherSender(snapshot,messages);
-          if(next){
-            // Keep all other queued IDs deferred. The daemon protects any
-            // already-handled replays from eviction without ACKing them.
-            held=snapshot.held.slice(100);
-            lastMessage.set(next.from_handle,next);
-            order.push(messages.length);
-            messages=messages.concat(next);
-          }
+    for(let pos=0;;pos++){
+      if(pos===order.length){
+        if(pos!==100||!canReadOther||backoff||out.length||bad.length)break;
+        // One-shot has no enclosing deadline. Bound the entire optional
+        // path, including the directory read and any remaining socket retry.
+        if(!signal)extraDeadline=AbortSignal.timeout(2000);
+        const body=batch?{other_sender:true,batch:true}:{other_sender:true};
+        const snapshot=await read('/v2/inbox',body).catch(()=>{signal?.throwIfAborted();});
+        const extension=!backoff&&otherSenders(snapshot,messages,unavailable,batch);
+        if(!extension)break;
+        queued=extension.ids;
+        for(const next of extension.extra){
+          lastMessage.set(next.from_handle,next);
+          inboxHomes.add(next.from_home);
+          order.push(order.length);
         }
-        continue;
+        messages=messages.concat(extension.extra);
       }
+      const i=order[pos],m=messages[i];
+      if(unavailable.has(m.from_handle)){deferred[i]=m.id;continue;}
       try{
       const cached=identities.get(m.from_handle);
       const last=lastMessage.get(m.from_handle)===m;
       if(last)identities.delete(m.from_handle);
       // A cache hit skips network I/O. Let the daemon service other work between opens.
-      if(cached){await yieldToEventLoop();signal?.throwIfAborted();}
+      if(cached){await yieldToEventLoop();signal?.throwIfAborted();if(extraDeadline?.aborted)break;}
       let h=cached&&performance.now()<cached.until&&verifiedHome(cached.id,m);
       // A slow certificate check can cross the deadline before the envelope opens.
       if(h&&performance.now()>=cached.until)h=null;
       if(!h){
+        // Do not start another optional lookup on a stale or incomplete
+        // directory. Leave the rest of this sender in order for a fresh poll.
+        if(queued&&i>100)break;
         if(cached&&!last&&!grouped&&performance.now()>=cached.until){
           // Avoid repeated directory misses when lookups for other senders outlive the cache.
           // Keep rows in order per sender. Return results in their original page positions.
@@ -176,7 +195,7 @@ export class Home{
         let id;
         try{id=await lookup(m.from_handle);}
         catch(e){
-          if(extraDeadline?.aborted){held=undefined;break;}
+          if(extraDeadline?.aborted)break;
           if(signal?.aborted||!retryLookup(e))throw e;
           if(e.status===429)backoff=true;
           unavailable.add(m.from_handle);
@@ -199,9 +218,15 @@ export class Home{
       signal?.throwIfAborted();
       bad[i]={id:m.id,from_handle:m.from_handle,from_home:m.from_home,error:e.message};
     }}
-    if(held)deferred.push(...held);
+    signal?.throwIfAborted();
+    this.save(this.st);
+    if(extraDeadline?.aborted)return page([],[],messages.slice(0,100).map(m=>m.id));
+    if(queued){
+      const finished=new Set(out.concat(bad).filter(Boolean).map(m=>m.id));
+      return page(out,bad,queued.filter(id=>!finished.has(id)));
+    }
     // Skip holes in the original page order without dropping an empty deferred ID.
-    this.save(this.st);return page(out,bad,deferred.filter(()=>true));}
+    return page(out,bad,deferred.filter(()=>true));}
   async attach(toHandle,name,bytes){await A.ready;const L=A.lockFile(bytes);const r=await this.f(this.relay+'/v2/blob?to='+toHandle,{method:'POST',headers:{authorization:'Bearer '+this.st.home_token,'content-type':'application/octet-stream'},body:L.cipher});
     const j=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(j.error||'HTTP '+r.status);e.status=r.status;throw e;}return {blob:j.blob,name:String(name).slice(0,120),size:L.size,sha256:L.sha256,key:L.key,nonce:L.nonce};}
   async fetchFile(att){await A.ready;const r=await this.f(this.relay+'/v2/blob/'+att.blob,{headers:{authorization:'Bearer '+this.st.home_token}});if(!r.ok){const e=new Error('download HTTP '+r.status);e.status=r.status;throw e;}return A.unlockFile(await r.arrayBuffer(),att);}

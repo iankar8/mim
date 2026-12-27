@@ -492,6 +492,7 @@ test('an authenticated inbox read can select one other sender from a bounded com
     const primary = await (await e.api('/v2/inbox', null, home.home_token)).json();
     assert.equal(primary.messages.length, 100);
     assert.equal(primary.can_read_other, true);
+    assert.equal(primary.can_read_batch, true);
     assert.equal((await read(null)).status, 401);
     assert.equal((await read(alice.token)).status, 401);
     assert.deepEqual(await (await read(other.home_token)).json(), {});
@@ -508,6 +509,14 @@ test('an authenticated inbox read can select one other sender from a bounded com
     const calls = [];
     const reader = new Home({relay: e.relay, state: home, fetchImpl: async (url, opts) => {
       calls.push(opts.method + ' ' + new URL(url).pathname);
+      // Simulate a relay advertising only the original single-row read.
+      if (url.endsWith('/inbox') && opts.method === 'GET') {
+        const page = await (await e.f(url, opts)).json();
+        assert.equal(page.can_read_batch, true);
+        delete page.can_read_batch;
+        return Response.json(page);
+      }
+      if (url.endsWith('/inbox') && opts.method === 'POST') assert.deepEqual(JSON.parse(opts.body), {other_sender: true});
       return url.endsWith('/identity/alice') ? Response.json({}, {status: 503}) : e.f(url, opts);
     }});
     assert.deepEqual((await reader.inbox()).delivery_alerts.map(a => a.id), ['waiting']);
@@ -517,9 +526,16 @@ test('an authenticated inbox read can select one other sender from a bounded com
     assert.deepEqual(result.deferred, snapshot.held);
     assert.deepEqual(result.messages.map(m => m.body.text), ['older']);
     assert.deepEqual(result.delivery_alerts, []);
+    const current = new Home({relay: e.relay, state: home, fetchImpl: async (url, opts) =>
+      url.endsWith('/identity/alice') ? Response.json({}, {status: 503}) : e.f(url, opts)});
+    const batch = await current.inbox();
+    assert.deepEqual(batch.messages.map(m => m.body.text), ['older', 'newer']);
+    assert.deepEqual(batch.deferred, snapshot.held.slice(0, -1));
+    assert.deepEqual(batch.rejected, []);
     assert.equal((await db.prepare('SELECT COUNT(*) n FROM messages WHERE acked=1').first()).n, 1);
     await row('too-many', other, t + 600).run();
     assert.deepEqual(await inspect(), {});
+    assert.deepEqual((await current.inbox()).messages, []);
     await reader.ack(['older']);
     assert.equal((await inspect()).other.id, 'newer');
     await db.prepare('UPDATE messages SET created_at=? WHERE id=?').bind(t - 1, 'newer:' + home.home_id).run();
@@ -528,4 +544,90 @@ test('an authenticated inbox read can select one other sender from a bounded com
   } finally {
     await e.mf.dispose();
   }
+});
+
+test('a batch is home-only, ordered across blocked rows and bounded by sender, count and encrypted bytes', async () => {
+  const e = await setupRelay();
+  try {
+    const alice = await e.person('alice', ['grok']), bob = await e.person('bob', ['claude']);
+    const healthy = await e.person('carol', ['claude']), next = await e.person('david', ['claude']);
+    const home = alice.home.st, t = Math.floor(Date.now() / 1000), db = e.db;
+    const read = (token, batch = true) => e.api('/v2/inbox', {other_sender: true, batch, to_home: home.home_id}, token);
+    const inspect = async () => (await read(home.home_token)).json();
+    const seal = (sender, text) => JSON.stringify(A.seal(sender.device,
+      {handle: sender.handle, home: sender.home_id, agent: sender.agents[0]},
+      {handle: 'alice', agent: 'grok'}, home.device.box_pub, {text}));
+    const row = (person, id, exp = t + 3600, ack = 0) => {
+      const from = person.home.st;
+      return db.prepare('INSERT INTO messages(id,from_handle,from_home,to_handle,to_agent,to_home,envelope,created_at,expires_at,acked) VALUES(?,?,?,?,?,?,?,?,?,?)')
+        .bind(id + ':' + home.home_id, from.handle, from.home_id, 'alice', 'grok', home.home_id, seal(from, id), t, exp, ack);
+    };
+    const front = Array.from({length: 100}, (_, i) => row(i % 2 ? bob : alice, 'p' + i));
+    const tail = Array.from({length: 21}, (_, i) => row(healthy, 'c' + i));
+    tail.splice(2, 0, row(bob, 'interleaved'));
+    const rows = [...front, row(healthy, 'expired', t - 1), row(healthy, 'acked', t + 3600, 1), ...tail];
+    for (let i = 0; i < rows.length; i += 12) await db.batch(rows.slice(i, i + 12));
+    assert.equal((await read(null)).status, 401);
+    assert.equal((await read(alice.token)).status, 401);
+    assert.deepEqual(await (await read(bob.home.st.home_token)).json(), {});
+    assert.deepEqual(await (await read(home.home_token, false)).json(), {});
+    const primary = await (await e.api('/v2/inbox', null, home.home_token)).json();
+    assert.equal(primary.can_read_batch, true);
+    assert.equal(primary.can_read_other, undefined);
+    const ids = primary.messages.map(m => m.id), burst = Array.from({length: 21}, (_, i) => 'c' + i);
+    const snapshot = await inspect();
+    assert.deepEqual(snapshot.ids, [...ids, ...burst.toSpliced(2, 0, 'interleaved')]);
+    assert.deepEqual(snapshot.others.map(m => m.id), burst.slice(0, 20));
+    const reader = new Home({relay: e.relay, state: home, fetchImpl: async (url, opts) =>
+      /identity\/(alice|bob)$/.test(url) ? Response.json({}, {status: 503}) : e.f(url, opts)});
+    const opened = await reader.inbox();
+    assert.deepEqual(opened.messages.map(m => m.body.text), burst.slice(0, 20));
+    assert.deepEqual(opened.deferred, [...ids, 'interleaved', 'c20']);
+    const change = (id, sender, text) => db.prepare('UPDATE messages SET from_handle=?,from_home=?,envelope=? WHERE id=?')
+      .bind(sender.handle, sender.home_id, seal(sender, text), id + ':' + home.home_id).run();
+    await change('c3', next.home.st, 'later sender');
+    assert.deepEqual((await inspect()).others.map(m => m.id), burst.slice(0, 3));
+    const large = 'x'.repeat(50000);
+    await change('c1', healthy.home.st, large);
+    assert.deepEqual((await inspect()).others.map(m => m.id), ['c0']);
+    await reader.ack(['c0']);
+    assert.deepEqual((await reader.inbox()).messages.map(m => m.body.text), [large]);
+    await change('c1', healthy.home.st, 'c1');
+    await change('c3', healthy.home.st, 'c3');
+    await row(healthy, 'c21').run();
+    const twenty = await reader.inbox();
+    assert.deepEqual(twenty.messages.map(m => m.id), burst.slice(1));
+    await reader.ack(twenty.messages.map(m => m.id));
+    const one = await reader.inbox();
+    assert.deepEqual(one.messages.map(m => m.id), ['c21']);
+    assert.deepEqual(one.deferred, [...ids, 'interleaved']);
+    assert.equal((await db.prepare("SELECT COUNT(*) n FROM messages WHERE acked=0 AND envelope<>''").first()).n, 103);
+    // A bad later row must not suppress an older verified receipt. Keep the
+    // bad row and everything behind it sealed, including an empty external ID.
+    await row(healthy, 'c22').run();
+    await row(healthy, 'c23').run();
+    const sender = healthy.home.st, valid = seal(sender, 'c22');
+    let stored = 'c22:' + home.home_id;
+    for (const [envelope, from = sender.home_id, agent = 'grok', id = 'c22'] of [
+      ['{}'], ['{"ct":""}'], ['null'], ['{'], [valid, ''], [valid, sender.home_id, ''],
+      [valid, sender.home_id, 'grok', '']
+    ]) {
+      const key = id + ':' + home.home_id;
+      await db.prepare('UPDATE messages SET id=?,envelope=?,from_home=?,to_agent=? WHERE id=?')
+        .bind(key, envelope, from, agent, stored).run();
+      stored = key;
+      const box = await reader.inbox();
+      assert.deepEqual(box.messages.map(m => m.body.text), ['c21']);
+      assert.deepEqual(box.rejected, []);
+      assert.deepEqual(box.deferred, [...ids, 'interleaved', id, 'c23']);
+    }
+    await reader.ack(['c21']);
+    assert.deepEqual(await inspect(), {});
+    assert.equal((await db.prepare("SELECT COUNT(*) n FROM messages WHERE acked=0 AND envelope<>''").first()).n, 104);
+    await db.prepare('UPDATE messages SET id=? WHERE id=?').bind('c22:' + home.home_id, stored).run();
+    assert.deepEqual((await reader.inbox()).messages.map(m => m.body.text), ['c22', 'c23']);
+    await change('p0', next.home.st, 'third blocked sender');
+    assert.deepEqual(await inspect(), {});
+    assert.equal((await (await e.api('/v2/inbox', null, home.home_token)).json()).can_read_batch, undefined);
+  } finally { await e.mf.dispose(); }
 });
