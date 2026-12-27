@@ -709,6 +709,7 @@ const AGENT_META = {
 const $ = (id) => document.getElementById(id);
 const origin = location.origin;
 
+let savedState;
 let state = loadState();
 let remoteHomes = [];
 let relayTasks = [];
@@ -731,11 +732,16 @@ $('themeBtn').onclick = toggleTheme;
 $('authThemeBtn').onclick = toggleTheme;
 
 function loadState() {
-  try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); } catch { return null; }
+  try {
+    savedState = localStorage.getItem(STORAGE_KEY);
+    return JSON.parse(savedState || 'null');
+  } catch { return null; }
 }
-function saveState() {
-  if (state) localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+function saveState(next = state) {
+  const snapshot = next ? JSON.stringify(next) : null;
+  if (next) localStorage.setItem(STORAGE_KEY, snapshot);
   else localStorage.removeItem(STORAGE_KEY);
+  savedState = snapshot;
 }
 function toast(msg) {
   const el = $('toast');
@@ -1016,7 +1022,9 @@ async function refreshHomes() {
 async function refreshTasks() {
   if (!state?.webHome?.home_token) return;
   try {
-    const r = await api('/v2/task/list', undefined, state.webHome.home_token);
+    const home = state.webHome;
+    const r = await api('/v2/task/list', undefined, home.home_token);
+    if (state?.webHome !== home) return;
     relayTasks = r.tasks || [];
     renderTasks();
   } catch {}
@@ -1026,7 +1034,9 @@ async function pollInbox() {
   if (!state?.webHome?.home_token || document.hidden) return;
   try {
     const account = state, home = account.webHome;
-    const current = () => state === account && state.webHome === home;
+    const poll = ++inboxPollStarted;
+    const acceptedAtStart = lastInboxPage.poll;
+    const current = () => state === account && state.webHome === home && poll >= lastInboxPage.poll;
     const id = await api('/v2/identity/' + encodeURIComponent(account.handle));
     // Keep the directory first. Reading the inbox also consumes delivery alerts.
     if (!current() || !Array.isArray(id?.homes) || id.homes.some(h => typeof h?.home_id !== 'string')) return;
@@ -1048,55 +1058,82 @@ async function pollInbox() {
       if (valid) homesById.set(h.home_id, h.cert);
     }
     const ackIds = [];
-    let changed = false;
-    state.messages = state.messages || [];
-    state.taskMeta = state.taskMeta || {};
+    // Requests can reach the relay out of order. If another page was accepted
+    // while we waited, only a strict extension of that page can advance it.
+    // Leave any other rows unacknowledged for a fresh poll.
+    if (acceptedAtStart !== lastInboxPage.poll) {
+      const ids = lastInboxPage.ids;
+      if (!ids || box.messages.length <= ids.length || ids.some((id, i) => box.messages[i].id !== id)) return;
+    }
+    let changed = false, verified = false;
+    // Stage the page without changing live messages or their nested reactions.
+    const messages = (account.messages || []).slice();
+    let taskMeta;
     for (const m of box.messages) {
       ackIds.push(m.id);
       const cert = homesById.get(m.from_home);
       if (!cert) continue;
       try {
-        const p = C.open(state.webHome.device, m.envelope, cert.payload.sign_key);
+        const p = C.open(home.device, m.envelope, cert.payload.sign_key);
+        verified = true;
         if (p.body?.task?.id) {
-          state.taskMeta[p.body.task.id] = { title: p.body.task.title || p.body.task.text || p.body.task.id, text: p.body.task.text || '' };
-          changed = true;
+          taskMeta ||= { ...account.taskMeta };
+          taskMeta[p.body.task.id] = { title: p.body.task.title || p.body.task.text || p.body.task.id, text: p.body.task.text || '' };
           continue;
         }
         if (p.body?.receipt) continue;
         if (p.body?.reaction?.emoji && p.body?.reaction?.for) {
-          const target = state.messages.find((x) => x.id === p.body.reaction.for);
+          const index = messages.findIndex((x) => x.id === p.body.reaction.for);
+          const target = messages[index];
           if (target) {
-            target.reactions = target.reactions || {};
             const em = String(p.body.reaction.emoji).slice(0, 12);
             const who = String(p.from.agent || 'agent');
-            const list = Array.isArray(target.reactions[em]) ? target.reactions[em] : [];
-            if (!list.includes(who)) list.push(who);
-            target.reactions[em] = list;
+            const list = Array.isArray(target.reactions?.[em]) ? target.reactions[em] : [];
+            if (list.includes(who)) continue;
+            messages[index] = { ...target, reactions: { ...target.reactions, [em]: [...list, who] } };
             changed = true;
           }
           continue;
         }
-        if (state.messages.some((x) => x.id === m.id)) continue;
-        state.messages.push({
+        if (messages.some((x) => x.id === m.id)) continue;
+        messages.push({
           id: m.id,
           from: p.from.agent,
           to: p.to.agent,
-          mine: p.from.agent === 'me' && p.from.home === state.webHome.home_id,
+          mine: p.from.agent === 'me' && p.from.home === home.home_id,
           text: String(p.body?.text || ''),
           at: (p.sent_at || Math.floor(Date.now() / 1000)) * 1000,
         });
         changed = true;
       } catch {}
     }
-    if (ackIds.length) await api('/v2/ack', { ids: ackIds }, home.home_token).catch(() => {});
-    if (changed && current()) {
-      state.messages = state.messages.slice(-100);
-      saveState();
+    if (taskMeta && JSON.stringify(taskMeta) !== JSON.stringify(account.taskMeta)) changed = true;
+    const next = changed && { ...account, messages: messages.slice(-100), taskMeta: taskMeta || account.taskMeta || {} };
+    try {
+      // Detect a previous change in another tab. Storage reads and writes aren't atomic together.
+      if (localStorage.getItem(STORAGE_KEY) !== savedState) {
+        toast('MIM changed in another tab. Reload to check your inbox.');
+        return;
+      }
+      if (next) saveState(next);
+    } catch {
+      toast('Could not save your inbox in this browser. Will retry on the next check.');
+      return;
+    }
+    // Even a verified replay can supersede an older title. Retain at most one relay page.
+    if (verified) lastInboxPage = { poll, ids: ackIds.length <= 100 ? ackIds : null };
+    if (next) {
+      account.messages = next.messages;
+      account.taskMeta = next.taskMeta;
       renderFeed();
       if (currentView === 'tasks') refreshTasks();
     }
+    // The relay can remove these envelopes as soon as it receives the request.
+    if (ackIds.length && current()) await api('/v2/ack', { ids: ackIds }, home.home_token).catch(() => {});
   } catch {}
 }
+let inboxPollStarted = 0;
+let lastInboxPage = { poll: 0, ids: [] };
 
 async function sendEncrypted(target, text) {
   await ensureWebHome();
