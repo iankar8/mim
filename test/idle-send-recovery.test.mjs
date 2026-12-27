@@ -363,7 +363,118 @@ for(const meta of ['idle job','task without meta'])
     const r=await runNow(f);
     assert.equal(r.status,200);assert.deepEqual(r.body,OK);ranNow(f);
     const got=await settle(f);
-    assert.equal(got.length,1);assert.match(got[0].id,/^m_/,'a fresh message id');
+    // The id is saved before the send (so a retry could reuse it) and is the task's content id.
+    assert.equal(got.length,1);assert.equal(got[0].id,f.job().send_id,'the saved id');assert.match(got[0].id,/^it_/);
     assert.deepEqual(got[0].body.task,{id:'job',title:meta==='idle job'?'Idle job':'Task',text:meta==='idle job'?'local fixture':'Task'});
     assert.equal(f.attempts.length,1);assert.equal(f.events('task_run_now').length,1);
   });
+
+// A Run now that the relay did not confirm. The task stays not dispatched, keeps its id and is
+// offered again in Tasks with the error; the idle queue does not resend a send the user asked for.
+const listed=async f=>(await f.api('task/list',{})).tasks.find(x=>x.id==='job');
+// Snapshot right after a failed click; checkFailed can run later, so a test can first check deliveries.
+const failedClick=async(f,r)=>({r,j:f.job(),row:await listed(f)});
+const checkFailed=({r,j,row})=>{
+  assert.ok(r.status>=500,'the click reports the failure');
+  assert.notEqual(j.dispatched,true,'not marked dispatched');
+  assert.equal(row.defer,'idle','Tasks still shows Run now');assert.equal(row.idle_send,'failed');assert.ok(row.last_error);
+  assert.equal(j.manual_failed,true);assert.ok(j.last_error);assert.equal(j.sending,false);assert.ok(j.send_id,'the id is kept');
+  assert.match(r.body.error,/not be retried automatically/);
+};
+const failedRunNow=async(f,r)=>checkFailed(await failedClick(f,r));
+
+for(const fault of ['503','drop-before'])
+  test(`a Run now that fails (${fault==='503'?'503':'dropped before commit'}) after a refused idle send stays runnable, idle ticks leave it, a later Run now delivers once`,async t=>{
+    const f=await fixture(t);
+    f.faults.push('503',fault);
+    await f.step();
+    assert.equal(f.attempts.length,1,'the refused idle send');
+    await failedRunNow(f,await runNow(f));
+    for(let i=0;i<12;i++)await f.step();
+    assert.equal(f.attempts.length,2,'idle ticks do not resend a manual send');
+    assert.equal(f.events('idle_task_send_failed').length,1);
+    assert.equal((await listed(f)).defer,'idle','still runnable after the ticks');
+    const r=await runNow(f);
+    assert.equal(r.status,200);assert.deepEqual(r.body,OK);ranNow(f);assert.equal(f.job().manual_failed,undefined);
+    assert.equal((await settle(f)).length,1,'delivered once');
+    assert.equal(ids(f).size,1,'every attempt used one id');
+    assert.equal((await listed(f)).defer,undefined,'Run now is gone once it was confirmed');
+  });
+
+for(const {auto,acked} of [{auto:true,acked:true},{auto:false,acked:false}])
+  test(`a Run now whose reply is lost, then a second click, delivers once (${auto?'after a refused idle send, ':''}receiver ${acked?'already acked':'not drained yet'})`,async t=>{
+    const f=await fixture(t);
+    if(auto){f.faults.push('503');await f.step();}else f.write('idle-s','0');
+    f.faults.push('drop-after');
+    const lost=await failedClick(f,await runNow(f));
+    assert.equal(f.delivered().length,1,'the relay committed the first click');
+    if(acked)assert.equal(f.drain().length,1,'the receiver took and acked it');
+    const r=await runNow(f);
+    assert.equal(r.status,200);assert.deepEqual(r.body,OK);
+    assert.equal((await settle(f)).length,1,'the recipient got one message');
+    assert.equal(ids(f).size,1,'the second click reused the id');
+    checkFailed(lost);ranNow(f);
+  });
+
+test('a Run now cut off by a crash is offered again and resent under its id',async t=>{
+  const f=await fixture(t);
+  f.write('idle-s','0');
+  f.faults.push('commit-hang');
+  const first=runNow(f).catch(()=>null);
+  await f.until(()=>f.held()===1,'Run now in flight');
+  await f.kill('SIGKILL');await first;
+  await f.start();
+  assert.notEqual(f.job().dispatched,true,'not confirmed');
+  assert.equal((await listed(f)).defer,'idle','Tasks offers Run now again');
+  const r=await runNow(f);
+  assert.equal(r.status,200);assert.deepEqual(r.body,OK);ranNow(f);
+  assert.equal((await settle(f)).length,1,'the recipient got one message');assert.equal(ids(f).size,1);
+});
+
+test('a confirmed Run now, then deliberate repeats, are new runs; a lost repeat is retried under its own id',async t=>{
+  const f=await fixture(t);
+  f.write('idle-s','0');
+  for(let n=1;n<=2;n++){
+    const r=await runNow(f);
+    assert.equal(r.status,200);assert.deepEqual(r.body,OK);ranNow(f);
+    assert.equal((await settle(f)).length,n,'each confirmed repeat is a new message');
+  }
+  assert.equal(ids(f).size,2,'two runs, two ids');
+  f.faults.push('drop-after');
+  const lost=await failedClick(f,await runNow(f));
+  const r=await runNow(f);
+  assert.equal(r.status,200);
+  assert.equal((await settle(f)).length,3,'the lost repeat arrives once');
+  assert.equal(ids(f).size,3);
+  checkFailed(lost);ranNow(f);
+});
+
+test('a task edited after a failed Run now sends only the new content, once',async t=>{
+  const f=await fixture(t);
+  f.write('idle-s','0');
+  f.faults.push('503');
+  const refused=await failedClick(f,await runNow(f));
+  f.write('task-meta.json',JSON.stringify({job:{...f.job(),text:'edited text'}}));
+  f.faults.push('drop-after');
+  const lost=await failedClick(f,await runNow(f));
+  const r=await runNow(f);
+  assert.equal(r.status,200);
+  const got=await settle(f);
+  assert.equal(got.length,1,'one message');assert.equal(got[0].body.task.text,'edited text');
+  checkFailed(refused);checkFailed(lost);ranNow(f);
+  assert.notEqual(lost.j.send_id,refused.j.send_id,'new content, new id');
+});
+
+test('a list refresh while a Run now is in flight hides Run now, and a second click is refused',async t=>{
+  const f=await fixture(t);
+  f.write('idle-s','0');
+  f.faults.push('hang');
+  const first=runNow(f);
+  await f.until(()=>f.held()===1,'first click in flight');
+  assert.equal((await listed(f)).defer,undefined,'no Run now while it is being sent');
+  const second=await runNow(f);
+  assert.equal(second.status,409);
+  f.release();
+  assert.equal((await first).status,200);
+  assert.equal((await settle(f)).length,1);assert.equal(f.attempts.length,1);
+});
