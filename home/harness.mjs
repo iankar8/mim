@@ -200,18 +200,26 @@ export async function isGitRepo(dirPath) {
   return r.ok && r.stdout === 'true';
 }
 
-export async function createShadowWorktree(repoDir, runId) {
+// `from` ({ baseBranch, commit }) pins the worktree to an earlier attempt's base.
+// Without it the worktree starts at the checkout's current HEAD commit.
+export async function createShadowWorktree(repoDir, runId, from = null) {
   if (!(await isGitRepo(repoDir))) return { ok: false, reason: 'not_git_repo' };
   await ensureMimExcluded(repoDir);
   const wtBase = path.join(repoDir, '.mim', 'worktrees');
   await fsp.mkdir(wtBase, { recursive: true });
   const wtDir = path.join(wtBase, runId);
   const branch = `mim/${runId}`;
-  const baseBranchRes = await execAsync('git', ['-C', repoDir, 'rev-parse', '--abbrev-ref', 'HEAD']);
-  const baseBranch = baseBranchRes.ok && baseBranchRes.stdout && baseBranchRes.stdout !== 'HEAD' ? baseBranchRes.stdout : 'main';
-  const add = await execAsync('git', ['-C', repoDir, 'worktree', 'add', '-b', branch, wtDir, 'HEAD']);
+  let baseBranch = from?.baseBranch;
+  let baseCommit = from?.commit;
+  if (!from) {
+    const baseBranchRes = await execAsync('git', ['-C', repoDir, 'rev-parse', '--abbrev-ref', 'HEAD']);
+    baseBranch = baseBranchRes.ok && baseBranchRes.stdout && baseBranchRes.stdout !== 'HEAD' ? baseBranchRes.stdout : 'main';
+    const head = await execAsync('git', ['-C', repoDir, 'rev-parse', '--verify', '-q', 'HEAD^{commit}']);
+    baseCommit = head.ok && head.stdout ? head.stdout : undefined;
+  }
+  const add = await execAsync('git', ['-C', repoDir, 'worktree', 'add', '-b', branch, wtDir, baseCommit || 'HEAD']);
   if (!add.ok) return { ok: false, reason: add.stderr || add.error || 'worktree_add_failed' };
-  return { ok: true, repoDir, worktreeDir: wtDir, branch, baseBranch };
+  return { ok: true, repoDir, worktreeDir: wtDir, branch, baseBranch, baseCommit };
 }
 
 export async function preflightRebaseCheck(repoDir, worktreeDir, branch, baseBranch = 'main') {
@@ -896,10 +904,14 @@ export function createHarness({
           wt = prev;
         } else {
           claim.wt = null;
-          const made = await createShadowWorktree(run.cwd, gen ? `${run.id}-a${gen}` : run.id);
+          // Every attempt starts from the first attempt's branch and commit, not from
+          // whatever the checkout has switched to since, so Apply after a pivot never
+          // brings in commits that Preview didn't show.
+          const made = await createShadowWorktree(run.cwd, gen ? `${run.id}-a${gen}` : run.id, run.attempt_base);
           if (made.ok) {
             wt = { ...made, gen };
             claim.wt = wt;
+            if (!run.attempt_base && made.baseCommit) run.attempt_base = { baseBranch: made.baseBranch, commit: made.baseCommit };
           }
           if (superseded() || run.status === 'CANCELLED') return summarizeRun(run);
           // Isolation was requested: never fall back to the user's own checkout.
@@ -1011,8 +1023,8 @@ export function createHarness({
       const preflight = run.worktree
         ? await preflightRebaseCheck(run.worktree.repoDir, run.worktree.worktreeDir, run.worktree.branch, run.worktree.baseBranch)
         : { clean: true, rebased: false, files: [], diffStat: '', patchPreview: '' };
-      if (superseded() || run.status === 'CANCELLED') return summarizeRun(run);
 
+      if (superseded() || run.status === 'CANCELLED') return summarizeRun(run);
       const summaryNote =
         run.silent_loops > 0
           ? `${run.reviewer} caught ${run.silent_loops} issue(s), ${run.builder} fixed cleanly${preflight.clean ? ', pre-flight rebase clean' : ''}.`
@@ -1096,7 +1108,7 @@ export function createHarness({
 
     if (verdict.kind === 'major_pivot') {
       // Re-plan in the background so a cancel can still reach this run while the
-      // new worker runs. Go, Apply and Steer wait only for the new plan.
+      // new worker runs. Go and Steer wait only for the new plan; Apply is refused until then.
       run.status = 'PLANNING';
       run.gen = (run.gen || 0) + 1;
       const gen = run.gen;
@@ -1151,11 +1163,13 @@ export function createHarness({
   async function apply(runId) {
     const run = runs.get(runId);
     if (!run) throw new Error(`Run not found: ${runId}`);
-    // Like Go: wait for a pending pivot's plan. Never apply while the current attempt's
-    // worker runs (original or post-pivot): that would commit unfinished files and
-    // remove the worktree it is using. Declining changes nothing.
-    if (pivotPlans.has(runId)) await waitForPivot(runId);
-    if (attemptBusy(run)) throw new Error('Run is still in progress.');
+    // Never apply while a pivot's new plan is being prepared (that would close the
+    // restarted run with nothing applied) or while the current attempt's worker runs
+    // (original or post-pivot): that would commit unfinished files and remove the
+    // worktree it is using. Declining changes nothing, and it never waits.
+    if (pivotPlans.has(runId) || run.status === 'PLANNING' || attemptBusy(run)) {
+      throw new Error('Run is still in progress.');
+    }
     // This attempt never got its isolated worktree, so there is nothing to apply.
     if (run.status === 'FAILED' && !run.worktree && run.worktree_failed_gen === (run.gen || 0)) {
       return { ok: false, error: run.error || 'Could not create an isolated worktree; nothing to apply.', run: summarizeRun(run) };

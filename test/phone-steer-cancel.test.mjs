@@ -249,21 +249,23 @@ test('a go sent right after a pivot waits for the new plan', T, async () => {
   }
 });
 
-test('an apply sent right after a pivot waits for the new plan', T, async () => {
+test('an apply sent while a pivot re-plans is refused at once and the new plan stays open', T, async () => {
   const { h, id, planner, steering } = await heldPivot();
+  let applying;
   try {
-    const applying = h.harness.apply(id);
-    assert.equal(await within(applying, 40), 'pending');
+    applying = h.harness.apply(id).then(() => 'applied', (e) => e.message);
+    assert.equal(await Promise.race([applying, delay(40).then(() => 'pending')]), 'Run is still in progress.');
+    assert.equal(h.status(id), 'PLANNING');
+    const cards = () => h.events.filter((e) => e.type === 'run.plan_card').length;
+    const before = cards();
     planner.open();
-    const applied = await applying;
-    assert.equal(applied.run.status, 'DONE');
-    const planCard = h.events.findLastIndex((e) => e.type === 'run.plan_card');
-    const done = h.events.findIndex((e) => e.applied);
-    assert.ok(planCard >= 0 && planCard < done, 'apply landed before the new plan');
     await (await steering).ready;
-    assert.equal(h.status(id), 'DONE');
+    assert.equal(h.status(id), 'AWAITING_GO', 'the restarted run was closed before its new plan');
+    assert.equal(cards(), before + 1, 'no new Plan Card');
+    assert.ok(!h.events.some((e) => e.applied), 'apply closed the restarted run');
   } finally {
     planner.open();
+    await applying; // a waiting Apply must settle before its files are removed
     await h.cleanup();
   }
 });
@@ -275,9 +277,12 @@ test('an apply after a direct pivot is refused once the new worker starts', T, a
     const steering = h.harness.steer(id, 'start over');
     assert.equal(await within(steering, 300), 'settled', 'steer waited for the new worker');
     const ack = await steering;
+    // Refused while the new plan is prepared, and again once its worker runs.
+    await assert.rejects(h.harness.apply(id), /still in progress/);
+    assert.notEqual(h.status(id), 'DONE');
+    await waitUntil(() => h.workers.length === 2);
     await assert.rejects(h.harness.apply(id), /still in progress/);
     assert.equal(h.status(id), 'RUNNING');
-    await waitUntil(() => h.workers.length === 2);
     h.workers[1].open();
     await ack.ready;
     assert.equal(h.status(id), 'NEEDS_ME');

@@ -40,7 +40,8 @@ async function waitUntil(f, ms = 8000) {
 
 const exists = (p) => fsp.access(p).then(() => true, () => false);
 
-async function setup({ commit = true, worktreeMode } = {}) {
+// `jev` answers the planner/classifier by question key; without it the offline heuristics run.
+async function setup({ commit = true, worktreeMode, jev = null } = {}) {
   const folder = await fsp.realpath(await fsp.mkdtemp(path.join(os.tmpdir(), 'mim-pivot-wt-')));
   const repo = path.join(folder, 'repository');
   const git = (...args) =>
@@ -64,9 +65,11 @@ async function setup({ commit = true, worktreeMode } = {}) {
     adapters: { claude: {} },
     skillDirs: [],
     isOnAcPower: async () => false,
-    getSecret: () => null,
-    fetchImpl: async () => {
-      throw new Error('No network');
+    getSecret: (k) => (jev && k === 'typesafe_api_key' ? 'test-key' : null),
+    fetchImpl: async (_url, init) => {
+      if (!jev) throw new Error('No network');
+      const answers = await jev(Object.keys(JSON.parse(init.body).questions || {}));
+      return { ok: true, status: 200, json: async () => ({ answers }) };
     },
     onEvent: (ev) => events.push(ev),
     executeWorker: async (_id, packet) => {
@@ -271,6 +274,93 @@ test('a first attempt whose worktree cannot be created fails visibly', T, async 
     assert.match(run.error || '', /^Could not create an isolated worktree: /);
     assert.equal(h.workers.length, 0, 'a worker ran without isolation');
     assert.deepEqual(h.git('status', '--porcelain'), '');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('an apply sent while a pivot re-plans a Plan Card run is refused and commits nothing', T, async () => {
+  const planner = gate();
+  const flags = { hold: false, waiting: false };
+  const h = await setup({
+    jev: async (keys) => {
+      if (keys.includes('kind')) return { kind: { choice: 'major_pivot' } };
+      if (keys.includes('mutates_or_multistep')) {
+        if (flags.hold) {
+          flags.waiting = true;
+          await planner.promise;
+        }
+        return { mutates_or_multistep: { noul: 0.9 } };
+      }
+      return {};
+    },
+  });
+  let applying;
+  try {
+    h.ctl.hold = false;
+    const ack = h.harness.dispatch({ goal: 'Implement one file', projectSlug: 'check', worker: 'claude' });
+    await ack.ready;
+    const id = ack.run_id;
+    const status = () => h.harness.getRun(id).status;
+    assert.equal(status(), 'AWAITING_GO');
+    await h.harness.go(id, { review: 'off' });
+    assert.equal(status(), 'NEEDS_ME');
+    const head = h.git('rev-parse', 'HEAD');
+
+    flags.hold = true;
+    const steering = h.harness.steer(id, 'start over');
+    await waitUntil(() => flags.waiting);
+    applying = h.harness.apply(id).then((r) => `ok:${r.ok} ${r.run.status}`, (e) => e.message);
+    assert.equal(await Promise.race([applying, delay(200).then(() => 'pending')]), 'Run is still in progress.');
+    assert.equal(status(), 'PLANNING');
+
+    planner.open();
+    const pivot = await steering;
+    await pivot.ready;
+    assert.equal(status(), 'AWAITING_GO', 'the restarted run was closed before its new plan');
+    assert.equal(h.workers.length, 1);
+    assert.equal(h.git('rev-parse', 'HEAD'), head, 'apply committed something');
+    assert.deepEqual(h.checkout(), clean);
+  } finally {
+    planner.open();
+    await applying; // a waiting Apply must settle before its files are removed
+    await h.cleanup();
+  }
+});
+
+test('a pivot made on another branch keeps the first base, so Apply brings in nothing unpreviewed', T, async () => {
+  const h = await setup();
+  try {
+    h.ctl.hold = false;
+    const ack = h.harness.dispatch({ goal: 'Implement one file', projectSlug: 'check', forcePlanCard: false, worker: 'claude', source: 'mac' });
+    await ack.ready;
+    const id = ack.run_id;
+    const status = () => h.harness.getRun(id).status;
+    assert.equal(status(), 'NEEDS_ME');
+    const base = h.git('rev-parse', 'main');
+    const filesOn = (ref) => h.git('ls-tree', '-r', '--name-only', ref).split('\n').filter(Boolean).sort();
+
+    // The user switches to a branch with its own commit and says "start over" there.
+    h.git('checkout', '-q', '-b', 'feature');
+    await fsp.writeFile(path.join(h.repo, 'feature.txt'), 'feature\n');
+    h.git('add', 'feature.txt');
+    h.git('commit', '-qm', 'feature work');
+    const pivot = await h.harness.steer(id, 'start over');
+    assert.equal(pivot.kind, 'major_pivot');
+    await pivot.ready;
+    await waitUntil(() => ['NEEDS_ME', 'FAILED'].includes(status()));
+    assert.equal(status(), 'NEEDS_ME');
+    assert.deepEqual(h.harness.getPreview(id).preview.files.map((f) => f.file), ['replacement.txt']);
+
+    // Back on main, Apply lands only what Preview showed.
+    h.git('checkout', '-q', 'main');
+    const applied = await h.harness.apply(id);
+    assert.equal(applied.ok, true);
+    assert.deepEqual(filesOn('main'), ['replacement.txt', 'seed.txt'], 'main picked up commits Preview never showed');
+    assert.equal(h.git('rev-parse', 'main~1'), base);
+    assert.deepEqual(filesOn('feature'), ['feature.txt', 'seed.txt']);
+    assert.deepEqual(h.checkout(), { dirty: [], files: ['replacement.txt', 'seed.txt'] });
+    assert.deepEqual(h.worktrees(), ['.']);
   } finally {
     await h.cleanup();
   }
