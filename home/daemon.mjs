@@ -231,23 +231,26 @@ function refreshOwnerTasks(){
 // Only verified owner tasks enter a run. Keep duplicate deliveries busy
 // until the atomic save finishes. All runs in a poll share the list read.
 const ownerTasks=[];
-let ownerSaveFailed=false;
+const ownerTitleError='Could not save owner task titles';
+let ownerFailure=null,titleWake=null;
 function flushOwnerTasks(){
   if(!ownerTasks.length)return;
   const batch=ownerTasks.splice(0);
+  let reading=true;
   try{
     let titles;
     try{titles=JSON.parse(readFileSync(P('task-titles.json'),'utf8'));}
     catch(e){if(e.code!=='ENOENT')throw e;titles={};}
     if(!titles||typeof titles!=='object'||Array.isArray(titles))throw new Error('invalid titles');
+    reading=false;
     for(const {id,title} of batch)titles[id]=title;
     save('task-titles.json',titles);
   }catch{
     // Leave the whole batch on the relay. Never replace an unreadable file.
     // An earlier edit must not replay over a newer edit in this page.
-    ownerSaveFailed=true;
-    queueMicrotask(()=>{ownerSaveFailed=false;});
-    status.last_error='Could not save owner task titles';
+    ownerFailure=reading?'read':'write';
+    queueMicrotask(()=>{ownerFailure=null;});
+    status.last_error||=ownerTitleError;
     return;
   }finally{
     for(const {m} of batch)busy.delete(m.id);
@@ -258,7 +261,24 @@ function flushOwnerTasks(){
     done(m);
   }
 }
-function ownerPageDispatcher(remaining){
+function recoverOwnerWake(){
+  // Only guarded live polls track missed wakes. A short page may have room
+  // for unrelated work even while the title snapshot is still unreadable.
+  if(typeof wakePoll!=='function'||!wakeOwed||!status.connected)return;
+  if(reconnectReadPending||ackWait||pinnedPage)return;
+  const socket=liveWs;
+  // Give a transient file replacement one second to settle. Use the normal
+  // recovery read as the only check, without keeping or replaying the batch.
+  titleWake=setTimeout(()=>{
+    titleWake=null;
+    if(polling||!status.connected||liveWs!==socket||status.last_error!==ownerTitleError)return;
+    if(!reconnectReadPending&&!ackWait&&!pinnedPage)wakePoll(true);
+  },1000);
+  titleWake.unref();
+}
+function ownerPageDispatcher(remaining,normalRead){
+  if(titleWake){clearTimeout(titleWake);titleWake=null;}
+  const shortCleanPage=normalRead&&remaining<100&&!status.last_error;
   // Poll can dispatch directly or through the in-flight guard. Keep the
   // guard's completion promise so a wake can wait for asynchronous actions.
   const dispatch=typeof dispatchInboxMessage==='function'?dispatchInboxMessage:process_;
@@ -266,7 +286,10 @@ function ownerPageDispatcher(remaining){
     const pending=dispatch(m);
     // Count even busy or duplicate rows. Flush before poll checks for errors
     // and before an earlier receipt's queued ACK can run.
-    if(--remaining===0)flushOwnerTasks();
+    if(--remaining===0){
+      flushOwnerTasks();
+      if(shortCleanPage&&ownerFailure==='read'&&status.last_error===ownerTitleError)recoverOwnerWake();
+    }
     return pending;
   };
 }
@@ -376,7 +399,7 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
       log({...meta,outcome:'task_rejected'});
       return done(m);
     }
-    if(ownerSaveFailed)return;
+    if(ownerFailure)return;
     const title=String(t.title||'').slice(0,200);
     // Direct retries outside poll still need to flush.
     if(!ownerTasks.length)queueMicrotask(flushOwnerTasks);
@@ -773,7 +796,8 @@ async function poll(){if(polling)return;polling=true;try{const {messages=[],reje
     if(sec.identity&&sec.account_token)void renew();
   }
   // Wrap both poll entry points. Direct retries still use the outer process_.
-  const dispatchInboxMessage=ownerPageDispatcher(messages.length),process_=dispatchInboxMessage;
+  const normalRead=typeof recovery==='boolean'&&!recovery&&!rejected.length;
+  const dispatchInboxMessage=ownerPageDispatcher(messages.length,normalRead),process_=dispatchInboxMessage;
   for(const al of delivery_alerts){
     if(!al||!al.id||seenDeliveryAlerts.has(al.id))continue;
     seenDeliveryAlerts.add(al.id);capSet(seenDeliveryAlerts,200);
