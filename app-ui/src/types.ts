@@ -379,16 +379,33 @@ export const dur = (ms: number): string => {
   return s < 60 ? `${s} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.round(s / 3600)} h`;
 };
 
-export const clock = (ms: number): string =>
-  new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+const timeOptions = { hour: 'numeric', minute: '2-digit' } as const;
+const dayOptions = { weekday: 'long', month: 'short', day: 'numeric' } as const;
 
-export const dayLabel = (ms: number): string => {
-  const d = new Date(ms);
-  const t = new Date();
-  return d.toDateString() === t.toDateString()
-    ? 'Today'
-    : d.toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' });
-};
+function activityLabels(reuse: boolean) {
+  let time: Intl.DateTimeFormat | undefined;
+  let day: Intl.DateTimeFormat | undefined;
+  return {
+    clock(ms: number): string {
+      const d = new Date(ms);
+      if (!reuse || Number.isNaN(d.getTime())) return d.toLocaleTimeString([], timeOptions);
+      time ??= new Intl.DateTimeFormat([], timeOptions);
+      return time.format(d);
+    },
+    dayLabel(ms: number): string {
+      const d = new Date(ms);
+      if (d.toDateString() === new Date().toDateString()) return 'Today';
+      if (!reuse || Number.isNaN(d.getTime())) return d.toLocaleDateString([], dayOptions);
+      day ??= new Intl.DateTimeFormat([], dayOptions);
+      return day.format(d);
+    },
+  };
+}
+
+// Only share formatters within one render. The next render and standalone
+// calls should always pick up the current locale and time zone.
+export const { clock, dayLabel } = activityLabels(false);
+export const createActivityLabels = () => activityLabels(typeof globalThis.Intl?.DateTimeFormat === 'function');
 
 export const OUTCOME_WORDS: Record<string, string> = {
   answered: 'Answered',

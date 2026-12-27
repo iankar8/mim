@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactElement } from 'react';
 import { Check, ChevronDown, Copy, Pin, Scale, Search, SmilePlus, Terminal, X } from 'lucide-react';
-import { ago, api, apiFailed, clock, dayLabel, dur, friendsOn, TEST_AGENT_RE } from '../types';
+import { ago, api, apiFailed, createActivityLabels, dur, friendsOn, TEST_AGENT_RE } from '../types';
 import type { ChatMsg, Held, RecentSession, St, Suggestion } from '../types';
 import { ag, displayParty, knownAgents, receiptText, signinGuidance } from '../agents';
 import { Mark } from './Mark';
@@ -522,6 +522,7 @@ export function ActivityView({
     else onRefresh();
   }
 
+  const { clock, dayLabel } = createActivityLabels();
   let lastAt = 0;
 
   return (
