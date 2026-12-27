@@ -757,6 +757,8 @@ function serve(){http.createServer(async(req,res)=>{
   }
   if(u.pathname==='/api/status'){
     const meta=getStatusMeta({includeThreadStats:true});
+    // Keep metadata warm for the UI, but skip the full snapshot for MCP reachability checks.
+    if(req.method==='HEAD')return send(200);
     const thread_stats={codex:_codexThreadStats.val};
     const tl=threads?threads.listThreads({agents:knownAgentsForUi(),friends:status.friends}):null;
     const unread_total=tl?.total_unread||0;

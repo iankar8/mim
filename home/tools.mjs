@@ -79,7 +79,7 @@ async function contextHome(a={}){
   try{import('./track.mjs').then(t=>t.track('context_read')).catch(()=>{});}catch{}
   return out;}
 // No local home (on-demand computers like Grok's VM, or the home is stopped): do the same thing in-process with one-shot calls.
-const probe=async()=>{try{const {port,tok}=readApiInfo();const r=await httpFetch(`http://127.0.0.1:${port}/api/status`,{headers:{'x-aim-token':tok},signal:AbortSignal.timeout(2000)});return r.status<500;}catch{return false;}};
+const probe=async()=>{try{const {port,tok}=readApiInfo();const r=await httpFetch(`http://127.0.0.1:${port}/api/status`,{method:'HEAD',headers:{'x-aim-token':tok},signal:AbortSignal.timeout(2000)});return r.status<500;}catch{return false;}};
 // A home that is installed here but not answering is usually mid-restart: wait for it (up to ~25 s) rather than racing it with a one-shot call.
 const homeUp=async()=>{
   const start=performance.now();

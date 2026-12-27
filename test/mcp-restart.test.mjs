@@ -66,6 +66,24 @@ test('a dropped probe quickly picks up a replacement port and token, sending the
   assert.deepEqual(requests.slice(3), [['/api/status', 'new'], ['/api/task/list', 'new']]);
 });
 
+test('a 401 HEAD probe reaches the home and the tool reads the replacement credentials', async t => {
+  const {call, delays, listen, install} = await fixture(t);
+  const requests = [];
+  const next = await listen((req, res) => {
+    requests.push([req.method, req.url, req.headers['x-aim-token']]);
+    res.end('{"tasks":[]}');
+  });
+  const old = await listen((req, res) => {
+    requests.push([req.method, req.url, req.headers['x-aim-token']]);
+    install(next, 'current');
+    res.writeHead(401).end('{"error":"token required"}');
+  });
+  install(old, 'stale');
+  assert.deepEqual(await call('aim_tasks'), {status: 200, tasks: []});
+  assert.deepEqual(requests, [['HEAD', '/api/status', 'stale'], ['POST', '/api/task/list', 'current']]);
+  assert.deepEqual(delays, []);
+});
+
 test('missing homes bypass retries, installed homes keep the full 24 s restart guard', async t => {
   const {call, delays, listen, install} = await fixture(t);
   const context = () => call('aim_context', {include_brain: false});
