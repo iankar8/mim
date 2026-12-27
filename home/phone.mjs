@@ -462,9 +462,16 @@ export function phoneChannel({
             at: Date.now(),
           });
         }
+        // Build at most one index per tick, and only for a long list.
+        // Discard it before yielding: the daemon can mutate this same array.
+        let heldIds;
+        let checks = 0;
         for (const id of Object.keys(session.pushed)) {
           if (!active(session)) return;
-          if (!now.some((h) => h.id === id)) {
+          if (checks++ === 32) heldIds = new Set(now.map((h) => h.id));
+          const present = heldIds ? heldIds.has(id) : now.some((h) => h.id === id);
+          if (!present) {
+            heldIds = undefined;
             delete cfg.pushed[id];
             delete cfg.nonces[id];
             await put({ type: 'cleared', id });
