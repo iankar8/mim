@@ -3,12 +3,14 @@
 // (home-targeted and handle-wide) instead of scanning the table, and return exactly what the old full scan returned:
 // created_at order, ties in insertion (rowid) order, the same 20 rows when a page boundary splits a tie group.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { ensureDeliveryAlertsTable, pullDeliveryAlerts } from '../relay/cloud.mjs';
+import { installAlertIndex } from '../relay/install-alert-index.mjs';
 
-const migration = readFileSync(new URL('../relay/migrations/0001_delivery_alerts_pending.sql', import.meta.url), 'utf8');
+// Capture the actual SQL sent to D1 and mirror its transaction for local tests.
+const statements = installAlertIndex({ prepare: sql => sql, batch: parts => parts });
+const migration = statements.join(';\n') + ';';
 const rollback = 'DROP INDEX IF EXISTS idx_delivery_alerts_pending';
 
 function d1(sq, seen = []) {
@@ -197,4 +199,125 @@ test('a deployment and rollback can split a tied page without losing or reorderi
   assert.equal(seen.some((s) => /CREATE INDEX/i.test(s)), false);
   assert.match(planOf(sq, oldQuery), /SCAN delivery_alerts/);
   assert.deepEqual(sq.prepare(oldQuery).all('h1', 'ann'), []);
+});
+
+// Use a single batch transaction, including for the failure path. The guard
+// must disappear on success and leave the original schema intact on refusal.
+function install(sq, stopAfter) {
+  let batches = 0;
+  installAlertIndex({
+    prepare: sql => sql,
+    batch(parts) {
+      assert.equal(++batches, 1);
+      sq.exec('BEGIN IMMEDIATE');
+      try {
+        for (const [i,sql] of parts.entries()) {
+          sq.exec(sql);
+          if (i + 1 === stopAfter) throw new Error('interrupted');
+        }
+        sq.exec('COMMIT');
+      } catch (e) {
+        sq.exec('ROLLBACK');
+        throw e;
+      }
+    },
+  });
+  assert.equal(batches, 1);
+}
+
+const objects = sq => sq.prepare("SELECT name,sql FROM sqlite_master ORDER BY name").all();
+
+test('every interrupted setup is atomic on fresh and populated stores', (t) => {
+  const sq = new DatabaseSync(':memory:');
+  t.after(() => sq.close());
+  for (const populated of [false,true]) {
+    if (populated) { sq.exec(legacyTable); seed(sq); }
+    const before = objects(sq);
+    for (let n = 1; n <= statements.length; n++) {
+      assert.throws(() => install(sq, n), /interrupted/);
+      assert.deepEqual(objects(sq), before);
+    }
+  }
+  install(sq);
+  assert.equal(objects(sq).some(r => r.name === '_mim_alert_index_guard'), false);
+});
+
+test('bounds include acked rows and UTF-8 bytes, but an installed index can grow', async (t) => {
+  const sq = new DatabaseSync(':memory:');
+  t.after(() => sq.close());
+  sq.exec(legacyTable);
+  const add = sq.prepare("INSERT INTO delivery_alerts(id,handle,to_home,kind,created_at,acked) VALUES(?,?,?,'unacked_slow',100,?)");
+  for (let i=0; i<1023; i++) add.run('acked'+i, 'a', null, 1);
+  add.run('first', 'é'.repeat(512), 'h', 0); // 1,025 bytes across the two columns
+  const absent = objects(sq);
+  assert.throws(() => install(sq), /alert_index_exceeds/);
+  assert.deepEqual(objects(sq), absent);
+  sq.exec("UPDATE delivery_alerts SET to_home=NULL WHERE id='first'");
+  install(sq); // 1,024 rows and 1,024 key bytes
+  add.run('last','ann','h1',0);
+  const present = objects(sq);
+  install(sq);
+  assert.deepEqual(objects(sq), present);
+  sq.exec(rollback);
+  assert.throws(() => install(sq), /alert_index_exceeds/);
+  assert.deepEqual(objects(sq), absent);
+  assert.deepEqual((await pullDeliveryAlerts(d1(sq), 'ann', 'h1')).map(r => r.id), ['last']);
+  assert.deepEqual(objects(sq), absent);
+});
+
+test('refuse the incompatible draft or another index using the same name without changing either', (t) => {
+  const sq = new DatabaseSync(':memory:');
+  t.after(() => sq.close());
+  sq.exec(legacyTable);
+  for (const name of ['idx_delivery_alerts_pull','idx_delivery_alerts_pending']) {
+    sq.exec('CREATE INDEX ' + name + ' ON delivery_alerts(to_home,acked,handle)');
+    const before = objects(sq);
+    assert.throws(() => install(sq), /alert_index_conflict/);
+    assert.deepEqual(objects(sq), before);
+    sq.exec('DROP INDEX ' + name);
+  }
+  // The previous optional SQL used a line break before ON.
+  sq.exec('CREATE INDEX idx_delivery_alerts_pending\n  ON delivery_alerts(to_home, handle) WHERE acked IS 0');
+  const before = objects(sq);
+  install(sq);
+  assert.deepEqual(objects(sq), before);
+});
+
+test('old and new readers can alternate after setup even if the index stays installed', async (t) => {
+  for (const analyze of [false,true]) {
+    const sq = new DatabaseSync(':memory:');
+    t.after(() => sq.close());
+    sq.exec(legacyTable);
+    const add = sq.prepare("INSERT INTO delivery_alerts(id,handle,to_home,kind,created_at) VALUES(?,'ann',?,'unacked_slow',100)");
+    for (let i=0;i<61;i++) add.run('m'+i,i%3 ? 'h1' : null);
+    install(sq);
+    if (analyze) sq.exec('ANALYZE');
+    const delivered = [];
+    for (const old of [false,true,false,true]) {
+      if (old) {
+        const page = sq.prepare(oldQuery).all('h1','ann');
+        for (const {id} of page) {
+          sq.prepare('UPDATE delivery_alerts SET acked=1 WHERE id=?').run(id);
+          delivered.push(id);
+        }
+      } else delivered.push(...(await pullDeliveryAlerts(d1(sq),'ann','h1')).map(r=>r.id));
+    }
+    assert.deepEqual(delivered, Array.from({length:61},(_,i)=>'m'+i));
+  }
+});
+
+test('unsupported table layouts cannot bypass the key bound', (t) => {
+  const sq = new DatabaseSync(':memory:');
+  t.after(() => sq.close());
+  sq.exec(legacyTable + ' WITHOUT ROWID');
+  sq.exec("INSERT INTO delivery_alerts(id,handle,kind,created_at) VALUES(hex(zeroblob(50000)),'ann','slow',100)");
+  const original = objects(sq);
+  assert.throws(() => install(sq), /rowid/i);
+  assert.deepEqual(objects(sq), original);
+  sq.exec('DROP TABLE delivery_alerts');
+  sq.exec(legacyTable.replace('handle TEXT NOT NULL', 'handle TEXT'));
+  sq.exec("INSERT INTO delivery_alerts(id,handle,to_home,kind,created_at) VALUES('a',NULL,hex(zeroblob(50000)),'slow',100)");
+  const nullable = objects(sq);
+  assert.throws(() => install(sq), /alert_index_exceeds/);
+  assert.deepEqual(objects(sq), nullable);
 });
