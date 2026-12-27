@@ -24,6 +24,9 @@ export async function withHome(run, { ackDelay = 0, delay = 0, rows = 100, agent
   const messages = [], calls = [], acked = new Set(), sends = [];
   let child, ws, stderr = '';
   const state = { dir, write, read, calls, acked, sends, drop: false, polls: 0, identities: 0,
+    inviteRequests:0,
+    disconnect() { ws.destroy(); },
+    replyBody(send) { return A.open(sender, send.copies[0].envelope, device.sign_pub).body; },
     enqueue(id, body, agent = 'me') {
       const envelope = A.seal(sender, {handle:'test', agent:'remote', home:'other'},
         {handle:'test', agent}, device.box_pub, body);
@@ -71,7 +74,12 @@ export async function withHome(run, { ackDelay = 0, delay = 0, rows = 100, agent
       body = { messages:messages.filter(m => !acked.has(m.id)).slice(0, 100) };
     } else if (req.url === '/v2/identity/test') {
       state.identities++;
+      if (state.directoryDown) return res.writeHead(503).end('{"error":"directory unavailable"}');
       body = {identity_key:identity.pub, homes:[{home_id:'other', cert}]};
+    } else if (req.url === '/v2/invite/create') {
+      state.inviteRequests++;
+      await state.inviteGate;
+      body = {code:'local-fixture'};
     } else if (req.url === '/v2/ack') {
       const ids = JSON.parse(Buffer.concat(chunks)).ids;
       call = {at:performance.now(), ids, persisted:inspect && JSON.parse(read('handled.json') || '[]')};

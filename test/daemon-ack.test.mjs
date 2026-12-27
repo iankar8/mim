@@ -90,6 +90,49 @@ test('a rejected sender home is still acknowledged separately and never applied'
     await s.until(() => records(s, 'events.jsonl').some(r => r.id === 'bad' && r.outcome === 'rejected'));
   }));
 
+test('HTTPS reconnect verifies a lost ACK again without repeating a pending invite', () =>
+  withHome(async s => {
+    const account = JSON.parse(s.read('secrets/bench.json'));
+    s.write('secrets/bench.json', JSON.stringify({...account, account_token:'fixture'}));
+    const deferred = () => records(s, 'events.jsonl').filter(e =>
+      e.outcome === 'reconnect_verification_deferred' || e.outcome === 'sender_lookup_deferred').length;
+    let release;
+    s.inviteGate = new Promise(resolve => { release = resolve; });
+    try {
+      // One HTTPS socket stays occupied by the non-idempotent action.
+      s.enqueue('invite', {text:'MIM invite'}, 'local');
+      s.receipts(1);
+      s.drop = true;
+      s.start();
+      await s.until(() => s.inviteRequests === 1 && s.calls.length === 1);
+      assert.deepEqual(s.calls[0].ids, ['r0']);
+
+      // Neither the catch-up read nor the next live wake can confirm even
+      // the previously handled receipt while verification is unavailable.
+      s.drop = false;
+      s.directoryDown = true;
+      s.disconnect();
+      await s.until(() => deferred() === 1);
+      s.poll();
+      await s.until(() => deferred() === 2);
+      assert.equal(s.calls.length, 1);
+      assert.equal(s.sends.length, 0);
+
+      s.directoryDown = false;
+      s.enqueue('bad', {receipt:'delivered', for:'m1'}).from_home = 'uncertified';
+      s.poll();
+      await s.until(() => s.acked.has('r0'));
+      assert.deepEqual([...s.acked], ['r0']);
+      assert.equal(s.inviteRequests, 1);
+    } finally { release(); }
+    await s.until(() => s.acked.has('invite'));
+    assert.deepEqual(s.calls.map(c => c.ids), [['r0'], ['r0'], ['invite']]);
+    assert.equal(s.inviteRequests, 1);
+    assert.equal(s.sends.length, 1);
+    assert.equal(s.replyBody(s.sends[0]).in_reply_to, 'invite');
+    assert.equal(records(s).filter(row => row.id === 'm0' && row.patch?.status === 'delivered').length, 1);
+  }, {tls:true, agent:true}));
+
 test('a full page recovers from repeated dropped ACKs without blocking the next page', () =>
   withHome(async s => {
     s.receipts(101);
