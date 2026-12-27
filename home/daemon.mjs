@@ -69,7 +69,7 @@ function setAgent(name,state,extra={}){const {suppressNotice,...cleanExtra}=extr
 let lastSavedSec='';
 function persistHome(){sec.home=home.st;const j=JSON.stringify(sec);if(j===lastSavedSec)return;setSecret(KEY,sec);lastSavedSec=j;}
 const emitNotice=(id,title,body,action=null)=>{const cleanAction=sanitizeNoticeAction(action);status.notices.unshift({id,title,body:String(body).slice(0,140),at:Date.now(),...(cleanAction?{action:cleanAction}:{})});status.notices.length=Math.min(status.notices.length,20);pushEvt('status',{notice:id});};
-const noticeGate=createNoticeGate({emitNotice,getIdleSeconds:getSystemIdleSecondsAsync,quietHours:process.env.AIM_QUIET_HOURS??'22:00-07:30'});
+const noticeGate=createNoticeGate({emitNotice,quietHours:process.env.AIM_QUIET_HOURS??'22:00-07:30'});
 const notice=(id,title,body,action=null,opts={})=>{void noticeGate.notify(id,title,body,action,opts);};
 const quotaWatchdog=createQuotaWatchdog({dir:DIR});
 const gitDirtyScanner=createGitDirtyScanner();
@@ -618,8 +618,16 @@ async function dispatchInboxMessage(m){
   dispatching.add(m.id);
   try{await process_(m);}finally{dispatching.delete(m.id);}
 }
-async function poll(){if(polling)return;polling=true;try{const {messages=[],rejected=[],cert_warning=null,delivery_alerts=[]}=await Promise.race([home.inbox(),new Promise((_,no)=>setTimeout(()=>no(new Error("relay inbox timeout 30s")),30000))]);persistHome();status.last_poll=Date.now();status.last_error=null;
-  for(const r of rejected){
+async function poll({recovery=false}={}){if(polling)return;polling=true;try{const {messages=[],rejected=[],cert_warning=null,delivery_alerts=[]}=await Promise.race([home.inbox(),new Promise((_,no)=>setTimeout(()=>no(new Error("relay inbox timeout 30s")),30000))]);persistHome();status.last_poll=Date.now();status.last_error=null;
+  // The directory can still be offline when the inbox comes back. Home.inbox
+  // reports those failures as rejections. Leave them for a normal read:
+  // acknowledging an unverified row would erase it on the relay.
+  if(recovery&&rejected.length){
+    status.last_error='Some messages could not be verified during reconnect. Retrying on the next poll.';
+    log({outcome:'reconnect_verification_deferred',count:rejected.length});
+  }
+  const confirmed=recovery?[]:rejected;
+  for(const r of confirmed){
     log({id:r.id,outcome:'rejected',error:r.error});
     const errStr=String(r.error||'');
     if(/sender home not verified|identity changed|not verified|bad sender signature/i.test(errStr)){
@@ -627,7 +635,7 @@ async function poll(){if(polling)return;polling=true;try{const {messages=[],reje
       if(/not verified/i.test(errStr)&&sec.identity&&sec.account_token&&Date.now()-lastAutoRenewAt>5*60e3){lastAutoRenewAt=Date.now();void renew();}
     }
   }
-  if(rejected.length)await home.ack(rejected.map(r=>r.id)).catch(()=>{});
+  if(confirmed.length)await home.ack(confirmed.map(r=>r.id)).catch(()=>{});
   if(cert_warning&&Date.now()-lastCertWarnAt>=6*3600e3){
     lastCertWarnAt=Date.now();
     const expired=cert_warning.status==='expired';
@@ -673,31 +681,38 @@ async function poll(){if(polling)return;polling=true;try{const {messages=[],reje
     queueMicrotask(()=>followUp(fullPage,handlers,deadline)); // Let same-turn ACK batches start first.
   }
 }catch(e){status.last_error=String(e.message).slice(0,160);}finally{
-  // Retire the previous wait even on failure, so a stale callback can't bypass backoff.
-  if(ackWait){clearTimeout(ackWait.timer);ackWait=null;}
-  if(status.last_error)pinnedPage=null;
-  polling=false;wakeOwed=false;
-  resumePinnedPage();
-}}
+    // Retire the previous wait even on failure, so a stale callback can't bypass backoff.
+    if(ackWait){clearTimeout(ackWait.timer);ackWait=null;}
+    if(status.last_error)pinnedPage=null;
+    polling=false;wakeOwed=false;
+    // A read started before the new handshake may have missed messages queued offline.
+    // Consume the flag before the next read, even if the previous request failed.
+    if(reconnectReadPending){
+      reconnectReadPending=false;
+      if(status.connected||!status.last_error)void poll({recovery:true});
+    }
+    resumePinnedPage();
+  }}
 // --- live connection with reconnect ---------------------------------------
-let reconnectTimer=null;
-function scheduleReconnect(){if(reconnectTimer)return;reconnectTimer=setTimeout(()=>{reconnectTimer=null;connect();},5000);}
+let reconnectTimer=null,reconnectMs=0,liveWs=null,liveSince=0,reconnectReadPending=false;
 // A live wake that lands mid-poll is owed ONE follow-up read (dropping it left the new message for the 30 s poll).
 // A later wake can use a spare slot on a short page immediately. At the relay's 100-row limit,
 // wait for ACKs to make room (at most 3 s).
 let wakeOwed=false,ackWait=null,pinnedPage=null;
 const acksInFlight=new Set();
-function wakePoll(){
+function wakePoll(recovery){
   if(polling){wakeOwed=true;return;}
-  if(!ackWait?.fullPage)return poll();
+  // A wake that takes over a pending read must retain its sender verification protection.
+  if(!ackWait?.fullPage)void poll({recovery:recovery||!!ackWait||!!pinnedPage});
 }
 async function followUp(fullPage,handlers,deadline=Date.now()+3000){
   const wait=ackWait={fullPage,deadline};
   const finish=(expired=false)=>{
+    // An overlapping reconnect read consumes the wake, or keeps its deadline on a full page.
     if(ackWait!==wait||polling)return;
     clearTimeout(wait.timer);ackWait=null; // The scheduled read must not re-arm itself.
     if(expired&&fullPage)pinnedPage={ids:fullPage,freed:false};
-    poll();
+    void poll({recovery:true});
   };
   wait.timer=setTimeout(()=>finish(true),Math.max(0,deadline-Date.now()));
   // A single agent can take minutes. Only give a burst time to start its ACKs,
@@ -711,11 +726,45 @@ function resumePinnedPage(){
   // A late ACK may arrive while the deadline read is still verifying the old page.
   if(polling||!pinnedPage?.freed)return;
   pinnedPage=null;
-  void poll();
+  void poll({recovery:true});
+}
+function readOnReconnect(){
+  if(polling)reconnectReadPending=true;
+  else void poll({recovery:true});
+}
+function scheduleReconnect(){
+  if(reconnectTimer)return;
+  // Jitter the first retry, then back off to the previous 5 s interval.
+  reconnectMs=reconnectMs?Math.min(reconnectMs*2,5000):250+Math.floor(Math.random()*500);
+  reconnectTimer=setTimeout(()=>{reconnectTimer=null;connect();},reconnectMs);
 }
 function connect(){let ws;try{ws=connectWs(RELAY.replace(/^http/,'ws')+'/v2/live',{headers:{authorization:'Bearer '+home.st.home_token}});}catch(e){return scheduleReconnect();}
-  const onDown=()=>{if(status.connected)log({outcome:'disconnected'});status.connected=false;scheduleReconnect();};
-  ws.onopen=()=>{status.connected=true;poll();};ws.onmessage=()=>wakePoll();ws.onclose=ws.onerror=onDown;}
+  liveWs=ws;
+  ws.onclose=ws.onerror=()=>{
+    if(ws!==liveWs)return; // An error can also fire close, including after another connection.
+    liveWs=null;
+    const wasConnected=status.connected;
+    status.connected=false;
+    if(wasConnected){
+      log({outcome:'disconnected'});
+      // A flapping socket just polled on open. Reset and read only after a stable session.
+      if(performance.now()-liveSince>=10000){reconnectMs=0;readOnReconnect();}
+    }
+    scheduleReconnect();
+  };
+  ws.onopen=()=>{
+    if(ws!==liveWs)return;
+    status.connected=true;liveSince=performance.now();
+    if(reconnectMs)readOnReconnect();
+    else void poll();
+  };
+  ws.onmessage=()=>{
+    if(ws!==liveWs)return;
+    // A wake on the new socket can also precede recovery of the directory.
+    // Protect those early reads for one old retry interval.
+    wakePoll(reconnectMs>0&&performance.now()-liveSince<5000);
+  };
+}
 // --- certificate renewal (24h certs, renew every 6h) ----------------------
 async function renew(){if(!sec.identity)return;try{await Home.renewAll({relay:RELAY,accountToken:sec.account_token,identity:sec.identity,handle:sec.handle,fetchImpl:httpFetch,agentsFor:{[sec.home.home_id]:Object.keys(adapters)}});status.cert_renewed=Date.now();}catch(e){status.last_error='renew: '+e.message;}}
 // --- local API for the menu bar app ---------------------------------------

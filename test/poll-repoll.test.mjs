@@ -30,7 +30,7 @@ test('live wakes during an in-flight poll', async t => {
 
   const live = new Set(), inbox = [], acks = [], ackRequests = new Set(), failedAckIds = new Set();
   let inviteRequests = 0, inviteGate = null, unackedInvites = [];
-  let ackGate = null;
+  let ackGate = null, failLookup = false;
   let hold = null, ackDelay = 0, certPosts = 0; // hold: the next inbox GET gets `wakes` wake frames while in flight, then `status`/`body`
   const wake = n => { const f = Buffer.from([0x81, 4, ...Buffer.from('wake')]); for (let i = 0; i < n; i++) for (const s of live) s.write(f); };
   const relay = http.createServer(async (req, res) => {
@@ -40,6 +40,7 @@ test('live wakes during an in-flight poll', async t => {
       const h = hold; hold = null;
       if (!h) return res.end(JSON.stringify({messages: unackedInvites}));
       await delay(100); wake(h.wakes); await delay(300);
+      if (h.gate) await h.gate;
       res.statusCode = h.status || 200; return res.end(JSON.stringify(h.body || (res.statusCode === 200 ? {messages: []} : {error: 'relay busy'})));
     }
     if (req.url === '/v2/ack') {
@@ -54,6 +55,11 @@ test('live wakes during an in-flight poll', async t => {
     if (req.url === '/v2/invite/create') {
       inviteRequests++; await inviteGate;
       return res.end('{"code":"fixture-only"}');
+    }
+    if (req.url === '/v2/identity/' + handle && failLookup) {
+      failLookup = false;
+      res.statusCode = 503;
+      return res.end('{"error":"directory unavailable"}');
     }
     if (req.url === '/v2/identity/' + handle) return res.end(JSON.stringify({handle, identity_key: identity.pub, homes: certs}));
     if (req.url === '/v2/identity/stranger') return res.end(JSON.stringify({handle: 'stranger', identity_key: 'k_stranger', homes: []}));
@@ -277,5 +283,34 @@ test('live wakes during an in-flight poll', async t => {
         assert.equal(inbox.length, n + 3, 'one extra read when space opens, even if the result is full');
       }
     } finally { release(); hold = null; failedAckIds.clear(); }
+  });
+
+  for (const reconnect of [false, true]) await t.test(
+    reconnect ? 'a reconnect and a wake share one protected catch-up read' : 'a supplemental read cannot ACK an unverified sender', async () => {
+    const n = inbox.length, row = receipt(500 + n);
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    try {
+      hold = {wakes: 2, gate};
+      wake(1);
+      await waitForReads(n + 1);
+      await delay(300); // Wake frames are sent 100 ms after the snapshot.
+      if (reconnect) {
+        const [old] = live;
+        old.destroy();
+        await waitUntil(async () => !live.has(old) && live.size === 1 && (await status()).connected);
+      }
+      failLookup = true;
+      hold = {wakes: 0, body: {messages: [row]}};
+    } finally { release(); }
+    await waitUntil(() => !failLookup);
+    await waitUntil(async () => /could not be verified/.test(String(await lastError())));
+    await delay(400);
+    assert.equal(inbox.length, n + 2);
+    assert.ok(!ackRequests.has(row.id), 'a failed lookup must leave the message queued');
+    hold = {wakes: 0, body: {messages: [row]}};
+    wake(1);
+    await waitForAck(row);
+    assert.equal(inbox.length, n + 3, 'the verified retry is the only additional read');
   });
 });
