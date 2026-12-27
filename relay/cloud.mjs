@@ -115,8 +115,14 @@ export function certWarning(certOrJson, t = Math.floor(Date.now() / 1000)) {
 
 export async function pullDeliveryAlerts(db, handle, homeId) {
   await ensureDeliveryAlertsTable(db);
+  // Before migration or after rollback, reject acknowledged rows once per scan row.
+  // Keep IS 0 in each branch for the partial index. An outer =0 instead of <>1
+  // can turn both seeks into a scan after ANALYZE on a single busy home.
   const { results } = await db.prepare(
-    'SELECT id,kind,msg_id,task_id,to_agent,age_s,created_at,message FROM delivery_alerts WHERE acked=0 AND (to_home=? OR (to_home IS NULL AND handle=?)) ORDER BY created_at LIMIT 20'
+    `SELECT id,kind,msg_id,task_id,to_agent,age_s,created_at,message FROM delivery_alerts
+     WHERE acked<>1 AND ((to_home=? AND acked IS 0)
+                      OR (to_home IS NULL AND handle=? AND acked IS 0))
+     ORDER BY created_at,rowid LIMIT 20`
   ).bind(homeId, handle).all();
   if (results.length) {
     await db.batch(results.map((r) => db.prepare('UPDATE delivery_alerts SET acked=1 WHERE id=?').bind(r.id)));
