@@ -609,8 +609,8 @@ async function connectTick(){if(!cx||cx.stage==='done'||cx.stage==='expired')ret
 const publicConnect=()=>cx&&{agent:cx.agent,stage:cx.stage,paired:!!cx.paired,doorbell_url:!!cx.url,doorbell_key:!!cx.wake||!!cx.key,tested:!!cx.test,paste:cx.stage==='done'?null:connectPaste(cx),error:cx.error||null};
 setInterval(connectTick,5000);
 // Coalesce completions from this turn only. A slow agent never holds up receipts.
-const pendingAcks=new Set(),acking=new Set(),ACK_PAGE_SIZE=100;
-let handledDirty=false;
+const pendingAcks=new Set(),acking=new Map(),ACK_PAGE_SIZE=100;
+let handledDirty=false,lastAckPage=null,ackRead=null;
 function done(m){
   if(!handled.has(m.id)){handled.add(m.id);capSet(handled,2000);handledDirty=true;}
   if(handledDirty){
@@ -618,7 +618,8 @@ function done(m){
     try{save('handled.json',[...handled]);handledDirty=false;}
     catch{status.last_error='Could not persist handled inbox messages';return;}
   }
-  if(acking.has(m.id))return;
+  // An overlapping read predates the ACK result. Retry failures only on a fresh read.
+  if(acking.has(m.id)||ackRead?.batches.has(m.id))return;
   if(!pendingAcks.size)queueMicrotask(flushAcks);
   pendingAcks.add(m.id);
 }
@@ -628,12 +629,54 @@ function flushAcks(){
   for(let i=0;i<ids.length;i+=ACK_PAGE_SIZE)ackBatch(ids.slice(i,i+ACK_PAGE_SIZE));
 }
 async function ackBatch(ids){
-  for(const id of ids)acking.add(id);
-  try{await home.ack(ids);}
+  const batch={confirmed:false};
+  for(const id of ids)acking.set(id,batch);
+  try{await home.ack(ids);batch.confirmed=true;}
   catch{} // The next poll will retry any IDs the relay still has.
   finally{for(const id of ids)acking.delete(id);}
+  if(batch.confirmed)resumeAckPage();
+}
+// Home.api tolerates malformed success bodies. A read waiting for an ACK
+// must only advance on the relay's explicit confirmation.
+class DaemonHome extends Home{
+  async ack(ids){
+    const result=await super.ack(ids);
+    if(result?.ok!==true)throw new Error('Relay did not confirm inbox ACK');
+    return result;
+  }
+}
+function beginAckRead(){
+  // Keep at most one page. Each new GET supersedes the previous read, even
+  // if it fails. Carry successful ACKs through just one automatic reread.
+  const carry=ackRead?.followUp?ackRead.batches:null;
+  const batches=new Map();
+  if(lastAckPage&&(acking.size||carry))for(const id of lastAckPage){
+    const prior=carry?.get(id);
+    const batch=prior?.confirmed?prior:acking.get(id);
+    if(batch)batches.set(id,batch);
+  }
+  if(carry)lastAckPage=null; // The reread cannot re-arm itself.
+  ackRead=batches.size?{batches}:null;
+}
+function observeAckPage(messages,rejected){
+  const previous=lastAckPage;
+  lastAckPage=messages.length&&messages.length<=ACK_PAGE_SIZE
+    ?new Set(messages.map(m=>m.id)):null;
+  if(!ackRead||status.last_error||rejected.length||previous?.size!==ACK_PAGE_SIZE||
+    lastAckPage?.size!==ACK_PAGE_SIZE||messages.some(m=>!previous.has(m.id)))return;
+  // A wake read the same full page before the relay made room. An ACK may
+  // finish either side of verification. Wait until dispatch has also finished.
+  ackRead.repeated=true;
+  queueMicrotask(resumeAckPage);
+}
+function resumeAckPage(){
+  if(polling||status.last_error||!ackRead?.repeated)return;
+  if(![...ackRead.batches.values()].some(batch=>batch.confirmed))return;
+  ackRead.followUp=true;
+  void poll({recovery:true});
 }
 function daemonFetch(url,options){
+  if(url===RELAY+'/v2/inbox'&&options.method==='GET')beginAckRead();
   // Abort the request itself so stalled ACKs free their sockets well before
   // a queued inbox poll reaches its 30-second deadline.
   if(url===RELAY+'/v2/ack')return httpFetch(url,{...options,signal:AbortSignal.timeout(15000)});
@@ -669,6 +712,7 @@ async function poll({recovery=false}={}){if(polling)return;polling=true;try{cons
   // Refresh already-completed IDs before any new work can evict them from the
   // 2,000-entry history. The next completion saves this order before ACK.
   for(const {id} of messages)if(handled.delete(id))handled.add(id);
+  observeAckPage(messages,rejected);
   if(confirmed.length)await home.ack(confirmed.map(r=>r.id)).catch(()=>{});
   if(cert_warning&&Date.now()-lastCertWarnAt>=6*3600e3){
     lastCertWarnAt=Date.now();
@@ -1613,7 +1657,7 @@ setTimeout(()=>{
   go();setInterval(go,3600e3);setInterval(maybeAutoApply,10*60e3);
 },60e3);
 sec=await setup();lastSavedSec=JSON.stringify(sec);threads=createThreads({dir:DIR,handle:sec.handle,onChange:(kind,data)=>pushEvt(kind,data)});threads.seedFromAsks(asks);if(sec.account_token&&process.env.AIM_NO_MCP_AUTOCONFIG!=='1'){try{ensureMcpConfig({agents:Object.keys(adapters),dataDir:DIR,keyNs:KEY,log});}catch{}}if(sec.account_token&&process.env.AIM_AUTO_PLAYBOOK==='1'){try{ensurePlaybook({agents:Object.keys(adapters),dataDir:DIR,log});}catch{}}refreshRoom();status.connect=publicConnect();for(const j of Object.values(load('outgoing.json',{})))status.held.push({id:j.id,kind:'outgoing',from:j.from?sec.handle+'/'+j.from:'',to:j.to_handle+'/'+j.to_agent,file:j.file?String(j.file).replace(process.env.HOME||'~','~'):null,at:Date.now()});
-home=new Home({relay:RELAY,state:sec.home,save:persistHome,fetchImpl:daemonFetch});Object.assign(status,{handle:sec.handle,home_id:sec.home.home_id});
+home=new DaemonHome({relay:RELAY,state:sec.home,save:persistHome,fetchImpl:daemonFetch});Object.assign(status,{handle:sec.handle,home_id:sec.home.home_id});
 writeFileSync(P('api.json'),JSON.stringify({port:PORT,token:sec.api_token}),{mode:0o600});
 let harness=null;
 const handlePhoneCommand=async(cmd)=>{
