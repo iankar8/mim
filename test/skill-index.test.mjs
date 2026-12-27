@@ -162,6 +162,37 @@ for (const [method, code, failures] of [
   });
 }
 
+for (const method of ['readdir', 'readFile']) {
+  for (const [first, second] of [
+    ['EIO', 'ENOENT'], ['ETIMEDOUT', 'ENOENT'], ['ENFILE', 'ENOENT'], ['EMFILE', 'ENOTDIR'],
+  ]) {
+    test(method + ' does not cache a partial index after ' + first + ' then ' + second, async t => {
+      const home = fixture(t);
+      const roots = [join(home, 'one'), join(home, 'two')];
+      const file = manifest(roots[0], 'alpha', 'A');
+      manifest(roots[1], 'beta', 'B');
+      let now = Date.now(), attempts = 0;
+      t.mock.method(Date, 'now', () => now);
+      const target = method === 'readdir' ? roots[0] : file;
+      const original = fs[method];
+      t.mock.method(fs, method, async (path, ...args) => {
+        if (path === target && ++attempts <= 2) {
+          const code = attempts === 1 ? first : second;
+          throw Object.assign(Error(code), { code });
+        }
+        return original(path, ...args);
+      });
+      const names = async () => (await list(roots)).map(x => x.name);
+      for (const page of await burst(names)) assert.deepEqual(page, ['beta']);
+      assert.equal(attempts, 2);
+      now += 29999;
+      for (const page of await burst(names)) assert.deepEqual(page, ['alpha', 'beta']);
+      assert.deepEqual(await names(), ['alpha', 'beta']);
+      assert.equal(attempts, 3);
+    });
+  }
+}
+
 for (const ttl of [30000, 0]) {
   test('a stalled scan leaves room for another root, ttl=' + ttl, async t => {
     const home = fixture(t);

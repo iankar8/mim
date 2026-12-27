@@ -227,10 +227,12 @@ async function readSkillIndex(roots, cache) {
     } catch (error) {
       // A manifest can briefly disappear during replacement. Don't retry absent roots.
       const sharedMiss = cache.shared && operation === fsp.readFile && error?.code === 'ENOENT';
-      if (sharedMiss || ['EMFILE', 'ENFILE', 'EIO', 'ETIMEDOUT'].includes(error?.code)) {
+      const transient = ['EMFILE', 'ENFILE', 'EIO', 'ETIMEDOUT'].includes(error?.code);
+      if (sharedMiss || transient) {
         try { return await operation(...args); } catch (retryError) { error = retryError; }
       }
-      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') complete = false;
+      // A missing path on retry doesn't establish absence after a transient failure.
+      if (transient || (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR')) complete = false;
     } finally {
       skillReads--;
       skillWaiters.shift()?.();
