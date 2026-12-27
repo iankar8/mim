@@ -5,11 +5,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import * as cloudHelpers from '../relay/cloud.mjs';
+import { installEnvelopeIndex } from '../relay/install-envelope-index.mjs';
 const { ensureDeliveryAlertsTable, formatAlertMessage, findAckedCopy } = cloudHelpers;
 
 const read = (name) => readFileSync(new URL('../relay/' + name, import.meta.url), 'utf8');
 const schema = read('schema.sql'), worker = read('worker.js'), cloud = read('cloud.mjs');
-const migration = read('migrations/0002_messages_unwiped.sql');
+const statements = installEnvelopeIndex({ prepare: sql => sql, batch: parts => parts });
+const migration = statements.join(';\n') + ';';
 const index = migration.match(/CREATE INDEX IF NOT EXISTS idx_messages_unwiped [^;]+;/)?.[0];
 const WIPE = "UPDATE messages SET envelope=? WHERE acked=1 AND envelope<>''";
 const T = 1750000000;
@@ -71,7 +73,7 @@ const dump = (sq) => Object.fromEntries(['messages', 'delivery_alerts', 'rate', 
 const plan = (sq, sql) => sq.prepare('EXPLAIN QUERY PLAN ' + sql).all().map((r) => r.detail).join(' | ');
 const unwiped = (sq) => sq.prepare("SELECT count(*) n FROM messages WHERE acked=1 AND envelope<>''").get().n;
 
-test('fresh schema and repeated cleanup leave the index to migration 0002, including after rollback', async (t) => {
+test('fresh schema and repeated cleanup leave the index to optional setup, including after rollback', async (t) => {
   const sq = fixture([], 3);
   t.after(() => sq.close());
   const installed = () => sq.prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_messages_unwiped'").get();
@@ -103,7 +105,7 @@ test('fresh schema and repeated cleanup leave the index to migration 0002, inclu
 });
 
 test('the legacy envelope wipe searches a near-empty partial index instead of scanning messages', () => {
-  assert.ok(index, 'migration 0002 defines idx_messages_unwiped');
+  assert.ok(index, 'the optional installer defines idx_messages_unwiped');
   assert.ok(worker.includes(`db.prepare("${WIPE}").bind('')`), 'cleanup() issues the wipe with a literal predicate');
   for (const [, [, steps]] of Object.entries(states)) {
     const sq = fixture(steps, 200);
@@ -127,7 +129,7 @@ test('the index changes no other message plan in any deployment state and applie
 
 test('a failed upgrade can roll back, and rerunning the migration repairs a CREATE-only install', () => {
   // Model the transaction supplied by D1. Explicit transaction statements do not belong in the migration.
-  assert.equal(migration.replace(/^--.*$/gm, '').trim(), index + '\nANALYZE idx_messages_unwiped;');
+  assert.deepEqual(statements.slice(-2), [index.slice(0,-1), 'ANALYZE idx_messages_unwiped']);
   const otherPlans = (sq) => messageSql.filter((sql) => sql !== WIPE).map((sql) => plan(sq, sql));
   const stats = (sq) => sq.prepare("SELECT stat FROM sqlite_stat1 WHERE idx='idx_messages_unwiped'").get();
   for (const legacy of [0, 200, 3]) {
@@ -185,4 +187,87 @@ test('cleanup() makes identical changes with and without the index, including th
     assert.ok(runs[0].first.log.find(([sql]) => sql === WIPE)[2] > 50, 'first sweep wiped legacy rows');
     assert.equal(runs[0].second.log.find(([sql]) => sql === WIPE)[2], 1);
   }
+});
+
+function install(sq, stopAfter) {
+  let calls = 0;
+  installEnvelopeIndex({
+    prepare: sql => sql,
+    batch(parts) {
+      assert.equal(++calls, 1);
+      sq.exec('BEGIN IMMEDIATE');
+      try {
+        for (const [i,sql] of parts.entries()) {
+          sq.exec(sql);
+          if (i + 1 === stopAfter) throw new Error('interrupted');
+        }
+        sq.exec('COMMIT');
+      } catch (error) {
+        sq.exec('ROLLBACK');
+        throw error;
+      }
+    },
+  });
+  assert.equal(calls, 1);
+}
+
+test('each interrupted batch leaves analyzed plans, data and schema intact', (t) => {
+  const sq = fixture(['ANALYZE'], 3);
+  t.after(() => sq.close());
+  const state = () => ({
+    ddl: sq.prepare('SELECT name,sql FROM sqlite_master ORDER BY name').all(),
+    stats: sq.prepare('SELECT * FROM sqlite_stat1 ORDER BY tbl,idx').all(),
+    plans: messageSql.map(sql => plan(sq, sql)),
+    pending: unwiped(sq),
+  });
+  const before = state();
+  for (let i=1;i<=statements.length;i++) {
+    assert.throws(() => install(sq, i), /interrupted/);
+    assert.deepEqual(state(), before);
+  }
+  sq.exec('CREATE INDEX idx_messages_unwiped ON messages(expires_at)');
+  const conflict = state();
+  assert.throws(() => install(sq), /wipe_index_conflict/);
+  assert.deepEqual(state(), conflict);
+  sq.exec('DROP INDEX idx_messages_unwiped');
+  sq.exec(index);
+  install(sq);
+  assert.match(plan(sq,WIPE),/idx_messages_unwiped/);
+  assert.equal(sq.prepare("SELECT count(*) n FROM sqlite_master WHERE name='_mim_wipe_index_guard'").get().n, 0);
+});
+
+test('cap total envelope bytes, including live copies, and count every row before CREATE or ANALYZE', async (t) => {
+  const sq = fixture([], 200);
+  t.after(() => sq.close());
+  sq.exec("DELETE FROM messages");
+  const add=sq.prepare("INSERT INTO messages(id,from_handle,from_home,to_handle,to_agent,to_home,envelope,created_at,expires_at,acked) VALUES(?,'a','h','b','a','b',?,?,?,?)");
+  const count=()=>sq.prepare("SELECT count(*) n FROM sqlite_master WHERE name IN ('idx_messages_unwiped','_mim_wipe_index_guard')").get().n;
+  add.run('live','é'.repeat(524288),T,T+10,0);
+  for (let i=1;i<1024;i++) add.run('m'+i, '',T,T+10,1);
+  sq.exec("UPDATE messages SET envelope='x' WHERE id='m1'");
+  assert.throws(()=>install(sq),/wipe_index_exceeds/);
+  assert.equal(count(),0);
+  sq.exec("UPDATE messages SET envelope='' WHERE id='m1'");
+  install(sq); // Exactly one MiB and 1,024 rows.
+  assert.equal(count(),1);
+  add.run('m1024','',T,T+10,1);
+  assert.throws(()=>install(sq),/wipe_index_exceeds/); // also cap repeat ANALYZE
+  assert.equal(count(),1);
+  sq.exec("DROP INDEX idx_messages_unwiped; UPDATE messages SET envelope='legacy' WHERE id='m1'; UPDATE messages SET envelope='keep' WHERE id='live'");
+  assert.throws(()=>install(sq),/wipe_index_exceeds/);
+  assert.equal(count(),0);
+  await cleanupFor(sq, [])();
+  assert.equal(unwiped(sq),0);
+  assert.equal(sq.prepare("SELECT envelope FROM messages WHERE id='live'").get().envelope,'keep');
+  assert.equal(count(),0);
+});
+
+test('reject a WITHOUT ROWID table whose primary key would be copied to every index entry', (t) => {
+  const sq = new DatabaseSync(':memory:');
+  t.after(() => sq.close());
+  sq.exec("CREATE TABLE messages(id TEXT PRIMARY KEY, acked INTEGER, envelope TEXT) WITHOUT ROWID");
+  sq.exec("INSERT INTO messages VALUES(hex(zeroblob(50000)),1,'old')");
+  assert.throws(() => install(sq), /rowid/i);
+  assert.equal(sq.prepare("SELECT count(*) n FROM sqlite_master WHERE name IN ('idx_messages_unwiped','_mim_wipe_index_guard')").get().n,0);
+  assert.equal(unwiped(sq),1);
 });
