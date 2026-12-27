@@ -610,7 +610,7 @@ const publicConnect=()=>cx&&{agent:cx.agent,stage:cx.stage,paired:!!cx.paired,do
 setInterval(connectTick,5000);
 // Coalesce completions from this turn only. A slow agent never holds up receipts.
 const pendingAcks=new Set(),acking=new Map(),ACK_PAGE_SIZE=100;
-let handledDirty=false,lastAckPage=null,ackRead=null;
+let handledDirty=false,lastAckPage=null,ackRead=null,retryFullPage=false;
 function done(m){
   if(!handled.has(m.id)){handled.add(m.id);capSet(handled,2000);handledDirty=true;}
   if(handledDirty){
@@ -628,11 +628,20 @@ function flushAcks(){
   pendingAcks.clear();
   for(let i=0;i<ids.length;i+=ACK_PAGE_SIZE)ackBatch(ids.slice(i,i+ACK_PAGE_SIZE));
 }
+function matchesAckPage(ids){
+  return ids.length===ACK_PAGE_SIZE&&lastAckPage?.size===ACK_PAGE_SIZE&&ids.every(id=>lastAckPage.has(id));
+}
 async function ackBatch(ids){
   const batch={confirmed:false};
+  // A failed POST leaves no in-flight ACK for the next GET to observe.
+  // Only a fresh retry of those same 100 completed IDs can unlock a read.
+  if(retryFullPage&&matchesAckPage(ids)){
+    retryFullPage=false;
+    ackRead={repeated:true,batches:new Map(ids.map(id=>[id,batch]))};
+  }
   for(const id of ids)acking.set(id,batch);
   try{await home.ack(ids);batch.confirmed=true;}
-  catch{} // The next poll will retry any IDs the relay still has.
+  catch{if(matchesAckPage(ids))retryFullPage=true;} // Leave retries to the next fresh poll.
   finally{for(const id of ids)acking.delete(id);}
   if(batch.confirmed)resumeAckPage();
 }
@@ -662,8 +671,12 @@ function observeAckPage(messages,rejected){
   const previous=lastAckPage;
   lastAckPage=messages.length&&messages.length<=ACK_PAGE_SIZE
     ?new Set(messages.map(m=>m.id)):null;
-  if(!ackRead||status.last_error||rejected.length||previous?.size!==ACK_PAGE_SIZE||
-    lastAckPage?.size!==ACK_PAGE_SIZE||messages.some(m=>!previous.has(m.id)))return;
+  if(status.last_error||rejected.length||previous?.size!==ACK_PAGE_SIZE||
+    lastAckPage?.size!==ACK_PAGE_SIZE||messages.some(m=>!previous.has(m.id))){
+    retryFullPage=false;
+    return;
+  }
+  if(!ackRead)return;
   // A wake read the same full page before the relay made room. An ACK may
   // finish either side of verification. Wait until dispatch has also finished.
   ackRead.repeated=true;

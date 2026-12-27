@@ -62,3 +62,123 @@ test('an ACK rejected during sender lookup waits for a fresh inbox read', () =>
       assert.deepEqual(s.calls.map(c => c.ids), [['r0'], ['r0']]);
     } finally { unsubscribe('http.server.request.start', capture); }
   }, {tls:true, rows:1, delay:200}));
+
+// The fixture holds each selected POST before applying it. Complete the HTTP
+// exchange ourselves so neither a broken response nor a 429 implies a commit.
+async function interruptAck(s, run) {
+  const responses = [];
+  const capture = ({request, response}) => {
+    if (request.url === '/v2/ack') responses.push(response);
+  };
+  subscribe('http.server.request.start', capture);
+  try {
+    s.ackGate = new Promise(() => {});
+    await run(async fault => {
+      await s.until(() => responses.length > 0);
+      const response = responses.shift();
+      if (fault === '429') response.writeHead(429, {'retry-after':'1'}).end('{"error":"busy"}');
+      else if (fault === 'malformed') response.end('{');
+      else if (fault === 'empty') response.end('{}');
+      else response.destroy();
+      await delay(fault === '429' ? 1100 : 120);
+    });
+  } finally { unsubscribe('http.server.request.start', capture); }
+}
+
+test('a matching full page advances once after retry confirmation, never on an ambiguous reply', () =>
+  withHome(s => interruptAck(s, async fail => {
+    s.receipts(100);
+    s.enqueue('next', {receipt:'delivered', for:'m100'});
+    s.start();
+    const faults = ['before', 'malformed', 'empty', '429'];
+    for (const [i, fault] of faults.entries()) {
+      await s.until(() => s.calls.length === i + 1);
+      await fail(fault);
+      assert.equal(s.acked.size, 0);
+      assert.equal(s.polls, i + 1);
+      assert.equal(s.calls.length, i + 1);
+      if (i === faults.length - 1) s.ackGate = null;
+      s.poll();
+    }
+    await s.until(() => s.acked.size === 101);
+    await delay(120);
+    assert.equal(s.polls, faults.length + 2);
+    assert.deepEqual(s.calls.map(c => c.ids.length), [100, 100, 100, 100, 100, 1]);
+    assert.deepEqual(s.calls.at(-1).ids, ['next']);
+    assert.ok(s.calls.every(c => c.ids.every(id => c.persisted.includes(id))));
+    assert.equal(s.read('threads.jsonl').split('"status":"delivered"').length - 1, 101);
+  }), {tls:true, rows:101}));
+
+test('a failed POST during a live wake can advance once when reconnect retries that page', () =>
+  withHome(s => interruptAck(s, async fail => {
+    s.receipts(100);
+    s.start();
+    await s.until(() => s.calls.length === 1);
+    const priorLookups = s.identities;
+    s.enqueue('next', {receipt:'delivered', for:'m100'});
+    s.poll();
+    await s.until(() => s.identities > priorLookups);
+    await fail('before');
+    assert.equal(s.calls.length, 1);
+    assert.equal(s.polls, 2);
+    s.ackGate = null;
+    s.disconnect();
+    await s.until(() => s.acked.size === 101);
+    assert.equal(s.polls, 4);
+    assert.deepEqual(s.calls.map(c => c.ids.length), [100, 100, 1]);
+    assert.deepEqual(s.calls.at(-1).ids, ['next']);
+    assert.equal(s.read('threads.jsonl').split('"status":"delivered"').length - 1, 101);
+  }), {tls:true, rows:101}));
+
+for (const [rows, committed] of [[99, 0], [100, 1], [100, 100]]) {
+  test(`a lost reply after ${committed} of ${rows} commits cannot advance a different page`, () =>
+    withHome(s => interruptAck(s, async fail => {
+      s.receipts(rows);
+      s.start();
+      await s.until(() => s.calls.length === 1);
+      s.enqueue('next', {receipt:'delivered', for:'m' + rows});
+      for (const id of s.calls[0].ids.slice(0, committed)) s.acked.add(id);
+      await fail('before');
+      assert.equal(s.polls, 1);
+      assert.equal(s.calls.length, 1);
+      s.ackGate = null;
+      s.poll();
+      await s.until(() => s.acked.size === rows + 1);
+      await delay(120);
+      assert.equal(s.polls, 2);
+      assert.deepEqual(s.calls.map(c => c.ids.length), [rows, rows - committed + 1]);
+      assert.equal(s.calls.at(-1).ids.at(-1), 'next');
+      assert.ok(s.calls.every(c => c.ids.every(id => c.persisted.includes(id))));
+    }), {tls:true, rows:rows + 1}));
+}
+
+test('a persisted retry protects the next page from a directory failure', () =>
+  withHome(s => interruptAck(s, async fail => {
+    const ids = Array.from({length:100}, (_, i) => 'r' + i);
+    s.write('handled.json', JSON.stringify(ids));
+    s.receipts(100);
+    s.enqueue('next', {receipt:'delivered', for:'m100'});
+    s.start();
+    await s.until(() => s.calls.length === 1);
+    await fail('before');
+    let release;
+    s.ackGate = new Promise(resolve => { release = resolve; });
+    s.poll();
+    try {
+      await s.until(() => s.calls.length === 2);
+      assert.deepEqual(s.calls.map(c => c.ids), [ids, ids]);
+      assert.equal(s.polls, 2);
+      s.directoryDown = true;
+    } finally { release(); }
+    await s.until(() => /reconnect_verification_deferred|sender_lookup_deferred/.test(s.read('events.jsonl')));
+    assert.equal(s.acked.size, 100);
+    assert.equal(s.polls, 3);
+    assert.equal(s.calls.length, 2);
+    assert.doesNotMatch(s.read('threads.jsonl'), /"status":"delivered"/);
+    s.directoryDown = false;
+    s.poll();
+    await s.until(() => s.acked.size === 101);
+    assert.equal(s.polls, 4);
+    assert.deepEqual(s.calls.at(-1).ids, ['next']);
+    assert.equal(s.read('threads.jsonl').split('"status":"delivered"').length - 1, 1);
+  }), {tls:true, rows:101}));
