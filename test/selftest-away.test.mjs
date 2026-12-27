@@ -167,7 +167,7 @@ test('AIM_SELFTEST_WHILE_AWAY=1 restores self-tests while away', {timeout: 90000
 // --- Fake clock: run the daemon's own scheduler code (from `let stRunning=false` to `setInterval(refreshTasks`) in a vm with a
 // virtual timeline, fake idle samples and a fake selfTestOne. Default 30 min interval; no processes, sockets or real waiting. ---
 const DAY = 86400, ORIGIN = 1750000000000, SIM = ['alpha', 'beta', 'gamma', 'delta'];
-async function simulate({duration = DAY, back = Infinity, seed = 'healthy', alphaBadUntil = 0, remoteDelay = 0, proactive = false, force = null, env = {}} = {}) {
+async function simulate({duration = DAY, back = Infinity, seed = 'healthy', alphaBadUntil = 0, remoteDelay = 0, localDelay = 0, proactive = false, force = null, env = {}} = {}) {
   const code = readFileSync(DAEMON, 'utf8');
   const slice = code.slice(code.indexOf('function healthSummary()'), code.indexOf('async function selfTestOne(')) + '\n' + code.slice(code.indexOf('let stRunning=false'), code.indexOf('setInterval(refreshTasks,60000)'));
   assert.ok(slice.includes('function selfTestAll('), 'scheduler slice not found');
@@ -183,6 +183,7 @@ async function simulate({duration = DAY, back = Infinity, seed = 'healthy', alph
     selfTestOne: async (agent, remote) => {
       calls.push({s: now / 1000, agent, remote});
       if (remote && remoteDelay) await new Promise((res) => later(res, remoteDelay * 1000));
+      if (!remote && localDelay && now >= back * 1000) await new Promise((res) => later(res, localDelay * 1000));// slow answers after the return
       const ok = !(agent === 'alpha' && now < alphaBadUntil * 1000);
       recs.push({at: ORIGIN + now, agent, ok, remote}); stState[agent] = ok;
     }});
@@ -240,6 +241,19 @@ test('fake clock: a return right before a slot gives one check per agent; the ac
   assert.deepEqual(forced.local.map((c) => c.s), [121, 121, 121, 121], 'forced test runs every agent while away');
   const optout = await simulate({env: {AIM_SELFTEST_WHILE_AWAY: '1'}});
   assert.equal(optout.local.length, 192, 'opt-out restores every slot');
+});
+
+test('fake clock: a slot that lands during a slow return run is caught up once when it ends, without a second burst', async () => {
+  // alpha failed (fixed from 50 s); the others passed and are away-skipped. Back at 1,700; the return run tests beta, gamma and delta.
+  for (const localDelay of [0, 60, 91, 120, 239]) {
+    const r = await simulate({duration: 4700, back: 1700, seed: 'alpha-failed', alphaBadUntil: 50, localDelay});
+    const start = r.local.find((c) => c.s >= 1700).s, retEnd = start + 3 * localDelay;
+    assert.equal(r.of('alpha').find((s) => s >= 1700), Math.max(1840, retEnd),
+      `delay ${localDelay}: alpha re-tested at the 1,840 slot or right after the return run (${retEnd} s), not at 3,640 (ca28612)`);
+    assert.ok(r.recs.some((x) => x.agent === 'alpha' && x.ok && x.at - ORIGIN < 3640e3), `delay ${localDelay}: alpha recovered before the 3,640 slot`);
+    for (const a of SIM) assert.equal(r.of(a).filter((s) => s >= 1700 && s < 3640).length, 1, `delay ${localDelay}: ${a} tested once between return and the 3,640 slot (no second burst)`);
+    assert.deepEqual(r.local.filter((c) => c.s >= 3640).map((c) => c.agent), SIM, `delay ${localDelay}: the 3,640 slot is the normal one`);
+  }
 });
 
 test('fake clock: a remote self-test already running delays the return check until it finishes (documented limit)', async () => {
