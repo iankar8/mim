@@ -199,6 +199,30 @@ function renderInline(text: string, allowLinks: boolean, keyPrefix: string): Rea
   let keyIdx = 0;
   let i = 0;
 
+  // Cache misses by marker length so *** can still fall back to ** at the same star.
+  let checkedTo = 0;
+  let misses = 0;
+  let missesAcrossTick = 0;
+  const findClose = (marker: '*' | '**' | '***') => {
+    // Closing scans skip backticks in pairs. On this line, a miss still applies
+    // after an even number of backticks, including those inside links.
+    if (misses || missesAcrossTick) {
+      for (let j = checkedTo; j < i; j += 1) {
+        if (text[j] === '\n') {
+          misses = missesAcrossTick = 0;
+          break;
+        }
+        if (text[j] === '`') [misses, missesAcrossTick] = [missesAcrossTick, misses];
+      }
+    }
+    checkedTo = i + 1;
+    const bit = 1 << marker.length;
+    if (misses & bit) return -1;
+    const close = findClosingDelimiter(text, i + marker.length, marker);
+    if (close < 0) misses |= bit;
+    return close;
+  };
+
   const flushPlain = () => {
     if (plain) {
       out.push(plain);
@@ -297,7 +321,7 @@ function renderInline(text: string, allowLinks: boolean, keyPrefix: string): Rea
 
     if (ch === '*') {
       if (text.startsWith('***', i) && i + 3 < text.length && !/\s/.test(text[i + 3])) {
-        const close3 = findClosingDelimiter(text, i + 3, '***');
+        const close3 = findClose('***');
         if (close3 > i + 3) {
           flushPlain();
           const k = `${keyPrefix}-bi-${keyIdx++}`;
@@ -311,7 +335,7 @@ function renderInline(text: string, allowLinks: boolean, keyPrefix: string): Rea
         }
       }
       if (text.startsWith('**', i) && i + 2 < text.length && !/\s/.test(text[i + 2])) {
-        const close2 = findClosingDelimiter(text, i + 2, '**');
+        const close2 = findClose('**');
         if (close2 > i + 2) {
           flushPlain();
           const k = `${keyPrefix}-b-${keyIdx++}`;
@@ -325,7 +349,7 @@ function renderInline(text: string, allowLinks: boolean, keyPrefix: string): Rea
         }
       }
       if (text[i + 1] !== '*' && i + 1 < text.length && !/\s/.test(text[i + 1])) {
-        const close1 = findClosingDelimiter(text, i + 1, '*');
+        const close1 = findClose('*');
         if (close1 > i + 1) {
           flushPlain();
           const k = `${keyPrefix}-e-${keyIdx++}`;
