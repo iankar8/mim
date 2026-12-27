@@ -135,20 +135,44 @@ test('HTTPS reconnect verifies a lost ACK again without repeating a pending invi
 
 test('a full page recovers from repeated dropped ACKs without blocking the next page', () =>
   withHome(async s => {
+    const page = Array.from({length:100}, (_, i) => 'r' + i);
+    const retry = Promise.withResolvers(), last = Promise.withResolvers();
     s.receipts(101);
     s.drop = true;
+    s.ackGate = retry.promise;
     s.start();
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      await s.until(() => s.calls.length >= attempt);
+    try {
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        await s.until(() => s.calls[attempt - 1]?.aborted);
+        assert.equal(s.calls.length, attempt);
+        assert.equal(s.acked.size, 0);
+        if (attempt === 3) s.drop = false;
+        s.poll();
+      }
+      await s.until(() => s.calls.length === 4);
       assert.equal(s.acked.size, 0);
-      if (attempt === 3) s.drop = false;
-      s.poll();
-    }
-    await s.until(() => s.acked.size === 100);
-    s.poll();
+      assert.equal(s.polls, 4);
+      // The confirmed retry can advance the page faster than the fixture's
+      // sampling interval. Hold only the final ACK while inspecting that boundary.
+      s.ackGate = last.promise;
+      retry.resolve();
+      await s.until(() => s.calls.length === 5);
+      assert.equal(s.polls, 5);
+      assert.deepEqual([...s.acked], page);
+      assert.ok(s.calls[3].end <= s.calls[4].at);
+      const lookups = s.identities;
+      s.poll(); // An explicit wake while the final ACK is pending must be harmless.
+      await s.until(() => s.identities > lookups);
+      assert.equal(s.polls, 6);
+      assert.deepEqual([...s.acked], page);
+    } finally { retry.resolve(); last.resolve(); }
     await s.until(() => s.acked.size === 101);
-    assert.deepEqual(s.calls.map(c => c.ids.length), [100, 100, 100, 100, 1]);
-    assert.equal(records(s).filter(row => row.patch?.status === 'delivered').length, 101);
+    assert.deepEqual([...s.acked], [...page, 'r100']);
+    assert.deepEqual(s.calls.map(c => c.ids), [page, page, page, page, ['r100']]);
+    assert.ok(s.calls.every(c => c.ids.every(id => c.persisted.includes(id))));
+    const delivered = records(s).filter(row => row.patch?.status === 'delivered');
+    assert.equal(delivered.length, 101);
+    assert.equal(new Set(delivered.map(row => row.id)).size, 101);
   }, { rows:101 }));
 
 test('an overlapping poll only ACKs new completions while earlier ACKs are slow', () =>
