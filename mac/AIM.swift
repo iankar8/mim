@@ -931,7 +931,7 @@ final class SetupWindowController: NSObject, NSTextFieldDelegate {
         let link = app.appDir + "/" + bin
         try? app.fm.removeItem(atPath: link)
         guard (try? app.fm.createSymbolicLink(atPath: link, withDestinationPath: url.path)) != nil else { return }
-        app.agentDirs.insert(app.appDir, at: 0)
+        app.agentDirs.primary.insert(app.appDir, at: 0)
       }
       agents = [bin]
       rebuildChips()
@@ -1615,7 +1615,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     }
   }
 
-  var agentDirs: [String] = []
+  var agentDirs = (primary: [String](), recovered: [String]())
   var lastDetectDiag = ""
 
   // Scan Claude Desktop embedded Claude Code, native installer versions, VS Code / Cursor extensions, and common CLI bins.
@@ -1651,13 +1651,13 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     return extra
   }
 
-  func probeShell(_ shell: String, _ args: [String], timeout: TimeInterval = 4) -> (paths: [String], timedOut: Bool) {
-    guard fm.isExecutableFile(atPath: shell) else { return ([], false) }
+  func probeShell(_ shell: String, _ args: [String], timeout: TimeInterval = 4) -> (paths: [String], timedOut: Bool, prefixOrder: [Int]?) {
+    guard fm.isExecutableFile(atPath: shell) else { return ([], false, nil) }
     let p = Process(); p.launchPath = shell; p.arguments = args
     let out = Pipe(); p.standardInput = FileHandle.nullDevice; p.standardOutput = out; p.standardError = FileHandle.nullDevice
     let exited = DispatchSemaphore(value: 0)
     p.terminationHandler = { _ in exited.signal() }
-    guard (try? p.run()) != nil else { return ([], false) }
+    guard (try? p.run()) != nil else { return ([], false, nil) }
     let reader = out.fileHandleForReading
     defer { reader.closeFile() }
     var fd = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
@@ -1667,15 +1667,16 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     var retained = 0, malformed = false
     // Only compact on overflow. Discovery needs one representative per directory,
     // ordered by its last occurrence. Compare UTF-8 bytes to preserve spelling.
-    var compact = [[UInt8]: (path: String, last: Int)](), position = 0
-    func rememberDirectory(_ path: String) {
+    // A repeat after the original byte limit must not promote an existing install.
+    var compact = [[UInt8]: (path: String, last: Int, prefixLast: Int)](), position = 0
+    func rememberDirectory(_ path: String, inPrefix: Bool) {
       guard retained <= outputLimit else { return }
       let key = Array((path as NSString).deletingLastPathComponent.utf8)
       if let previous = compact[key] {
-        compact[key] = (previous.path, position)
+        compact[key] = (previous.path, position, inPrefix ? position : previous.prefixLast)
       } else {
         retained += path.utf8.count + 1
-        if retained <= outputLimit { compact[key] = (path, position) }
+        if retained <= outputLimit { compact[key] = (path, position, inPrefix ? position : -1) }
       }
       position += 1
     }
@@ -1705,10 +1706,10 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
       } else {
         if !paths.isEmpty {
           retained = 0
-          paths.forEach(rememberDirectory)
+          paths.forEach { rememberDirectory($0, inPrefix: true) }
           paths.removeAll()
         }
-        rememberDirectory(path)
+        rememberDirectory(path, inPrefix: false)
       }
     }
 
@@ -1723,7 +1724,8 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         let running = p.isRunning
         let remaining = (deadline.uptimeNanoseconds - now.uptimeNanoseconds + 999_999) / 1_000_000
         if !running && afterExit == 0 { line.removeAll(); return }
-        let pending = !terminating && !line.isEmpty && line.count <= lineLimit && retained < outputLimit
+        // Compaction must not extend the post-exit wait past the original path budget.
+        let pending = !terminating && !line.isEmpty && line.count <= lineLimit && compact.isEmpty && retained < outputLimit
         let wait = running || pending
         let ready = poll(&fd, 1, wait ? Int32(min(50, remaining)) : 0)
         if ready == 0 {
@@ -1753,8 +1755,12 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     drain(until: .now() + timeout)
     let timedOut = p.isRunning
     if timedOut { p.terminate(); drain(until: .now() + .milliseconds(50), terminating: true) }
-    if !compact.isEmpty { paths = compact.values.sorted { $0.last < $1.last }.map(\.path) }
-    return (malformed ? [] : paths, timedOut)
+    if malformed { return ([], timedOut, nil) }
+    if compact.isEmpty { return (paths, timedOut, nil) }
+    let entries = compact.values.sorted { $0.last < $1.last }
+    let prefix = entries.indices.filter { entries[$0].prefixLast >= 0 }
+      .sorted { entries[$0].prefixLast < entries[$1].prefixLast }
+    return (entries.map(\.path), timedOut, prefix)
   }
 
   // Find Codex / Claude Code / OpenCode quickly via known macOS install folders + app bundles, with non-blocking shell fallback.
@@ -1781,13 +1787,23 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     dirs += findClaudeExtraDirs()
 
     // Repeated front insertion gave the last directory first priority.
-    func prepend(_ paths: [String]) {
-      var seen = Set<[UInt8]>()
-      let batch = paths.reversed().compactMap { path -> String? in
-        let dir = (path as NSString).deletingLastPathComponent
-        return seen.insert(Array(dir.utf8)).inserted ? dir : nil
+    var recoveryDirs: [String] = []
+    func prepend(_ paths: [String], _ prefix: [Int]?) {
+      func parent(_ path: String) -> String { (path as NSString).deletingLastPathComponent }
+      if let prefix {
+        // Extra paths must not suppress later shells or the native Claude fallback.
+        dirs.insert(contentsOf: prefix.reversed().map { parent(paths[$0]) }, at: 0)
+        let original = Set(prefix)
+        let extra = paths.indices.reversed().compactMap { original.contains($0) ? nil : parent(paths[$0]) }
+        recoveryDirs.insert(contentsOf: extra, at: 0)
+      } else {
+        var seen = Set<[UInt8]>()
+        let batch = paths.reversed().compactMap { path -> String? in
+          let dir = parent(path)
+          return seen.insert(Array(dir.utf8)).inserted ? dir : nil
+        }
+        dirs.insert(contentsOf: batch, at: 0)
       }
-      dirs.insert(contentsOf: batch, at: 0)
     }
     let hasBin = { (name: String) in dirs.contains { self.fm.isExecutableFile(atPath: $0 + "/" + name) } }
     var zshTmo = false
@@ -1796,16 +1812,16 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
       let cmd = "command -v codex 2>/dev/null; command -v claude 2>/dev/null; command -v opencode 2>/dev/null; command -v agy 2>/dev/null; command -v node 2>/dev/null"
       let r1 = probeShell("/bin/zsh", ["-lc", cmd], timeout: 4)
       zshTmo = r1.timedOut
-      prepend(r1.paths)
+      prepend(r1.paths, r1.prefixOrder)
       if !hasBin("codex") || !hasBin("claude") || !hasBin("opencode") || !hasBin("agy") {
         let r2 = probeShell("/bin/bash", ["-lc", cmd], timeout: 3)
-        prepend(r2.paths)
+        prepend(r2.paths, r2.prefixOrder)
       }
       if !hasBin("codex") || !hasBin("claude") || !hasBin("opencode") || !hasBin("agy") {
         // Last resort: interactive zsh with short 4s timeout (in case PATH is only in .zshrc, not .zprofile).
         let r3 = probeShell("/bin/zsh", ["-lic", cmd], timeout: 4)
         zshTmo = zshTmo || r3.timedOut
-        prepend(r3.paths)
+        prepend(r3.paths, r3.prefixOrder)
       }
     }
 
@@ -1833,16 +1849,20 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
       }
     }
 
-    var found: [String] = [], used: [String] = []
+    var found: [String] = [], used: [String] = [], recovered: [String] = []
     for a in ["codex", "claude", "opencode", "agy"] {
       if let d = dirs.first(where: { fm.isExecutableFile(atPath: $0 + "/" + a) }) {
         found.append(a); used.append(d)
       } else if a == "claude", dryRun, claudeNativeFound {
         found.append("claude")
+      } else if let d = recoveryDirs.first(where: { fm.isExecutableFile(atPath: $0 + "/" + a) }) {
+        found.append(a); recovered.append(d)
       }
     }
     if let n = dirs.first(where: { fm.isExecutableFile(atPath: $0 + "/node") }) { used.append(n) }
-    var seen = Set<String>(); agentDirs = used.filter { seen.insert($0).inserted }
+    else if let n = recoveryDirs.first(where: { fm.isExecutableFile(atPath: $0 + "/node") }) { recovered.append(n) }
+    var seen = Set<String>(), extra = Set<[UInt8]>()
+    agentDirs = (used.filter { seen.insert($0).inserted }, recovered.filter { extra.insert(Array($0.utf8)).inserted })
     let hasClaudeApp = fm.fileExists(atPath: "/Applications/Claude.app") ? 1 : 0
     let hasCcDir = fm.fileExists(atPath: home + "/Library/Application Support/Claude/claude-code") ? 1 : 0
     lastDetectDiag = "capp=\(hasClaudeApp) cc=\(hasCcDir) tmo=\(zshTmo ? 1 : 0)"
@@ -1850,7 +1870,9 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
   }
 
   func writeServicePlist(agents: [String], handle: String? = nil, invite: String? = nil, pairOnly: Bool = false, autoMcp: Bool = true, autoPlaybook: Bool = false) -> String {
-    var env: [String: String] = ["PATH": ([appDir] + agentDirs + [home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin"]).joined(separator: ":"), "HOME": home,
+    // A recovered directory may contain other tools. Keep every old PATH entry first.
+    let dirs = agentDirs
+    var env: [String: String] = ["PATH": ([appDir] + dirs.primary + [home + "/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin"] + dirs.recovered).joined(separator: ":"), "HOME": home,
       "AIM_AGENTS": agents.joined(separator: ","), "AIM_HOME_DIR": dataDir, "AIM_KEY_NS": keyNs, "AIM_PORT": String(port), "AIM_RELAY": relay,
       "AIM_UI_DIR": appDir + "/ui"]
     if let handle { env["AIM_HANDLE"] = handle }
