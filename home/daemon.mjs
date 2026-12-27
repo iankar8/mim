@@ -1,5 +1,5 @@
 import {release as osRelease} from 'node:os';// MIM home daemon (Mac): live relay connection, policy, agent adapters, local API for the menu bar app.
-import http from 'node:http';import {execFile} from 'node:child_process';import {readFileSync,writeFileSync,mkdirSync,existsSync,chmodSync,readdirSync,statSync,renameSync,rmSync} from 'node:fs';import * as fsp from 'node:fs/promises';import path from 'node:path';import {randomBytes} from 'node:crypto';
+import http from 'node:http';import {execFile} from 'node:child_process';import {readFileSync,writeFileSync,mkdirSync,existsSync,chmodSync,readdirSync,statSync,renameSync,rmSync} from 'node:fs';import * as fsp from 'node:fs/promises';import path from 'node:path';import {randomBytes,createHash} from 'node:crypto';
 import {track} from './track.mjs';import * as A from '../client/aim.mjs';import {Home} from '../client/home.mjs';import {getSecret,setSecret,delSecret} from './keychain.mjs';import {adapters,baseAgent,wrap,isSubstantiveMessage,classifyAgentError,parseResetTime,canaryInfo,markCanaryAlive,getBinding,setBinding,listRecentSessionsAsync,getThreadStatsAsync,apiFallbackReply,getExecPolicy,setExecPolicy,buildResumeCommand,resolveSessionTarget,buildSigninCommand} from './adapters.mjs';import {screenAll,screen} from './screen.mjs';import {bus} from './bus.mjs';import {checkUpdate,getPendingUpdate,applyStagedUpdate,shouldAutoApply,getSystemIdleSecondsAsync,isAppRunningAsync,processAnnouncement,dismissAnnouncement,getActiveAnnouncement,VERSION} from './update.mjs';import {phoneChannel} from './phone.mjs';import {createThreads} from './threads.mjs';import {ensureMcpConfig,mcpStatus,removeMcpConfig,ensurePlaybook,removePlaybook,playbookStatus} from './mcp-install.mjs';import {LONG_JOB_THRESHOLD_MS,agentLabel,sanitizeNoticeAction,createNoticeGate,loadProactiveState,dismissSuggestionInDir,pushAgentSuggestion,markCollisionNotified,markCollisionSynced,loadTaskMeta,setTaskMeta,clearTaskDefer,isOnAcPowerAsync,shouldRunIdleQueue,createQuotaWatchdog,createGitDirtyScanner,selectCouncilAgents,detectRepoCollisions,computeSuggestions} from './proactive.mjs';
 import {projectsRoot,ensureProjectsRepo,listProjects,readProject,createProject,updateProjectRaw,applyProjectDelta,getProjectHistory,getProjectDiff,restoreProjectVersion,syncProject,pickIdleSyncCandidate,loadProjectsConfig,saveProjectsConfig,checkProjectFreshness,updateWorkingRules,EMBLEM_SHAPES,EMBLEM_COLORS} from './projects.mjs';
 import {createHarness} from './harness.mjs';
@@ -73,7 +73,19 @@ const noticeGate=createNoticeGate({emitNotice,quietHours:process.env.AIM_QUIET_H
 const notice=(id,title,body,action=null,opts={})=>{void noticeGate.notify(id,title,body,action,opts);};
 const quotaWatchdog=createQuotaWatchdog({dir:DIR});
 const gitDirtyScanner=createGitDirtyScanner();
+// Counts idle tasks the relay accepted this session. Failed attempts do not use up the
+// per-session limit; IDLE_SEND_MAX_ATTEMPTS bounds them per task instead.
 let idleQueueRunsThisSession=0;
+// One idle send in flight at a time. Tasks the relay accepted stay here, so a failed
+// task-meta write after an accept cannot cause a resend in this session.
+let idleSendTask=null;const idleAccepted=new Set();
+const IDLE_SEND_MAX_ATTEMPTS=+(process.env.AIM_IDLE_SEND_MAX||5),IDLE_SEND_BACKOFF_MS=60e3,IDLE_SEND_BACKOFF_CAP_MS=8*60e3;
+// The relay keeps one row per message id and home (INSERT OR IGNORE), and the receiving home
+// skips ids it has handled. A retry under the same id is therefore delivered at most once. The id
+// comes from the task and its content, so an edited task never goes out under the old id.
+const idleSendId=(taskId,j)=>'it_'+createHash('sha256').update(JSON.stringify([taskId,j.to_agent,String(j.title||'').slice(0,200),String(j.text||'').slice(0,6000)])).digest('hex').slice(0,32);
+// A task left sending:true by a crash is due at once. After a failure, wait 1, 2, 4, 8 min.
+const idleSendDue=(taskId,j,now)=>!j.send_failed&&!idleAccepted.has(taskId)&&!(j.attempts>0&&!j.sending&&now<(j.last_attempt_at||0)+Math.min(IDLE_SEND_BACKOFF_CAP_MS,IDLE_SEND_BACKOFF_MS*2**(j.attempts-1)));
 const outgoing=()=>load('outgoing.json',{});
 const screens=new Map();async function screened(m){if(!screens.has(m.id)){screens.set(m.id,screenAll(String(m.body?.text??'')+(m.body?.attachment?' [attachment: '+m.body.attachment.name+']':'')));capMap(screens,200);}return screens.get(m.id);}
 async function sendSupport(j){const snap={handle:sec.handle,home:sec.home.home_id,agents:Object.fromEntries(Object.entries(status.agents).map(([k,v])=>[k,v.state])),last_poll:status.last_poll,last_error:status.last_error,recent:status.recent.slice(0,10).map(e=>({outcome:e.outcome,agent:e.agent,t:e.t}))};
@@ -1441,7 +1453,9 @@ function serve(){http.createServer(async(req,res)=>{
         const res=await createTaskInternal({from:a.from,to_agent:a.to_agent,title:a.title,text:a.text,lease_s:a.lease_s,defer:a.defer==='idle'?'idle':undefined});
         return send(200,res);}
       if(['claim','done','release'].includes(op)){if(!adapters[a.agent])return send(400,{error:'unknown agent'});const r=await home.api('/v2/task/'+op,{id:a.id,agent:a.agent,lease_s:a.lease_s});log({task_id:a.id,outcome:'task_'+op,agent:a.agent});refreshTasks();return send(200,r);}
-      if(['close','reopen','delete'].includes(op)){const r=await home.api('/v2/task/'+op,{id:a.id});log({task_id:a.id,outcome:'task_'+op+'_by_ian'});refreshTasks();return send(200,r);}
+      if(['close','reopen','delete'].includes(op)){const r=await home.api('/v2/task/'+op,{id:a.id});
+        // A closed or deleted task must not go out later from the idle queue.
+        if(op!=='reopen'&&loadTaskMeta(DIR)[a.id]?.defer==='idle')setTaskMeta(DIR,a.id,{defer:null,cancelled_at:Date.now()});log({task_id:a.id,outcome:'task_'+op+'_by_ian'});refreshTasks();return send(200,r);}
       if(op==='rename'){const title=String(a.title||'').trim();if(!a.id||!title)return send(400,{error:'need id and title'});const tt=load('task-titles.json',{});tt[a.id]=title.slice(0,200);save('task-titles.json',tt);return send(200,{ok:true});}
       if(op==='run-now'){
         const id=String(a.id||'').trim();
@@ -1474,7 +1488,7 @@ function serve(){http.createServer(async(req,res)=>{
         refreshTasks();
         return send(200,{ok:true,id,to_agent:toAgent});
       }
-      if(op==='list'){const r=await home.api('/v2/task/list');const meta=loadTaskMeta(DIR);return send(200,{tasks:mapWithTitles(r.tasks,(t,title)=>({...t,title,...(meta[t.id]?.defer?{defer:meta[t.id].defer}:{})}))});}}
+      if(op==='list'){const r=await home.api('/v2/task/list');const meta=loadTaskMeta(DIR);return send(200,{tasks:mapWithTitles(r.tasks,(t,title)=>({...t,title,...(meta[t.id]?.defer?{defer:meta[t.id].defer}:{}),...(meta[t.id]?.defer==='idle'&&meta[t.id].send_failed?{idle_send:'failed'}:{})}))});}}
     catch(e){return send(e.status||502,{error:String(e.message).slice(0,160)});}
     return send(404,{error:'unknown task call'});}
   // "Message Ian": one built-in support thread, text only. Diagnostics are attached only when the user ticks the box.
@@ -1814,9 +1828,9 @@ async function proactiveTick(){
   }catch{}
   try{
     if(process.env.AIM_IDLE_QUEUE!=='0'){
-      const meta=loadTaskMeta(DIR);
-      const pendingIdle=Object.entries(meta).filter(([,v])=>v&&v.defer==='idle'&&!v.dispatched&&v.to_agent&&v.to_agent!=='me'&&adapters[v.to_agent]);
-      if(pendingIdle.length){
+      const meta=loadTaskMeta(DIR),now0=Date.now();
+      const pendingIdle=Object.entries(meta).filter(([id,v])=>v&&v.defer==='idle'&&!v.dispatched&&v.to_agent&&v.to_agent!=='me'&&adapters[v.to_agent]&&idleSendDue(id,v,now0));
+      if(pendingIdle.length&&!idleSendTask){
         const readings=async()=>{const [idleSeconds,onAcPower]=await Promise.all([getSystemIdleSecondsAsync(),isOnAcPowerAsync()]);return {idleSeconds,onAcPower};};
         const ready=r=>shouldRunIdleQueue({...r,runsThisSession:idleQueueRunsThisSession,busy:busy.size>0||(status.working||[]).length>0}).run;
         let r=await readings();
@@ -1833,15 +1847,33 @@ async function proactiveTick(){
             r=eligible()&&verified()?await readings():null;
           }
           // Overlapping ticks share one check. No await from these final checks to the
-          // mark, so only one tick sees the job pending, fresh and still idle on power.
+          // in-progress mark, so only one tick sees the job pending, fresh and still idle on power.
           const job=loadTaskMeta(DIR)[taskId];
-          if(r&&ready(r)&&eligible()&&verified()&&job?.defer==='idle'&&!job.dispatched&&job.to_agent===target){
-            setTaskMeta(DIR,taskId,{dispatched:true,dispatched_at:Date.now()});
-            idleQueueRunsThisSession++;
+          if(!idleSendTask&&r&&ready(r)&&eligible()&&verified()&&job?.defer==='idle'&&!job.dispatched&&job.to_agent===target&&idleSendDue(taskId,job,Date.now())){
+            const title=String(job.title||'').slice(0,200),text=String(job.text||'').slice(0,6000);
+            // Edited since the last attempt: new content, new id, fresh attempt count. The old
+            // body was either refused (never accepted) or its fate is unknown; in that case the
+            // agent may get both versions of the same task id, never the old one twice.
+            const sendId=idleSendId(taskId,job),changed=!!job.send_id&&job.send_id!==sendId,attempts=(changed?0:job.attempts||0)+1;
+            // Mark the attempt before sending. If this write throws, the catch below skips the send.
+            setTaskMeta(DIR,taskId,{sending:true,send_id:sendId,attempts,last_attempt_at:Date.now()});
+            idleSendTask=taskId;
             const from=job.from&&adapters[job.from]?job.from:Object.keys(adapters)[0];
-            await home.send(from,sec.handle,target,{task:{id:taskId,title:String(job.title||'').slice(0,200),text:String(job.text||'').slice(0,6000)}});
-            persistHome();
-            log({outcome:'idle_task_dispatched',task_id:taskId,to:target});
+            let err=null;
+            try{await home.send(from,sec.handle,target,{task:{id:taskId,title,text}},sendId);}catch(e){err=e;}finally{idleSendTask=null;}
+            if(!err){
+              idleAccepted.add(taskId);idleQueueRunsThisSession++;
+              // Only mark an entry that still exists; a deleted task is not recreated.
+              try{if(loadTaskMeta(DIR)[taskId])setTaskMeta(DIR,taskId,{sending:false,dispatched:true,dispatched_at:Date.now()});}catch{}
+              log({outcome:'idle_task_dispatched',task_id:taskId,to:target,attempts});
+              persistHome();
+            }else{
+              // Stays queued for a later tick (see idleSendDue). After the last attempt, stop and say so.
+              const stop=attempts>=IDLE_SEND_MAX_ATTEMPTS,error=String(err?.message||err).slice(0,120);
+              try{if(loadTaskMeta(DIR)[taskId])setTaskMeta(DIR,taskId,{sending:false,last_error:error,...(stop?{send_failed:true}:{})});}catch{}
+              log({outcome:stop?'idle_task_send_stopped':'idle_task_send_failed',task_id:taskId,to:target,attempts,error});
+              if(stop)notice('idle_send_'+taskId,'Idle task not sent',`"${title}" for ${agentLabel(target)} could not be delivered after ${attempts} tries. Use Run now in Tasks to send it.`);
+            }
           }
         }
       }

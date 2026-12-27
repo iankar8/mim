@@ -258,7 +258,9 @@ for(const evidence of ['restored','invalidated','no queued work','invalidated wi
       AIM_PORT:String(port),AIM_RELAY:'http://127.0.0.1:1',AIM_NO_UPDATE:'1',AIM_NO_TRACK:'1',AIM_NO_RELAUNCH:'1',
       AIM_NO_MCP_AUTOCONFIG:'1',AIM_PROJECTS_IDLE_SYNC:'0',AIM_SELFTEST:'0',FAKE_FAIL:evidence==='superseded check'?'':'quota'}});
   t.after(async()=>{if(child.exitCode===null&&!child.signalCode){const exit=once(child,'exit');child.kill();await exit;}});
-  const pending=()=>queued?!JSON.parse(readFileSync(file('task-meta.json'),'utf8')).job.dispatched:!existsSync(file('task-meta.json'));
+  // The relay here is unreachable, so a released job records a send attempt but is not
+  // marked dispatched. Pending means the gate never let it out: no attempt, no dispatch.
+  const pending=()=>queued?(j=>!j.dispatched&&!j.attempts)(JSON.parse(readFileSync(file('task-meta.json'),'utf8')).job):!existsSync(file('task-meta.json'));
   async function untilState(expected,queuedUntil=true){
     const end=Date.now()+6000;
     for(;;){
