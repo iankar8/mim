@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { pathToFileURL } from 'node:url';
 import * as A from '../client/aim.mjs';
 import { Home } from '../client/home.mjs';
 import { httpFetch } from '../home/net.mjs';
@@ -248,15 +249,9 @@ test('a canceled inbox read closes its socket while a second call still complete
   assert.deepEqual(f.acks, []);
 });
 
-test('daemon deadline closes a stalled directory body before recovery without ACKing a partial page', async t => {
-  const f = await fixture(t), opts = localHome(t, f);
-  Object.assign(opts.env, {AIM_PORT: '0', AIM_AGENTS: ',', AIM_POLL_MS: '150'});
-  const ids = ['alice', 'carol'].map((h, i) => f.add(h, {receipt: 'delivered', for: 'm' + i}, 'claude', 'me'));
-  const rows = ids.map((_, i) => ({id: 'm' + i, thread: 'codex', text: 'item', at: Date.now(), status: 'sent'}));
-  const log = join(opts.cwd, 'threads.jsonl');
-  writeFileSync(log, rows.map(r => JSON.stringify(r)).join('\n') + '\n');
+function deadlineDaemon(opts) {
   const inject = join(opts.cwd, 'deadline.cjs');
-  // Fire the real 30s deadline callback on demand after the second lookup starts.
+  // Fire the real 30s deadline callback on demand after the stalled lookup starts.
   writeFileSync(inject, `
     const original = globalThis.setTimeout;
     globalThis.setTimeout = (fn, ms, ...args) => {
@@ -265,9 +260,19 @@ test('daemon deadline closes a stalled directory body before recovery without AC
       return timer;
     };
   `);
+  return spawn(process.execPath, ['--require', inject, main], {...opts, stdio: ['ignore', 'ignore', 'pipe', 'ipc']});
+}
+
+test('daemon deadline closes a stalled first directory body without ACKing anything before recovery', async t => {
+  const f = await fixture(t), opts = localHome(t, f);
+  Object.assign(opts.env, {AIM_PORT: '0', AIM_AGENTS: ',', AIM_POLL_MS: '150'});
+  const ids = ['alice', 'carol'].map((h, i) => f.add(h, {receipt: 'delivered', for: 'm' + i}, 'claude', 'me'));
+  const rows = ids.map((_, i) => ({id: 'm' + i, thread: 'codex', text: 'item', at: Date.now(), status: 'sent'}));
+  const log = join(opts.cwd, 'threads.jsonl');
+  writeFileSync(log, rows.map(r => JSON.stringify(r)).join('\n') + '\n');
   let closed = false, reached = false, early;
   f.stall = (req, res) => {
-    if (req.url !== '/v2/identity/carol' || closed) return false;
+    if (req.url !== '/v2/identity/alice' || closed) return false;
     res.writeHead(200, {'content-length': 500});
     res.write('{"identity_key":');
     if (!reached) {
@@ -280,7 +285,7 @@ test('daemon deadline closes a stalled directory body before recovery without AC
     }
     return true;
   };
-  const child = spawn(process.execPath, ['--require', inject, main], {...opts, stdio: ['ignore', 'ignore', 'pipe', 'ipc']});
+  const child = deadlineDaemon(opts);
   let error = '';
   child.stderr.on('data', b => error += b);
   try {
@@ -295,6 +300,103 @@ test('daemon deadline closes a stalled directory body before recovery without AC
     assert.deepEqual(f.acks.slice().sort(), ids);
     const records = readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse);
     assert.deepEqual(records.filter(r => r._op === 'patch').map(r => r.id), ['m0', 'm1']);
+  } finally {
+    if (child.exitCode === null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
+  }
+});
+
+for (const failSave of [false, true]) test(failSave
+  ? 'a failed pin save at the deadline retains all rows and still surfaces the alert and warning'
+  : 'the deadline commits only resolved rows, retains held and replay IDs and surfaces the original alerts once', async t => {
+  const f = await fixture(t), opts = localHome(t, f);
+  const reserve = createServer(), port = await listen(reserve);
+  await new Promise(resolve => reserve.close(resolve));
+  Object.assign(opts.env, {AIM_PORT: String(port), AIM_AGENTS: 'local', AIM_POLL_MS: '200'});
+  const file = name => join(opts.cwd, name);
+  const rows = ['m0', 'm1'].map(id => ({id, thread: 'local', text: 'item', at: Date.now(), status: 'sent'}));
+  rows[0].reactions = [{emoji: '👀', from: '@alice/claude', at: Date.now()}];
+  writeFileSync(file('threads.jsonl'), rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+  const first = f.add('carol', {receipt: 'delivered', for: 'm0'}, 'claude', 'me');
+  const held = f.add('carol', {text: 'hold for approval'}, 'claude', 'local');
+  const invalid = f.add('carol');
+  f.messages.at(-1).to_agent = 'wrong';
+  const reaction = f.add('alice', {reaction: {emoji: '👀', for: 'm0'}}, 'claude', 'me');
+  const job = f.add('alice', {text: 'already done'}, 'claude', 'local');
+  const last = f.add('alice', {receipt: 'delivered', for: 'm1'}, 'claude', 'me');
+  writeFileSync(file('handled.json'), JSON.stringify([reaction, job, ...Array.from({length: 1998}, (_, i) => 'old' + i)]));
+  f.warning = {status: 'expired'};
+  f.alerts = [{id: 'one'}];
+  let stalled = false, closed = false, recover, polls = 0;
+  f.stall = (req, res) => {
+    if (req.url === '/v2/inbox' && ++polls === 2) {
+      // Until the test releases this response nothing can be processed by a fresh poll.
+      recover = () => res.end(JSON.stringify({messages: f.messages.filter(m => !f.acks.includes(m.id))}));
+      return true;
+    }
+    if (req.url !== '/v2/identity/alice' || stalled) return false;
+    stalled = true;
+    res.once('close', () => { closed = true; });
+    res.writeHead(200, {'content-length': 500});
+    res.write('{"identity_key":');
+    return true;
+  };
+  const child = deadlineDaemon(opts);
+  const waitFor = async check => {
+    const end = Date.now() + 10000;
+    while (!check()) {
+      assert.equal(child.exitCode, null);
+      assert.ok(Date.now() < end, 'daemon did not reach the next verification stage');
+      await sleep(15);
+    }
+  };
+  const status = async () => (await fetch('http://127.0.0.1:' + port + '/api/status', {headers: {'x-aim-token': 'fake'}})).json();
+  const records = name => readFileSync(file(name), 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse);
+  const patches = () => records('threads.jsonl').filter(m => m._op === 'patch').map(m => m.id);
+  const occurrences = outcome => records('events.jsonl').filter(e => e.outcome === outcome).length;
+  try {
+    await waitFor(() => stalled);
+    assert.deepEqual(f.acks, []);
+    assert.deepEqual(patches(), []);
+    // Break only the disposable home's persistence while this poll is stalled.
+    const mac = process.platform === 'darwin';
+    const target = file(mac ? 'security' : 'secrets/bench.json'), original = readFileSync(target);
+    if (failSave) {
+      if (mac) writeFileSync(target, '#!/bin/sh\nexit 45\n');
+      else { rmSync(target); mkdirSync(target); }
+    }
+    child.send('expire');
+    await waitFor(() => closed && recover && occurrences('delivery_alert') === 1 &&
+      (failSave || (f.acks.includes(first) && occurrences('held_flagged') + occurrences('held_for_ian') === 1)));
+    const partial = await status();
+    assert.match(partial.last_error, /timeout 30s/);
+    assert.equal(partial.last_poll, null);
+    assert.deepEqual(partial.held.map(h => h.id), failSave ? [] : [held]);
+    assert.equal(occurrences('cert_warning'), 1);
+    assert.equal(occurrences('rejected'), failSave ? 0 : 1);
+    assert.deepEqual(f.acks, failSave ? [] : [invalid, first]);
+    assert.deepEqual(patches(), failSave ? [] : ['m0']);
+    const saved = JSON.parse(readFileSync(file('handled.json')));
+    assert.equal(saved.length, 2000);
+    assert.equal(saved.includes(first), !failSave);
+    assert.ok(saved.includes(reaction) && saved.includes(job));
+    assert.ok(!saved.includes(last) && !saved.includes(held));
+    if (failSave) {
+      assert.match(partial.last_error, /Could not save MIM secret|EISDIR/);
+      if (!mac) rmSync(target, {recursive: true});
+      writeFileSync(target, original, {mode: 0o600});
+    } else {
+      const pins = JSON.parse(readFileSync(file('secrets/bench.json'))).home.pins;
+      assert.equal(pins.carol, f.docs.carol.identity_key);
+      assert.equal(pins.alice, undefined);
+    }
+    recover();
+    await waitFor(() => f.acks.includes(last));
+    assert.equal((await status()).last_error, null);
+    assert.deepEqual(patches(), ['m0', 'm1']);
+    assert.equal(records('threads.jsonl').some(m => m.id === job || m.patch?.reactions), false);
+    assert.deepEqual(f.acks.filter(id => id !== job && id !== reaction), [invalid, first, last]);
+    assert.equal(occurrences('delivery_alert'), 1);
+    assert.equal(occurrences('cert_warning'), 1);
   } finally {
     if (child.exitCode === null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
   }
@@ -669,4 +771,86 @@ test('one-shot releases its lock and abandons a stalled optional read or directo
   stage = null;
   assert.deepEqual((await run()).replies_to_you.map(m => m.id), [extra.other.id]);
   assert.deepEqual(f.acks, [extra.other.id]);
+});
+
+test('an interrupted optional lookup retains the first 100, the other sender and skipped replay IDs', async t => {
+  const f = await fixture(t), {page, extra} = blockedPage(f);
+  const controller = new AbortController();
+  let snapshot;
+  extra.held.push('skipped-replay');
+  const home = new Home({relay: f.relay, state: f.state, fetchImpl: async (url, opts) => {
+    if (url.endsWith('/inbox')) return Response.json(opts.method === 'POST' ? extra : page);
+    if (url.endsWith('/alice')) return Response.json({}, {status: 503});
+    controller.abort(new Error('deadline'));
+    return Response.json(f.docs.carol);
+  }});
+  await assert.rejects(home.inbox({signal: controller.signal, onPage: read => { snapshot = read; }}), /deadline/);
+  const box = snapshot();
+  assert.deepEqual(box.messages, []);
+  assert.deepEqual(box.rejected, []);
+  assert.deepEqual(box.deferred, [...page.messages.map(m => m.id), extra.other.id, 'skipped-replay']);
+  assert.deepEqual(home.st.pins, {});
+});
+
+test('a deadline cannot cross a deferred row or ACK the ID of an unfinished duplicate', async t => {
+  const f = await fixture(t);
+  const ids = [f.add('alice'), f.add('carol'), f.add('alice'), f.add('alice')];
+  for (const scenario of ['deferred', 'duplicate', 'ambiguous']) {
+    const controller = new AbortController();
+    const messages = structuredClone(f.messages);
+    if (scenario === 'duplicate') messages[1].id = ids[0];
+    if (scenario === 'ambiguous') { messages[0].id = '1'; messages[1].id = 1; }
+    let snapshot, lookups = 0;
+    const home = new Home({relay: f.relay, state: structuredClone(f.state), fetchImpl: async url => {
+      if (url.endsWith('/inbox')) return Response.json({messages, delivery_alerts: [{id: 'one'}]});
+      if (++lookups === 1) return Response.json(f.docs.alice);
+      if (scenario === 'deferred' && url.endsWith('/carol')) return Response.json({}, {status: 503});
+      controller.abort(new Error('deadline'));
+      return Response.json(f.docs.carol);
+    }});
+    // Ensure the final row needs a fresh directory instead of reusing Alice's first lookup.
+    messages[3].from_home = 'other';
+    const call = home.inbox({signal: controller.signal, onPage: read => { snapshot = read; }});
+    await assert.rejects(call, /deadline/);
+    const box = snapshot();
+    assert.deepEqual(box.messages.map(m => m.id), scenario === 'deferred' ? [ids[0]] : []);
+    assert.deepEqual(box.deferred, scenario === 'deferred' ? ids.slice(1) : messages.map(m => m.id));
+    assert.deepEqual(box.delivery_alerts, [{id: 'one'}]);
+    assert.deepEqual(box.rejected, []);
+  }
+});
+
+test('a transport that ignores cancellation cannot keep the daemon waiting for a finished prefix', async t => {
+  const f = await fixture(t), opts = localHome(t, f);
+  const prefix = f.add('carol', {receipt: 'delivered', for: 'm0'}, 'claude', 'me');
+  const pending = f.add('alice', {receipt: 'delivered', for: 'm1'}, 'claude', 'me');
+  const inject = join(opts.cwd, 'never.mjs');
+  writeFileSync(inject, `
+    import {Home} from ${JSON.stringify(new URL('../client/home.mjs', import.meta.url).href)};
+    const api = Home.prototype.api;
+    Home.prototype.api = function(path, ...args) {
+      if (path === '/v2/identity/alice') {
+        process.send('stuck');
+        return new Promise(() => {});
+      }
+      return api.call(this, path, ...args);
+    };
+  `);
+  Object.assign(opts.env, {AIM_PORT: '0', AIM_AGENTS: ',', AIM_POLL_MS: '150', NODE_OPTIONS: '--import=' + pathToFileURL(inject).href});
+  let polls = 0;
+  f.stall = req => { if (req.url === '/v2/inbox') polls++; return false; };
+  const child = deadlineDaemon(opts);
+  child.once('message', () => child.send('expire'));
+  try {
+    const end = Date.now() + 10000;
+    while (polls < 2 || !f.acks.length) {
+      assert.equal(child.exitCode, null);
+      assert.ok(Date.now() < end, 'daemon waited for an unresponsive transport');
+      await sleep(15);
+    }
+    assert.deepEqual(f.acks, [prefix]);
+    assert.ok(!JSON.parse(readFileSync(join(opts.cwd, 'handled.json'))).includes(pending));
+  } finally {
+    if (child.exitCode === null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
+  }
 });
