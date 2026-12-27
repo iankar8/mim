@@ -80,32 +80,80 @@ function blake2b(input, outlen = 24) {
 // --- NaCl HSalsa20 / Salsa20 / XSalsa20-Poly1305 (RFC 7539 / libsodium wire parity) ---
 const u32le = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
 const w32le = (b, o, v) => { b[o] = v; b[o + 1] = v >>> 8; b[o + 2] = v >>> 16; b[o + 3] = v >>> 24; };
-const rotl32 = (v, n) => ((v << n) | (v >>> (32 - n))) >>> 0;
+
+// Salsa20/20 core on int32 locals (same column/row quarter-rounds as the reference). `o` receives x (hsalsa) or x + j (salsa).
+// Signed int32 arithmetic has the same bit patterns as uint32 arithmetic mod 2^32.
+function salsa20Words(o, j, add) {
+  const j0 = j[0], j1 = j[1], j2 = j[2], j3 = j[3], j4 = j[4], j5 = j[5], j6 = j[6], j7 = j[7];
+  const j8 = j[8], j9 = j[9], j10 = j[10], j11 = j[11], j12 = j[12], j13 = j[13], j14 = j[14], j15 = j[15];
+  let x0 = j0, x1 = j1, x2 = j2, x3 = j3, x4 = j4, x5 = j5, x6 = j6, x7 = j7;
+  let x8 = j8, x9 = j9, x10 = j10, x11 = j11, x12 = j12, x13 = j13, x14 = j14, x15 = j15, u;
+  for (let i = 0; i < 10; i++) {
+    // column round: qr(0,4,8,12) qr(5,9,13,1) qr(10,14,2,6) qr(15,3,7,11)
+    u = (x0 + x12) | 0; x4 ^= (u << 7) | (u >>> 25);
+    u = (x4 + x0) | 0; x8 ^= (u << 9) | (u >>> 23);
+    u = (x8 + x4) | 0; x12 ^= (u << 13) | (u >>> 19);
+    u = (x12 + x8) | 0; x0 ^= (u << 18) | (u >>> 14);
+    u = (x5 + x1) | 0; x9 ^= (u << 7) | (u >>> 25);
+    u = (x9 + x5) | 0; x13 ^= (u << 9) | (u >>> 23);
+    u = (x13 + x9) | 0; x1 ^= (u << 13) | (u >>> 19);
+    u = (x1 + x13) | 0; x5 ^= (u << 18) | (u >>> 14);
+    u = (x10 + x6) | 0; x14 ^= (u << 7) | (u >>> 25);
+    u = (x14 + x10) | 0; x2 ^= (u << 9) | (u >>> 23);
+    u = (x2 + x14) | 0; x6 ^= (u << 13) | (u >>> 19);
+    u = (x6 + x2) | 0; x10 ^= (u << 18) | (u >>> 14);
+    u = (x15 + x11) | 0; x3 ^= (u << 7) | (u >>> 25);
+    u = (x3 + x15) | 0; x7 ^= (u << 9) | (u >>> 23);
+    u = (x7 + x3) | 0; x11 ^= (u << 13) | (u >>> 19);
+    u = (x11 + x7) | 0; x15 ^= (u << 18) | (u >>> 14);
+    // row round: qr(0,1,2,3) qr(5,6,7,4) qr(10,11,8,9) qr(15,12,13,14)
+    u = (x0 + x3) | 0; x1 ^= (u << 7) | (u >>> 25);
+    u = (x1 + x0) | 0; x2 ^= (u << 9) | (u >>> 23);
+    u = (x2 + x1) | 0; x3 ^= (u << 13) | (u >>> 19);
+    u = (x3 + x2) | 0; x0 ^= (u << 18) | (u >>> 14);
+    u = (x5 + x4) | 0; x6 ^= (u << 7) | (u >>> 25);
+    u = (x6 + x5) | 0; x7 ^= (u << 9) | (u >>> 23);
+    u = (x7 + x6) | 0; x4 ^= (u << 13) | (u >>> 19);
+    u = (x4 + x7) | 0; x5 ^= (u << 18) | (u >>> 14);
+    u = (x10 + x9) | 0; x11 ^= (u << 7) | (u >>> 25);
+    u = (x11 + x10) | 0; x8 ^= (u << 9) | (u >>> 23);
+    u = (x8 + x11) | 0; x9 ^= (u << 13) | (u >>> 19);
+    u = (x9 + x8) | 0; x10 ^= (u << 18) | (u >>> 14);
+    u = (x15 + x14) | 0; x12 ^= (u << 7) | (u >>> 25);
+    u = (x12 + x15) | 0; x13 ^= (u << 9) | (u >>> 23);
+    u = (x13 + x12) | 0; x14 ^= (u << 13) | (u >>> 19);
+    u = (x14 + x13) | 0; x15 ^= (u << 18) | (u >>> 14);
+  }
+  if (add) {
+    x0 = (x0 + j0) | 0; x1 = (x1 + j1) | 0; x2 = (x2 + j2) | 0; x3 = (x3 + j3) | 0;
+    x4 = (x4 + j4) | 0; x5 = (x5 + j5) | 0; x6 = (x6 + j6) | 0; x7 = (x7 + j7) | 0;
+    x8 = (x8 + j8) | 0; x9 = (x9 + j9) | 0; x10 = (x10 + j10) | 0; x11 = (x11 + j11) | 0;
+    x12 = (x12 + j12) | 0; x13 = (x13 + j13) | 0; x14 = (x14 + j14) | 0; x15 = (x15 + j15) | 0;
+  }
+  o[0] = x0; o[1] = x1; o[2] = x2; o[3] = x3; o[4] = x4; o[5] = x5; o[6] = x6; o[7] = x7;
+  o[8] = x8; o[9] = x9; o[10] = x10; o[11] = x11; o[12] = x12; o[13] = x13; o[14] = x14; o[15] = x15;
+}
+
+// Salsa20 input block: constants, 32-byte key, 16-byte input (nonce||counter for Salsa20, nonce16 for HSalsa20).
+function salsaState(key, inp) {
+  const j = new Int32Array(16);
+  j[0] = 0x61707865; j[5] = 0x3320646e; j[10] = 0x79622d32; j[15] = 0x6b206574;
+  for (let i = 0; i < 4; i++) {
+    j[1 + i] = u32le(key, i * 4);
+    j[11 + i] = u32le(key, 16 + i * 4);
+    j[6 + i] = u32le(inp, i * 4);
+  }
+  return j;
+}
 
 function salsaCore(out, inp, key, hsalsa) {
-  const x = new Uint32Array(16);
-  const s = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
-  x[0] = s[0]; x[5] = s[1]; x[10] = s[2]; x[15] = s[3];
-  for (let i = 0; i < 4; i++) {
-    x[1 + i] = u32le(key, i * 4);
-    x[11 + i] = u32le(key, 16 + i * 4);
-    x[6 + i] = u32le(inp, i * 4);
-  }
-  const j = x.slice();
-  const qr = (a, b, c, d) => {
-    x[b] ^= rotl32((x[a] + x[d]) >>> 0, 7);
-    x[c] ^= rotl32((x[b] + x[a]) >>> 0, 9);
-    x[d] ^= rotl32((x[c] + x[b]) >>> 0, 13);
-    x[a] ^= rotl32((x[d] + x[c]) >>> 0, 18);
-  };
-  for (let i = 0; i < 10; i++) {
-    qr(0, 4, 8, 12); qr(5, 9, 13, 1); qr(10, 14, 2, 6); qr(15, 3, 7, 11);
-    qr(0, 1, 2, 3); qr(5, 6, 7, 4); qr(10, 11, 8, 9); qr(15, 12, 13, 14);
-  }
+  const o = new Int32Array(16);
+  salsa20Words(o, salsaState(key, inp), !hsalsa);
   if (hsalsa) {
-    [0, 5, 10, 15, 6, 7, 8, 9].forEach((idx, i) => w32le(out, i * 4, x[idx]));
+    const idx = [0, 5, 10, 15, 6, 7, 8, 9];
+    for (let i = 0; i < 8; i++) w32le(out, i * 4, o[idx[i]]);
   } else {
-    for (let i = 0; i < 16; i++) w32le(out, i * 4, (x[i] + j[i]) >>> 0);
+    for (let i = 0; i < 16; i++) w32le(out, i * 4, o[i]);
   }
 }
 
@@ -115,45 +163,152 @@ function hsalsa20(key, nonce16) {
   return out;
 }
 
-const P1305 = (1n << 130n) - 5n;
-const leBigInt = (u) => { let v = 0n; for (let i = u.length - 1; i >= 0; i--) v = (v << 8n) | BigInt(u[i]); return v; };
+// Poly1305 (RFC 8439) with 10 limbs of 13 bits (poly1305-donna-16 layout, as in tweetnacl-js), exact in JS numbers.
+// Bounds per block: h[i] < 2^14.1 and 5*r[i] < 2^15.4, so every 5-term partial sum stays < 2^32 for the `>>> 13` carries.
+const le16 = (b, o) => b[o] | (b[o + 1] << 8);
+
+function poly1305Blocks(h, r, m, pos, end, hibit) {
+  const r0 = r[0], r1 = r[1], r2 = r[2], r3 = r[3], r4 = r[4], r5 = r[5], r6 = r[6], r7 = r[7], r8 = r[8], r9 = r[9];
+  const s1 = 5 * r1, s2 = 5 * r2, s3 = 5 * r3, s4 = 5 * r4, s5 = 5 * r5, s6 = 5 * r6, s7 = 5 * r7, s8 = 5 * r8, s9 = 5 * r9;
+  let h0 = h[0], h1 = h[1], h2 = h[2], h3 = h[3], h4 = h[4], h5 = h[5], h6 = h[6], h7 = h[7], h8 = h[8], h9 = h[9];
+  let t0, t1, t2, t3, t4, t5, t6, t7, c, d0, d1, d2, d3, d4, d5, d6, d7, d8, d9;
+  for (; pos + 16 <= end; pos += 16) {
+    t0 = le16(m, pos); t1 = le16(m, pos + 2); t2 = le16(m, pos + 4); t3 = le16(m, pos + 6);
+    t4 = le16(m, pos + 8); t5 = le16(m, pos + 10); t6 = le16(m, pos + 12); t7 = le16(m, pos + 14);
+    h0 += t0 & 0x1fff;
+    h1 += ((t0 >>> 13) | (t1 << 3)) & 0x1fff;
+    h2 += ((t1 >>> 10) | (t2 << 6)) & 0x1fff;
+    h3 += ((t2 >>> 7) | (t3 << 9)) & 0x1fff;
+    h4 += ((t3 >>> 4) | (t4 << 12)) & 0x1fff;
+    h5 += (t4 >>> 1) & 0x1fff;
+    h6 += ((t4 >>> 14) | (t5 << 2)) & 0x1fff;
+    h7 += ((t5 >>> 11) | (t6 << 5)) & 0x1fff;
+    h8 += ((t6 >>> 8) | (t7 << 8)) & 0x1fff;
+    h9 += (t7 >>> 5) | hibit;
+    // d = h * r mod 2^130 - 5 (limb i+j >= 10 wraps with factor 5), carried 13 bits at a time.
+    d0 = h0 * r0 + h1 * s9 + h2 * s8 + h3 * s7 + h4 * s6;
+    c = d0 >>> 13; d0 &= 0x1fff;
+    d0 += h5 * s5 + h6 * s4 + h7 * s3 + h8 * s2 + h9 * s1;
+    c += d0 >>> 13; d0 &= 0x1fff;
+    d1 = c + h0 * r1 + h1 * r0 + h2 * s9 + h3 * s8 + h4 * s7;
+    c = d1 >>> 13; d1 &= 0x1fff;
+    d1 += h5 * s6 + h6 * s5 + h7 * s4 + h8 * s3 + h9 * s2;
+    c += d1 >>> 13; d1 &= 0x1fff;
+    d2 = c + h0 * r2 + h1 * r1 + h2 * r0 + h3 * s9 + h4 * s8;
+    c = d2 >>> 13; d2 &= 0x1fff;
+    d2 += h5 * s7 + h6 * s6 + h7 * s5 + h8 * s4 + h9 * s3;
+    c += d2 >>> 13; d2 &= 0x1fff;
+    d3 = c + h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s9;
+    c = d3 >>> 13; d3 &= 0x1fff;
+    d3 += h5 * s8 + h6 * s7 + h7 * s6 + h8 * s5 + h9 * s4;
+    c += d3 >>> 13; d3 &= 0x1fff;
+    d4 = c + h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
+    c = d4 >>> 13; d4 &= 0x1fff;
+    d4 += h5 * s9 + h6 * s8 + h7 * s7 + h8 * s6 + h9 * s5;
+    c += d4 >>> 13; d4 &= 0x1fff;
+    d5 = c + h0 * r5 + h1 * r4 + h2 * r3 + h3 * r2 + h4 * r1;
+    c = d5 >>> 13; d5 &= 0x1fff;
+    d5 += h5 * r0 + h6 * s9 + h7 * s8 + h8 * s7 + h9 * s6;
+    c += d5 >>> 13; d5 &= 0x1fff;
+    d6 = c + h0 * r6 + h1 * r5 + h2 * r4 + h3 * r3 + h4 * r2;
+    c = d6 >>> 13; d6 &= 0x1fff;
+    d6 += h5 * r1 + h6 * r0 + h7 * s9 + h8 * s8 + h9 * s7;
+    c += d6 >>> 13; d6 &= 0x1fff;
+    d7 = c + h0 * r7 + h1 * r6 + h2 * r5 + h3 * r4 + h4 * r3;
+    c = d7 >>> 13; d7 &= 0x1fff;
+    d7 += h5 * r2 + h6 * r1 + h7 * r0 + h8 * s9 + h9 * s8;
+    c += d7 >>> 13; d7 &= 0x1fff;
+    d8 = c + h0 * r8 + h1 * r7 + h2 * r6 + h3 * r5 + h4 * r4;
+    c = d8 >>> 13; d8 &= 0x1fff;
+    d8 += h5 * r3 + h6 * r2 + h7 * r1 + h8 * r0 + h9 * s9;
+    c += d8 >>> 13; d8 &= 0x1fff;
+    d9 = c + h0 * r9 + h1 * r8 + h2 * r7 + h3 * r6 + h4 * r5;
+    c = d9 >>> 13; d9 &= 0x1fff;
+    d9 += h5 * r4 + h6 * r3 + h7 * r2 + h8 * r1 + h9 * r0;
+    c += d9 >>> 13; d9 &= 0x1fff;
+    c = (5 * c + d0) | 0; // carry out of 2^130 wraps to limb 0 times 5
+    d0 = c & 0x1fff;
+    d1 += c >>> 13;
+    h0 = d0; h1 = d1; h2 = d2; h3 = d3; h4 = d4; h5 = d5; h6 = d6; h7 = d7; h8 = d8; h9 = d9;
+  }
+  h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3; h[4] = h4; h[5] = h5; h[6] = h6; h[7] = h7; h[8] = h8; h[9] = h9;
+}
 
 function poly1305(msg, key32) {
-  const r = leBigInt(key32.subarray(0, 16)) & 0x0ffffffc0ffffffc0ffffffc0fffffffn;
-  const s = leBigInt(key32.subarray(16, 32));
-  let acc = 0n;
-  for (let i = 0; i < msg.length; i += 16) {
-    const chunk = msg.subarray(i, Math.min(i + 16, msg.length));
-    const n = leBigInt(chunk) | (1n << BigInt(chunk.length * 8));
-    acc = ((acc + n) * r) % P1305;
+  const rb = new Uint8Array(16); // copy (never mutate the caller's key), then clamp r &= 0x0ffffffc0ffffffc0ffffffc0fffffff
+  rb.set(key32.subarray(0, 16), 0);
+  rb[3] &= 15; rb[7] &= 15; rb[11] &= 15; rb[15] &= 15; rb[4] &= 252; rb[8] &= 252; rb[12] &= 252;
+  const k0 = le16(rb, 0), k1 = le16(rb, 2), k2 = le16(rb, 4), k3 = le16(rb, 6), k4 = le16(rb, 8), k5 = le16(rb, 10), k6 = le16(rb, 12), k7 = le16(rb, 14);
+  const r = [
+    k0 & 0x1fff, ((k0 >>> 13) | (k1 << 3)) & 0x1fff, ((k1 >>> 10) | (k2 << 6)) & 0x1fff, ((k2 >>> 7) | (k3 << 9)) & 0x1fff,
+    ((k3 >>> 4) | (k4 << 12)) & 0x1fff, (k4 >>> 1) & 0x1fff, ((k4 >>> 14) | (k5 << 2)) & 0x1fff, ((k5 >>> 11) | (k6 << 5)) & 0x1fff,
+    ((k6 >>> 8) | (k7 << 8)) & 0x1fff, (k7 >>> 5) & 0x1fff,
+  ];
+  const h = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  const full = msg.length - (msg.length % 16);
+  poly1305Blocks(h, r, msg, 0, full, 1 << 11); // full blocks: the appended 1 bit is bit 128 (limb 9, bit 11)
+  if (full < msg.length) { // final partial block: bytes || 0x01 || zeros, no 2^128 bit
+    const last = new Uint8Array(16);
+    last.set(msg.subarray(full), 0);
+    last[msg.length - full] = 1;
+    poly1305Blocks(h, r, last, 0, 16, 0);
   }
-  let tag = (acc + s) & ((1n << 128n) - 1n);
+  // Fully carry twice so every limb is < 2^13 (h < 2^130), then subtract p once if h >= p.
+  for (let pass = 0; pass < 2; pass++) {
+    let c = 0;
+    for (let i = 0; i < 10; i++) { h[i] += c; c = h[i] >>> 13; h[i] &= 0x1fff; }
+    h[0] += 5 * c;
+  }
+  const g = new Array(10);
+  let c = 5;
+  for (let i = 0; i < 10; i++) { g[i] = h[i] + c; c = g[i] >>> 13; g[i] &= 0x1fff; }
+  const mask = -c; // c === 1 iff h + 5 >= 2^130, i.e. h >= p: take g = h - p
+  for (let i = 0; i < 10; i++) h[i] = (h[i] & ~mask) | (g[i] & mask);
+  // Pack 130-bit h into eight 16-bit words (mod 2^128), add s, little-endian out.
+  const w = [
+    (h[0] | (h[1] << 13)) & 0xffff, ((h[1] >>> 3) | (h[2] << 10)) & 0xffff, ((h[2] >>> 6) | (h[3] << 7)) & 0xffff,
+    ((h[3] >>> 9) | (h[4] << 4)) & 0xffff, ((h[4] >>> 12) | (h[5] << 1) | (h[6] << 14)) & 0xffff,
+    ((h[6] >>> 2) | (h[7] << 11)) & 0xffff, ((h[7] >>> 5) | (h[8] << 8)) & 0xffff, ((h[8] >>> 8) | (h[9] << 5)) & 0xffff,
+  ];
   const out = new Uint8Array(16);
-  for (let i = 0; i < 16; i++) { out[i] = Number(tag & 0xffn); tag >>= 8n; }
+  let f = 0;
+  for (let i = 0; i < 8; i++) {
+    f = w[i] + le16(key32, 16 + 2 * i) + (f >>> 16);
+    out[2 * i] = f; out[2 * i + 1] = f >>> 8;
+  }
   return out;
 }
 
 function xsalsa20Xor(subkey, nonce8, input) {
-  const out = new Uint8Array(input.length);
+  const len = input.length;
+  const out = new Uint8Array(len);
   const polyKey = new Uint8Array(32);
-  const blk = new Uint8Array(64);
   const inp = new Uint8Array(16);
   inp.set(nonce8, 0);
-  let off = 0, ctr = 0;
+  const j = salsaState(subkey, inp); // counter words j[8], j[9] start at 0
+  const ks = new Int32Array(16);
   // Block 0: bytes 0..31 are Poly1305 key, bytes 32..63 XOR first 32 message bytes
-  salsaCore(blk, inp, subkey, false);
-  polyKey.set(blk.subarray(0, 32), 0);
-  const first = Math.min(32, input.length);
-  for (let i = 0; i < first; i++) out[i] = input[i] ^ blk[32 + i];
-  off = first;
-  while (off < input.length) {
+  salsa20Words(ks, j, true);
+  for (let i = 0; i < 8; i++) w32le(polyKey, i * 4, ks[i]);
+  const first = Math.min(32, len);
+  for (let i = 0; i < first; i++) out[i] = input[i] ^ (ks[8 + (i >> 2)] >>> ((i & 3) << 3));
+  let off = first, ctr = 0;
+  while (off < len) {
     ctr++;
-    w32le(inp, 8, ctr >>> 0);
-    w32le(inp, 12, Math.floor(ctr / 0x100000000) >>> 0);
-    salsaCore(blk, inp, subkey, false);
-    const n = Math.min(64, input.length - off);
-    for (let i = 0; i < n; i++) out[off + i] = input[off + i] ^ blk[i];
-    off += n;
+    j[8] = ctr | 0; // 64-bit little-endian block counter
+    j[9] = Math.floor(ctr / 0x100000000) | 0;
+    salsa20Words(ks, j, true);
+    if (len - off >= 64) {
+      for (let i = 0; i < 16; i++, off += 4) {
+        const k = ks[i];
+        out[off] = input[off] ^ k;
+        out[off + 1] = input[off + 1] ^ (k >>> 8);
+        out[off + 2] = input[off + 2] ^ (k >>> 16);
+        out[off + 3] = input[off + 3] ^ (k >>> 24);
+      }
+    } else {
+      for (let i = 0; off < len; i++, off++) out[off] = input[off] ^ (ks[i >> 2] >>> ((i & 3) << 3));
+    }
   }
   return { out, polyKey };
 }
