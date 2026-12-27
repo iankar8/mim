@@ -6,6 +6,8 @@ import * as crypto from '../relay/crypto.mjs';
 // Run the actual browser poll with isolated state, a synthetic relay and a controlled clock.
 const source = html.slice(html.indexOf('async function pollInbox()'), html.indexOf('async function sendEncrypted('));
 const persistence = html.slice(html.indexOf('function loadState()'), html.indexOf('function toast('));
+const webHome = html.slice(html.indexOf('async function ensureWebHome()'), html.indexOf('function cloudPromptFor('));
+const writers = html.slice(html.indexOf('async function sendEncrypted('), html.indexOf('function renderFeed()'));
 const makePage = new Function('localStorage', 'document', 'C', 'api', 'render', 'Date', 'toast', `
   const currentView = 'activity';
   const STORAGE_KEY = 'aim_web_account_v1';
@@ -13,8 +15,13 @@ const makePage = new Function('localStorage', 'document', 'C', 'api', 'render', 
   ${persistence}
   let state = loadState();
   const renderFeed = () => render(state);
+  let seq = 0;
+  const remoteHomes = [], refreshTasks = async () => {}, randHex = () => 'fixture' + ++seq;
+  ${webHome}
   ${source}
-  return { session: state, poll: pollInbox, replace(next) { state = next; } };
+  ${writers}
+  return { session: state, poll: pollInbox, replace(next) { state = next; },
+    send: (target = 'agent') => sendEncrypted(target, 'Outgoing'), task: () => createSharedTask('To do', 'agent') };
 `);
 const identity = crypto.newIdentity();
 const author = crypto.newDevice();
@@ -57,16 +64,20 @@ function page(session = account()) {
       return crypto.checkCert(pub, name, cert, now);
     },
     open(...args) { log.opened++; return crypto.open(...args); },
+    seal: crypto.seal, certify: crypto.certify,
   };
   const api = async (path, body, token) => {
     log.paths.push([path, token]);
     if (path === '/v2/identity/fixture') return relay.roster();
     if (path === '/v2/inbox') return relay.inbox();
     if (path === '/v2/ack') { events.push('ack ' + token); log.acks.push(body.ids); return relay.ack(); }
+    if (path === '/v2/send') return relay.send?.(body) ?? {};
+    if (path === '/v2/task/create') return relay.create?.(body) ?? {};
+    if (path === '/v2/home/cert') return relay.renew?.() ?? {};
     throw Error('Unexpected request');
   };
-  return {...makePage(storage, doc, C, api, render, {now: () => relay.now * 1000},
-    msg => notices.push(msg)), storage, relay, doc, log, events, notices};
+  const tab = () => makePage(storage, doc, C, api, render, {now: () => relay.now * 1000}, msg => notices.push(msg));
+  return {...tab(), tab, storage, relay, doc, log, events, notices};
 }
 
 test('hidden and signed-out pages stay idle; empty polls keep relay order without opening or checking messages', async () => {
@@ -431,4 +442,276 @@ test('an overlapping partial page leaves distinct work for a fresh delivery', as
   assert.equal(p.session.taskMeta.task.title, 'New');
   assert.deepEqual(p.session.messages.map(m => m.id), ['m1']);
   assert.deepEqual(p.session, JSON.parse(p.storage.value));
+});
+
+function secondSender() {
+  const second = crypto.newDevice();
+  const otherHome = {home_id: 'two', cert: crypto.certify(identity, {
+    handle, home_id: 'two', agents: ['other'], sign_key: second.sign_pub, box_key: second.box_pub,
+  }, 60, start)};
+  const other = {id: 'm2', from_home: 'two', envelope: crypto.seal(second,
+    {handle, home: 'two', agent: 'other'}, {handle, agent: 'me'}, device.box_pub, {text: 'Second'})};
+  return {otherHome, other};
+}
+
+test('conflicting sender directories leave overlapping batches pending for a fresh verified read', async () => {
+  const {otherHome, other} = secondSender();
+  for (const rows of [[item], [item, other]]) {
+    for (const releaseFirst of [false, true]) {
+      const p = page();
+      const full = () => ({homes: [homes[0], otherHome]});
+      p.relay.roster = full;
+      const release = await holdInbox(p, [item]);
+      p.relay.roster = () => ({homes: [otherHome]});
+      await deliverPending(p, rows);
+      if (releaseFirst) await release();
+      assert.deepEqual(p.events, []);
+      assert.equal(p.session.messages, undefined);
+      assert.equal(p.log.opened, rows.length - 1, 'no opening with the old directory');
+      p.relay.roster = full;
+      const ids = rows.map(m => m.id);
+      assert.deepEqual(await deliverPending(p, rows), ids);
+      if (!releaseFirst) await release();
+      assert.deepEqual(p.events, ['save test', 'render test', 'ack test']);
+      assert.deepEqual(p.log.acks, [ids]);
+      assert.deepEqual(JSON.parse(p.storage.value).messages.map(m => m.id), ids);
+    }
+  }
+});
+
+test('a stalled earlier directory cannot consume a disputed row or block a fresh poll', async () => {
+  const {otherHome, other} = secondSender();
+  for (const scenario of ['valid', 'reappears', 'absent']) {
+    const p = page(), gate = pause(p, 'roster');
+    const pending = p.poll();
+    await gate.started;
+    const full = {homes: [homes[0], otherHome]};
+    p.relay.roster = () => ({homes: [otherHome]});
+    const rows = scenario === 'valid' ? [other] : [item, other];
+    await deliverPending(p, rows);
+    if (scenario !== 'valid') {
+      assert.deepEqual(p.events, []);
+      if (scenario === 'reappears') p.relay.roster = () => full;
+      await deliverPending(p, rows);
+    }
+    assert.deepEqual(p.log.acks, [rows.map(m => m.id)]);
+    assert.deepEqual(p.session.messages.map(m => m.id), scenario === 'reappears' ? ['m1', 'm2'] : ['m2']);
+    gate.resume(full);
+    await pending;
+    assert.deepEqual(p.events, ['save test', 'render test', 'ack test']);
+    assert.deepEqual(JSON.parse(p.storage.value), p.session);
+  }
+});
+
+test('repeated overlap with an absent sender does not starve a valid message', async () => {
+  const p = page(), {otherHome, other} = secondSender();
+  p.relay.roster = () => ({homes: [otherHome]});
+  const first = await holdInbox(p, [item, other]);
+  const second = await holdInbox(p, [item, other]);
+  await first();
+  assert.deepEqual(p.events, []);
+  const third = await holdInbox(p, [item, other]);
+  const fourth = await holdInbox(p, [item, other]);
+  await third();
+  assert.deepEqual(p.log.acks, [['m1', 'm2']]);
+  assert.deepEqual(p.session.messages.map(m => m.id), ['m2']);
+  await second();
+  await fourth();
+  assert.deepEqual(p.events, ['save test', 'render test', 'ack test']);
+});
+
+test('a disputed batch stays pending even when its overlapping read has already ended', async () => {
+  const {otherHome, other} = secondSender();
+  for (const fault of ['quota', 'empty', 'none']) {
+    for (const olderFirst of [true, false]) {
+      const p = writerPage();
+      const full = () => ({homes: [homes[0], otherHome]});
+      p.relay.roster = full;
+      const older = await holdInbox(p, fault === 'empty' ? [] : [item]);
+      p.relay.roster = () => ({homes: [otherHome]});
+      const newer = await holdInbox(p, [item, other]);
+      if (!olderFirst) await newer();
+      p.storage.fail = fault === 'quota';
+      await older();
+      p.storage.fail = false;
+      if (olderFirst) await newer();
+      const accepted = olderFirst && fault === 'none';
+      assert.deepEqual(p.log.acks, accepted ? [['m1']] : []);
+      assert.deepEqual(JSON.parse(p.storage.value).messages.map(m => m.id), accepted ? ['m1'] : []);
+      p.relay.roster = full;
+      assert.deepEqual(await deliverPending(p, [item, other]), accepted ? ['m2'] : ['m1', 'm2']);
+      assert.deepEqual(p.log.acks.flat(), ['m1', 'm2']);
+      assert.deepEqual(p.tab().session.messages.map(m => m.id), ['m1', 'm2']);
+    }
+  }
+});
+
+function writerPage() {
+  const seed = {...account(), cloud: {agent: {}, other: {}}, messages: [], taskMeta: {}};
+  seed.webHome.cert = {payload: {expires_at: start + 86400}};
+  return page(seed);
+}
+
+function pause(p, step) {
+  const started = Promise.withResolvers(), reply = Promise.withResolvers();
+  p.relay[step] = () => { started.resolve(); return reply.promise; };
+  return {started: started.promise, resume: (value = {}) => reply.resolve(value)};
+}
+
+test('sibling sends and task writes preserve committed history before, during and after the ACK', async () => {
+  for (const action of ['send', 'task']) {
+    for (const phase of ['ack', 'complete', 'in-flight']) {
+      const p = writerPage(), sibling = p.tab();
+      const incomingTask = message('t1', {task: {id: 'incoming', title: 'Existing'}});
+      p.relay.inbox = () => ({messages: [item, incomingTask]});
+      if (phase === 'complete') {
+        await p.poll();
+        await sibling[action]();
+      } else {
+        const gate = pause(p, phase === 'ack' ? 'ack' : action === 'task' ? 'create' : 'send');
+        const pending = phase === 'ack' ? p.poll() : sibling[action]();
+        await gate.started;
+        await (phase === 'ack' ? sibling[action]() : p.poll());
+        gate.resume();
+        await pending;
+      }
+      const saved = JSON.parse(p.storage.value);
+      assert.deepEqual(saved.messages.map(m => m.id), action === 'send' ? ['m1', 'm_fixture1'] : ['m1']);
+      assert.equal(saved.taskMeta.incoming.title, 'Existing');
+      if (action === 'task') assert.equal(saved.taskMeta.t_fixture1.title, 'To do');
+      assert.deepEqual(sibling.session, saved);
+      assert.equal(p.log.saves, 2);
+      assert.deepEqual(p.log.acks, [['m1', 't1']]);
+      assert.equal(p.log.paths.filter(([path]) => path === '/v2/send').length, 1);
+    }
+  }
+});
+
+test('adopting sibling history retires stale titles and leaves distinct rows for fresh delivery', async () => {
+  const old = message('old', {task: {id: 'task', title: 'Old'}});
+  const latest = message('new', {task: {id: 'task', title: 'New'}});
+  for (const action of ['send', 'task']) {
+    for (const stage of ['roster', 'inbox']) {
+      const p = writerPage(), sibling = p.tab();
+      const gate = pause(p, stage);
+      const pending = p.poll();
+      await gate.started;
+      p.relay.roster = () => ({homes});
+      p.relay.inbox = () => ({messages: [old, latest]});
+      await sibling.poll();
+      await p[action]();
+      assert.equal(p.session.taskMeta.task.title, 'New');
+      const before = p.events.slice();
+      const calls = p.log.paths.length;
+      gate.resume(stage === 'roster' ? {homes} : {messages: [old, item]});
+      await pending;
+      assert.equal(p.log.paths.length, calls);
+      assert.deepEqual(p.events, before);
+      assert.deepEqual(p.log.acks, [['old', 'new']]);
+      assert.equal(p.tab().session.taskMeta.task.title, 'New');
+      assert.deepEqual(await deliverPending(p, [old, latest, item]), ['m1']);
+      const saved = p.tab().session;
+      assert.equal(saved.taskMeta.task.title, 'New');
+      assert.deepEqual(saved.messages.map(m => m.id), action === 'send' ? ['m_fixture1', 'm1'] : ['m1']);
+      if (action === 'task') assert.equal(saved.taskMeta.t_fixture1.title, 'To do');
+      assert.deepEqual(p.log.acks, [['old', 'new'], ['m1']]);
+    }
+  }
+});
+
+test('account replacement before a request or during directory lookup stops the send', async () => {
+  for (const action of ['send', 'task']) {
+    for (const snapshot of [null, JSON.stringify({...account(), handle: 'other'})]) {
+      const p = writerPage();
+      p.storage.value = snapshot;
+      await assert.rejects(p[action](), /reload/i);
+      assert.deepEqual(p.log.paths, []);
+      assert.equal(p.storage.value, snapshot);
+    }
+  }
+  const p = writerPage();
+  const gate = pause(p, 'roster');
+  const sending = p.send();
+  await gate.started;
+  p.replace(account());
+  gate.resume();
+  await assert.rejects(sending, /reload/i);
+  assert.deepEqual(p.log.paths, [['/v2/identity/fixture', undefined]]);
+});
+
+test('a changed account during renewal or title sharing prevents subsequent requests', async () => {
+  const p = page(), renew = pause(p, 'renew');
+  const pending = p.send();
+  await renew.started;
+  p.storage.value = null;
+  renew.resume();
+  await assert.rejects(pending, /reload/i);
+  assert.deepEqual(p.log.paths, [['/v2/home/cert', 'test']]);
+  assert.equal(p.storage.value, null);
+
+  const q = writerPage(), lookup = pause(q, 'roster');
+  const creating = q.task();
+  await lookup.started;
+  const replacement = JSON.stringify({...account(), handle: 'other'});
+  q.storage.value = replacement;
+  lookup.resume({homes});
+  await creating;
+  assert.deepEqual(q.log.paths, [['/v2/task/create', 'test'], ['/v2/identity/fixture', undefined]]);
+  assert.equal(q.storage.value, replacement);
+  assert.match(q.notices[0], /task created.*sharing.*not confirmed/i);
+});
+
+test('a successful remote write followed by a failed local save is reported without replay', async () => {
+  for (const action of ['send', 'task']) {
+    for (const change of ['quota', 'logout', 'switch', 'sibling']) {
+      const p = writerPage(), gate = pause(p, action === 'task' ? 'create' : 'send');
+      const pending = p[action]();
+      await gate.started;
+      if (change === 'quota') p.storage.fail = true;
+      if (change === 'logout') p.replace(null);
+      if (change === 'switch') p.replace(account());
+      if (change === 'sibling') p.storage.value = JSON.stringify({...account(), handle: 'new'});
+      const before = p.storage.value;
+      gate.resume();
+      await pending;
+      assert.equal(p.storage.value, before);
+      assert.deepEqual(p.session.messages, []);
+      assert.deepEqual(p.session.taskMeta, {});
+      assert.equal(p.log.saves, 0);
+      assert.equal(p.log.renders, 0);
+      assert.deepEqual(p.log.paths.map(([path]) => path), action === 'task'
+        ? ['/v2/task/create'] : ['/v2/identity/fixture', '/v2/send']);
+      assert.match(p.notices[0], action === 'task' ? /task created.*could not be saved/i : /message sent.*could not be saved/i);
+    }
+  }
+});
+
+test('broadcast saves once, continues across quota failure and stops on account change or failed delivery', async () => {
+  for (const mode of ['ok', 'quota', 'switch', 'dropped']) {
+    const p = writerPage();
+    const targets = [];
+    p.relay.roster = () => ({homes: [{home_id: 'one', cert: crypto.certify(identity, {
+      handle, home_id: 'one', agents: ['agent', 'other'], sign_key: author.sign_pub, box_key: author.box_pub,
+    }, 60, start)}]});
+    p.relay.send = ({to_agent}) => {
+      targets.push(to_agent);
+      if (mode === 'switch') p.storage.value = JSON.stringify({...account(), handle: 'new'});
+      if (mode === 'quota') p.storage.fail = true;
+      if (mode === 'dropped' && targets.length === 2) throw Error('Dropped');
+    };
+    await p.send('@here');
+    assert.deepEqual(targets, mode === 'switch' ? ['agent'] : ['agent', 'other']);
+    const saved = JSON.parse(p.storage.value);
+    assert.equal(p.log.saves, ['ok', 'dropped'].includes(mode) ? 1 : 0);
+    if (mode === 'ok') {
+      assert.deepEqual(saved.messages.map(m => m.to), targets);
+      assert.deepEqual(p.notices, []);
+    } else if (mode === 'dropped') {
+      assert.deepEqual(saved.messages.map(m => m.to), ['agent']);
+      assert.match(p.notices[0], /1 of 2.*unconfirmed/i);
+    } else {
+      if (mode === 'switch') assert.equal(saved.handle, 'new');
+      assert.match(p.notices[0], mode === 'quota' ? /2 of 2.*could not be saved/i : /1 of 2.*could not be saved/i);
+    }
+  }
 });
