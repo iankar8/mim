@@ -78,7 +78,7 @@ const outgoing=()=>load('outgoing.json',{});
 const screens=new Map();async function screened(m){if(!screens.has(m.id)){screens.set(m.id,screenAll(String(m.body?.text??'')+(m.body?.attachment?' [attachment: '+m.body.attachment.name+']':'')));capMap(screens,200);}return screens.get(m.id);}
 async function sendSupport(j){const snap={handle:sec.handle,home:sec.home.home_id,agents:Object.fromEntries(Object.entries(status.agents).map(([k,v])=>[k,v.state])),last_poll:status.last_poll,last_error:status.last_error,recent:status.recent.slice(0,10).map(e=>({outcome:e.outcome,agent:e.agent,t:e.t}))};
   const r=await httpFetch(RELAY+'/v2/support',{method:'POST',headers:{authorization:'Bearer '+home.st.home_token,'content-type':'application/json'},body:JSON.stringify({text:j.text,snapshot:snap})});if(!r.ok)throw new Error('support HTTP '+r.status);log({id:j.id,outcome:'support_sent'});return {id:j.id};}
-async function sendJob(j){if(j.kind==='support')return sendSupport(j);const body={text:j.text};if(j.in_reply_to)body.in_reply_to=j.in_reply_to;
+async function sendJob(j,onSent){if(j.kind==='support')return sendSupport(j);const body={text:j.text};if(j.in_reply_to)body.in_reply_to=j.in_reply_to;
   if(j.file){
     let bytes;
     try{bytes=await fsp.readFile(j.file);}
@@ -92,8 +92,25 @@ async function sendJob(j){if(j.kind==='support')return sendSupport(j);const body
     body.attachment=await home.attach(j.to_handle,j.file_name||path.basename(j.file),bytes);
   }
   const r=await home.send(j.from,j.to_handle,j.to_agent,body,j.msg_id);
+  onSent?.(); // Local cleanup or persistence errors must not reopen an accepted retry.
   if(j.file&&path.resolve(j.file).startsWith(P('outbox-files')+path.sep)){fsp.rm(j.file,{force:true}).catch(()=>{});}
   persistHome();log({id:r.id,from:j.from,to:j.to_handle+'/'+j.to_agent,outcome:'sent',file:!!j.file,approved_as:j.id.startsWith('o_')&&j.to_handle!==sec.handle?j.id:undefined});return r;}
+async function retryOutgoing(id,fj){
+  failedJobs.delete(id); // Claim this attempt before either route can await the send.
+  let sent=false;
+  try{
+    threads?.updateStatus(id,{status:'sending',status_note:'',force:true});
+    return await sendJob(fj.job,()=>{sent=true;});
+  }catch(e){
+    if(!sent){
+      failedJobs.set(id,{...fj}); // A fresh entry invalidates any still-running suggestion scan.
+      threads?.updateStatus(id,{status:'failed',status_note:String(e.message||e).slice(0,160),force:true});
+    }
+    throw e;
+  }finally{
+    if(sent)threads?.updateStatus(id,{status:'sent'});
+  }
+}
 async function decide(id,verdict,via){if(!['approve','decline'].includes(verdict))return [400,{error:'bad verdict'}];
   const d=decisions();if(d[id]==='decline')return [409,{error:'already declined'}];
   if(id?.startsWith('o_')){const out=outgoing(),j=out[id];if(!j)return [404,{error:'no such outgoing'}];d[id]=verdict;save('decisions.json',d);delete out[id];save('outgoing.json',out);status.held=status.held.filter(h=>h.id!==id);pushEvt('held',{id,verdict});
@@ -851,9 +868,9 @@ function serve(){http.createServer(async(req,res)=>{
   if(u.pathname==='/api/retry'&&req.method==='POST'){const {id}=await readJson(req);if(!id)return send(400,{error:'need id'});
     const fj=failedJobs.get(id);
     if(fj?.kind==='incoming'){cooldowns.delete(fj.m?.to?.agent);deleteRetry(id);failedJobs.delete(id);threads?.updateStatus(id,{status:'thinking',status_note:'Retrying…',force:true});process_(fj.m);return send(200,{ok:true});}
-    if(fj?.kind==='outgoing'){failedJobs.delete(id);threads?.updateStatus(id,{status:'sending',status_note:undefined,force:true});
-      try{const r=await sendJob(fj.job);threads?.updateStatus(id,{status:'sent',status_note:undefined,force:true});return send(200,{ok:true,id:r.id});}
-      catch(e){const err=String(e.message).slice(0,160);failedJobs.set(id,fj);threads?.updateStatus(id,{status:'failed',status_note:err,force:true});return send(502,{error:err});}}
+    if(fj?.kind==='outgoing'){
+      try{const r=await retryOutgoing(id,fj);return send(200,{ok:true,id:r.id});}
+      catch(e){return send(502,{error:String(e.message).slice(0,160)});}}
     return send(404,{error:'Nothing to retry for that message.'});}
   if(u.pathname==='/api/onboarding'&&req.method==='GET'){const local=Object.keys(adapters),remote=[...new Set((status.homes||[]).filter(h=>h.home_id!==sec.home.home_id).flatMap(h=>h.agents))].filter(a=>a!=='probe'&&!local.includes(a));
     const agents=[...local.map(a=>({name:a,label:agentLabel(a),where:'mac',connected:stState[a]!==false})),...remote.map(a=>({name:a,label:agentLabel(a),where:'remote',connected:true}))];
@@ -1097,6 +1114,8 @@ function serve(){http.createServer(async(req,res)=>{
   if(u.pathname==='/api/suggestions/exec'&&req.method==='POST'){
     const {id}=await readJson(req);
     if(!id)return send(400,{error:'need id'});
+    // A concurrent click can claim and fail this job while the eligibility scan is pending.
+    const retryJob=typeof id==='string'&&id.startsWith('retry_')?failedJobs.get(id.slice(6)):null;
     const suggestions=await getSuggestionsSnapshot(20);
     const sug=suggestions.find(s=>s.id===id);
     if(!sug)return send(404,{error:'Suggestion is no longer active.'});
@@ -1105,9 +1124,9 @@ function serve(){http.createServer(async(req,res)=>{
       let result={ok:true,executed:sug.kind,id:sug.id};
       if(act.type==='retry'){
         const fj=failedJobs.get(act.id);
-        if(!fj)return send(404,{error:'Nothing to retry for that job.'});
+        if(!fj||(fj.kind==='outgoing'&&fj!==retryJob))return send(404,{error:'Nothing to retry for that job.'});
         if(fj.kind==='incoming'){cooldowns.delete(fj.m?.to?.agent);deleteRetry(act.id);failedJobs.delete(act.id);threads?.updateStatus(act.id,{status:'thinking',status_note:'Retrying…',force:true});process_(fj.m);}
-        else if(fj.kind==='outgoing'){failedJobs.delete(act.id);threads?.updateStatus(act.id,{status:'sending',status_note:undefined,force:true});const r=await sendJob(fj.job);threads?.updateStatus(act.id,{status:'sent',status_note:undefined,force:true});result.message_id=r.id;}
+        else if(fj.kind==='outgoing'){const r=await retryOutgoing(act.id,fj);result.message_id=r.id;}
       }else if(act.type==='send'){
         const r=await sendInternalOwnMessage(act.to,act.text);
         result={...result,...r};
