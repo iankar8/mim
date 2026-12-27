@@ -151,6 +151,24 @@ function supportContext(){const errs=recentSupportErrors(P('events.jsonl'));
 let _policiesCache=null;
 const policies=()=>_policiesCache||(_policiesCache=load('policies.json',{}));  // friend handle -> ask | auto | deliver
 const decisions=()=>load('decisions.json',{}); // message id -> approve | decline (decline is permanent)
+// Inbox handlers start synchronously. Always reread the file, but share one
+// identical parse until the next microtask. Editors still load a private copy.
+let inboxSnapshot;
+function inboxDecision(id){
+  let values;
+  try{
+    const text=readFileSync(P('decisions.json'),'utf8');
+    if(inboxSnapshot?.text===text)values=inboxSnapshot.values;
+    else{
+      values=JSON.parse(text);
+      if(Buffer.byteLength(text)<=512*1024){
+        if(!inboxSnapshot)queueMicrotask(()=>{inboxSnapshot=undefined;});
+        inboxSnapshot={text,values};
+      }else inboxSnapshot=undefined;
+    }
+  }catch{inboxSnapshot=undefined;values={};}
+  return values[id];
+}
 let handled=new Set(load('handled.json',[]).slice(-2000));const busy=new Set(),selfTestIds=new Set();
 const SINGLE_EMOJI_RE=/^(?:\p{Extended_Pictographic}(?:\uFE0F|\u200D\p{Extended_Pictographic})*)$/u;
 const isSingleEmoji=s=>{const t=String(s||'').trim();return !!t&&t.length<=12&&SINGLE_EMOJI_RE.test(t);};
@@ -280,7 +298,7 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
     return done(m);}
   if(!ad){log({...meta,outcome:'no_adapter'});return done(m);}
   let fileNote='';
-  let mode='run';let sc=null;if(!own){const pol=policies()[m.from.handle]||'ask',d=decisions()[m.id];if(d!=='decline'&&pol!=='deliver'){sc=await screened(m);}
+  let mode='run';let sc=null;if(!own){const pol=policies()[m.from.handle]||'ask',d=inboxDecision(m.id);if(d!=='decline'&&pol!=='deliver'){sc=await screened(m);}
     if(d==='decline'){log({...meta,outcome:'declined_by_ian'});return done(m);}
     if(pol==='deliver'){threads?.append({id:m.id,thread:'@'+m.from.handle,from:'@'+meta.from,to:'@'+sec.handle+'/'+m.to.agent,text:String(m.body?.text??'').slice(0,8000),at:Date.now(),status:'delivered',external:true});log({...meta,outcome:'delivered_only'});return done(m);}
     if((pol==='ask'||sc?.flagged)&&d!=='approve'){if(!status.held.some(h=>h.id===m.id)){status.held.push({...meta,flagged:!!sc?.flagged,at:Date.now()});pushEvt('held',{id:m.id});log({...meta,outcome:sc?.flagged?'held_flagged':'held_for_ian',reasons:sc?.reasons});}return;}
