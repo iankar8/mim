@@ -270,6 +270,39 @@ export async function preflightRebaseCheck(repoDir, worktreeDir, branch, baseBra
   };
 }
 
+// Phone Apply can be replayed after a restart. Record the exact commit
+// before touching the base checkout, and never force-remove later edits.
+async function applyPhoneWorktree({ repoDir, worktreeDir, branch, baseBranch }, prepare, active) {
+  const git = (dir, ...args) => execAsync('git', ['-C', dir, ...args]);
+  const onBranch = async (dir, name) => {
+    const ref = await git(dir, 'symbolic-ref', '-q', 'HEAD');
+    return ref.ok && ref.stdout === 'refs/heads/' + name;
+  };
+  const clean = async () => {
+    const status = await git(worktreeDir, 'status', '--porcelain', '--untracked-files=normal');
+    return status.ok && !status.stdout;
+  };
+  const reject = { ok: false, error: 'Cannot verify the worktree and base branch. Check them on the Mac before applying.' };
+  if (!await onBranch(worktreeDir, branch) || !await onBranch(repoDir, baseBranch)) return reject;
+  const pre = await preflightRebaseCheck(repoDir, worktreeDir, branch, baseBranch);
+  // A rejected auto-commit can leave staged edits and an empty diff.
+  const head = await git(repoDir, 'rev-parse', '--verify', 'refs/heads/' + branch);
+  if (!pre.clean || !head.ok || !await clean()) return reject;
+  await prepare(head.stdout);
+  // The store can be slow. Recheck the checkout and the exact work just saved.
+  const tip = await git(worktreeDir, 'rev-parse', '--verify', 'HEAD');
+  if (!tip.ok || tip.stdout !== head.stdout || !await onBranch(worktreeDir, branch) ||
+      !await clean() || !await onBranch(repoDir, baseBranch) || !active()) return reject;
+  const merge = await git(repoDir, 'merge', '--ff-only', head.stdout);
+  if (!merge.ok) return { ok: false, error: 'Could not fast-forward the base branch. Check the work on the Mac.' };
+  const confirmed = await git(repoDir, 'merge-base', '--is-ancestor', head.stdout, 'refs/heads/' + baseBranch);
+  if (!confirmed.ok) throw new Error('Cannot confirm Apply. Inspect the base branch on the Mac.');
+  const removed = await git(repoDir, 'worktree', 'remove', worktreeDir);
+  if (removed.ok) await git(repoDir, 'branch', '-d', branch);
+  return { ok: true, branch: baseBranch, appliedFiles: pre.files, rebased: pre.rebased,
+    ...(!removed.ok && { message: 'Applied the recorded commit. Review remaining worktree files on the Mac.' }) };
+}
+
 export async function applyShadowWorktree(repoDir, worktreeDir, branch, baseBranch = 'main') {
   const pre = await preflightRebaseCheck(repoDir, worktreeDir, branch, baseBranch);
   if (!pre.clean) {
@@ -463,11 +496,78 @@ export function createHarness({
     return process.env.OPENAI_API_KEY || getSecret('openai_api_key') || '';
   }
 
-  async function persistRun(run) {
+  // The phone's sealed command is also its run's identity. Never truncate
+  // the only receipt. Publish complete files, exclusively on first acceptance.
+  const runWrites = new WeakMap();
+  const applying = new WeakSet();
+  const queueing = new WeakSet();
+  const folderWaiters = new Map(); // folder -> runs in Go order, independent of startup scan order
+  const attempts = new WeakMap();
+  const executing = run => run && attempts.get(run)?.gen === (run.gen || 0);
+  const hasReceipt = run => run.phone_go?.length || run.phone_actions?.length || run.phone_apply || run.id.startsWith('run_phone_');
+  const storageError = () => Object.assign(new Error('Cannot save phone run. Retrying.'), { code: 'PHONE_STORAGE' });
+
+  async function writePhoneRun(run, claim = false) {
+    const file = path.join(runsDir, run.id + '.json');
+    const temp = file + '.' + randomBytes(8).toString('hex') + '.tmp';
+    let published = false;
     try {
+      const write = () => fsp.writeFile(temp, JSON.stringify(run, null, 2) + '\n', { flag: 'wx', mode: 0o600, flush: true });
+      // A phone can cancel a Mac plan before the first run file exists.
+      try { await write(); }
+      catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+        await fsp.mkdir(runsDir, { recursive: true });
+        await write();
+      }
+      if (claim) await fsp.link(temp, file);
+      else await fsp.rename(temp, file);
+      published = true;
+    } finally {
+      if (claim || !published) await fsp.unlink(temp).catch(() => {});
+    }
+  }
+
+  function restoreRun(run) {
+    if (runs.has(run.id)) return runs.get(run.id);
+    // Folder leases and queue order belong to one live daemon only.
+    if (run.status === 'PAUSED' || run.status === 'WAITING_FOR_MAC') {
+      run.queued_behind_run_id = null;
+      if (!run.interrupted && (hasReceipt(run) || run.source === 'phone')) {
+        run.status = 'PAUSED';
+        run.error = 'The previous queue ended. Check the work and send a fresh Go to resume.';
+      } else if (run.status === 'WAITING_FOR_MAC') {
+        enqueue(run);
+      }
+    }
+    // A saved worker state is not proof that a worker is still alive.
+    if (['PLANNING', 'RUNNING', 'REVIEWING'].includes(run.status)) {
+      run.interrupted = !!(hasReceipt(run) || run.source === 'phone');
+      run.error = 'Cannot verify the previous ' + run.status + ' session. Check the work before ' +
+        (run.interrupted ? 'submitting a new request.' : 'using Go to resume.');
+      run.status = 'PAUSED';
+      run.queued_behind_run_id = null;
+      if (run.interrupted) log({ outcome: 'phone_run_interrupted', run_id: run.id });
+    }
+    runs.set(run.id, run);
+    return run;
+  }
+
+  async function persistRun(run, required = false, pending = null) {
+    // A phone action can arrive during the first Mac save. Queue both
+    // writers together so a stale Mac write cannot erase a newer receipt.
+    const durable = !!(hasReceipt(run) || pending);
+    const prev = runWrites.get(run) || Promise.resolve();
+    const write = prev.then(async () => {
+      if (durable) return writePhoneRun(pending ? { ...run, ...pending } : run);
       await fsp.mkdir(runsDir, { recursive: true });
       await fsp.writeFile(path.join(runsDir, `${run.id}.json`), JSON.stringify(run, null, 2) + '\n', 'utf8');
-    } catch {}
+    });
+    const settled = write.catch(() => {
+      if (durable) log({ outcome: 'phone_run_update_failed', run_id: run.id });
+    });
+    runWrites.set(run, settled);
+    return required && durable ? write : settled;
   }
 
   async function loadPersistedRuns() {
@@ -477,7 +577,7 @@ export function createHarness({
         if (!f.endsWith('.json')) continue;
         try {
           const run = JSON.parse(await fsp.readFile(path.join(runsDir, f), 'utf8'));
-          if (run?.id && !runs.has(run.id)) runs.set(run.id, run);
+          if (typeof run?.id === 'string' && run.id) restoreRun(run);
         } catch {}
       }
     } catch {}
@@ -528,12 +628,7 @@ export function createHarness({
       workers: listWorkers({ adapters, statusAgents: getStatusAgents(), macAwake: hostAwake }),
     });
     if (hostAwake) {
-      // Auto-drain any runs that were queued while Mac slept
-      for (const run of runs.values()) {
-        if (run.status === 'WAITING_FOR_MAC') {
-          go(run.id, { review: run.review_mode }).catch(() => {});
-        }
-      }
+      for (const key of folderWaiters.keys()) drainFolder(key);
     }
   }
 
@@ -542,19 +637,38 @@ export function createHarness({
     return path.resolve(repo);
   }
 
-  function releaseFolderLock(run) {
+  // Sleep and folder contention share one queue. Moving work between two
+  // queues on wake would lose the original Go order.
+  function enqueue(run) {
     const key = lockKeyForRun(run);
-    if (activeFolderLocks.get(key) === run.id) {
-      activeFolderLocks.delete(key);
-      // Wake any run queued behind this folder lock
-      for (const candidate of runs.values()) {
-        if (candidate.queued_behind_run_id === run.id && candidate.status === 'PAUSED') {
-          candidate.queued_behind_run_id = null;
-          go(candidate.id, { review: candidate.review_mode }).catch(() => {});
-          break;
-        }
+    if (!folderWaiters.has(key)) folderWaiters.set(key, new Set());
+    folderWaiters.get(key).add(run);
+  }
+
+  function releaseFolderLock(run) {
+    if (run.status === 'CANCELLED' && executing(run)) return;
+    const key = lockKeyForRun(run);
+    if (activeFolderLocks.get(key) === run.id) activeFolderLocks.delete(key);
+    folderWaiters.get(key)?.delete(run);
+    run.queued_behind_run_id = null;
+    drainFolder(key);
+  }
+
+  function drainFolder(key) {
+    const waiting = folderWaiters.get(key);
+    if (!waiting) return;
+    for (const next of waiting) {
+      const owner = activeFolderLocks.get(key);
+      if (!hostAwake || owner) {
+        next.queued_behind_run_id = next.status === 'PAUSED' ? owner || null : null;
+        continue;
       }
+      if (queueing.has(next)) break; // saveStart rechecks the lock when it settles
+      waiting.delete(next);
+      next.queued_behind_run_id = null;
+      if (next.status === 'PAUSED' || next.status === 'WAITING_FOR_MAC') go(next.id, { review: next.review_mode }).catch(() => {});
     }
+    if (!waiting.size) folderWaiters.delete(key);
   }
 
   async function defaultExecuteWorker(workerId, packet) {
@@ -621,7 +735,8 @@ export function createHarness({
       run.working_rules = [];
       run.jev_ms = Math.max(1, Math.round(performance.now() - t0));
       run.jev_source = 'direct';
-      run.status = 'AWAITING_GO';
+      // An automatic launch must never advertise a second Go opportunity.
+      run.status = hasReceipt(run) ? 'PLANNING' : 'AWAITING_GO';
       await persistRun(run);
       await go(run.id, { review: 'off' });
       return run;
@@ -675,6 +790,7 @@ export function createHarness({
       fetchImpl,
     });
 
+    if (run.status === 'CANCELLED') return run;
     const chosenRecipe = recipes.find((r) => r.id === skillPick.recipe) || recipes[0] || { id: 'adversarial-review', title: 'Adversarial Review', cross_model_review: 'auto', max_silent_loops: 2 };
     const matchedSkills = skillIndex.filter((s) => skillPick.skills.includes(s.name));
     const sessions = projDetail ? getTrackSessions(dir, slug) : {};
@@ -730,7 +846,7 @@ export function createHarness({
       await persistRun(run);
       emit('run.plan_card', { run: summarizeRun(run) });
     } else {
-      run.status = 'AWAITING_GO';
+      run.status = hasReceipt(run) ? 'PLANNING' : 'AWAITING_GO';
       if (run.force_plan_card === false) run.review_mode = 'off';
       await persistRun(run);
       await go(run.id, { review: run.review_mode });
@@ -742,19 +858,22 @@ export function createHarness({
    * Immediate <50ms async dispatch: creates the Run record synchronously in memory
    * and returns immediately while Jev intake + Plan Card generation run asynchronously.
    */
-  function dispatch({
+  function dispatch(options) {
+    const t0 = performance.now();
+    return startRun(makeRun(options, `run_${randomBytes(5).toString('hex')}`), t0);
+  }
+
+  function makeRun({
     goal,
     projectSlug = null,
     worker = 'auto',
     recipe = null,
     source = 'mac',
     forcePlanCard = true,
-  } = {}) {
-    const t0 = performance.now();
+  } = {}, id) {
     const cleanGoal = String(goal || '').trim();
     if (!cleanGoal) throw new Error('Goal is required.');
-    const id = `run_${randomBytes(5).toString('hex')}`;
-    const run = {
+    return {
       id,
       goal: cleanGoal,
       source,
@@ -776,10 +895,52 @@ export function createHarness({
       queued_behind_run_id: null,
       error: null,
     };
+  }
+
+  async function dispatchPhone(options, { digest, active }) {
+    const t0 = performance.now();
+    // Hex keeps names stable on case-insensitive filesystems. A new seal
+    // intentionally starts a new run even if the client reuses a request ID.
+    if (typeof digest !== 'string' || !/^[\w-]{43}$/.test(digest)) throw new Error('Missing command digest.');
+    const id = 'run_phone_' + Buffer.from(digest, 'base64url').toString('hex');
+    const run = makeRun({ ...options, source: 'phone' }, id);
+    let prior = runs.get(id);
+    if (!prior) {
+      try {
+        await fsp.mkdir(runsDir, { recursive: true });
+        await writePhoneRun(run, true);
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw storageError();
+        // Startup may still be loading older runs. Read this receipt directly.
+        try {
+          prior = JSON.parse(await fsp.readFile(path.join(runsDir, id + '.json'), 'utf8'));
+        } catch { throw storageError(); }
+        if (prior?.id !== id) throw storageError();
+      }
+    }
+    if (prior) {
+      if (prior.source !== 'phone' || !RUN_STATES.includes(prior.status) || !prior.goal) throw storageError();
+      prior = restoreRun(prior);
+      return {
+        ok: true, run_id: id, status: prior.status,
+        ack_ms: Math.round(performance.now() - t0), ready: Promise.resolve(prior),
+      };
+    }
+    if (!active()) {
+      run.status = 'CANCELLED';
+      await persistRun(run);
+      throw new Error('Phone disconnected before dispatch.');
+    }
+    return startRun(run, t0);
+  }
+
+  function startRun(run, t0) {
+    const id = run.id;
     runs.set(id, run);
     emit('run.status', { run: summarizeRun(run) });
 
     const planPromise = planRunAsync(run).catch(async (err) => {
+      if (run.gen || run.status === 'CANCELLED') return run;
       run.status = 'FAILED';
       run.error = String(err?.message || err).slice(0, 200);
       run.updated_at = Date.now();
@@ -797,10 +958,76 @@ export function createHarness({
     };
   }
 
-  async function go(runId, { review, workerOverride } = {}) {
+  // The startup scan may be incomplete. Resolve every command against the
+  // same recorded run so an earlier Cancel or Steer cannot be skipped by Go.
+  async function ensurePhoneRun(runId, action) {
+    if (typeof runId === 'string' && !runs.has(runId) && /^run_(?:[a-f0-9]{10}|phone_[a-f0-9]{64})$/.test(runId)) {
+      try {
+        const saved = JSON.parse(await fsp.readFile(path.join(runsDir, runId + '.json'), 'utf8'));
+        if (saved?.id !== runId || !RUN_STATES.includes(saved.status)) throw storageError();
+        restoreRun(saved);
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw storageError();
+      }
+    }
+    if (!action.active()) throw new Error('Phone disconnected before command.');
+  }
+
+  // Register the barrier synchronously. An early return or validation error
+  // settles it too. Only a storage error leaves this inbox row pending.
+  async function goPhone(runId, options, action) {
+    const start = Promise.withResolvers();
+    action.started = start.promise;
+    try {
+      await ensurePhoneRun(runId, action);
+      if (['PLANNING', 'RUNNING', 'REVIEWING'].includes(runs.get(runId)?.status)) {
+        throw new Error('Run is still in progress.');
+      }
+      return await go(runId, { ...options, phoneGo: { ...action, accepted: start.resolve } });
+    } catch (err) {
+      if (err.code === 'PHONE_STORAGE') start.reject(err);
+      throw err;
+    } finally {
+      start.resolve();
+    }
+  }
+
+  // A cancelled worker can still be writing. Keep its worktree and folder
+  // until the attempt actually returns, even on late errors or early returns.
+  async function go(runId, options) {
+    const owner = {};
+    try {
+      return await runAttempt(runId, options, owner);
+    } finally {
+      const run = runs.get(runId);
+      if (run && attempts.get(run) === owner) {
+        attempts.delete(run);
+        if (run.status === 'CANCELLED') {
+          if (run.worktree) {
+            const wt = run.worktree;
+            run.worktree = null;
+            await discardShadowWorktree(wt.repoDir, wt.worktreeDir, wt.branch).catch(() => {});
+            await persistRun(run);
+          }
+          releaseFolderLock(run);
+          await updateSleepAssertion();
+        }
+      }
+    }
+  }
+
+  async function runAttempt(runId, { review, workerOverride, phoneGo } = {}, attempt) {
     const run = runs.get(runId);
+    if (run?.interrupted) throw new Error(run.error);
+    if (phoneGo && run?.phone_go?.includes(phoneGo.digest)) return summarizeRun(run);
+    if (applying.has(run) || run?.phone_apply) throw new Error('Check Apply on the Mac before running again.');
+    if (phoneGo && run?.worktree) throw new Error('Review the existing worktree before running again.');
+    if (executing(run) || queueing.has(run) || ['RUNNING', 'REVIEWING'].includes(run?.status)) throw new Error('Run is still in progress.');
     if (!run) throw new Error(`Run not found: ${runId}`);
     if (run.status === 'CANCELLED' || run.status === 'DONE') return summarizeRun(run);
+    // A pivot starts a new attempt; this call then stops without touching the run.
+    const gen = run.gen || 0;
+    const superseded = () => (run.gen || 0) !== gen;
 
     if (workerOverride && workerOverride !== 'auto') {
       run.builder = workerOverride;
@@ -809,33 +1036,67 @@ export function createHarness({
     }
     if (review === 'off' || review === 'auto') run.review_mode = review;
 
+    async function saveStart() {
+      const previous = run.phone_go;
+      // A cursor write can fail after a worker starts. Keep the same bounded
+      // replay history as the phone store, including earlier attempts on this run.
+      if (phoneGo) run.phone_go = [...(previous || []).slice(-15), phoneGo.digest];
+      try {
+        await persistRun(run, true);
+      } catch {
+        run.phone_go = previous;
+        if (run.status === 'CANCELLED') throw storageError();
+        run.status = 'FAILED';
+        run.error = 'Could not save worker state. No worker was started.';
+        releaseFolderLock(run);
+        emit('run.status', { run: summarizeRun(run) });
+        throw storageError();
+      }
+      if (phoneGo && !phoneGo.active()) {
+        run.status = 'CANCELLED';
+        releaseFolderLock(run);
+        await persistRun(run);
+        throw new Error('Phone disconnected before Go.');
+      }
+      phoneGo?.accepted();
+    }
+
     const builderMeta = DEFAULT_WORKER_CAPS[run.builder] || { transport: 'local-mac' };
     const isLocalMutating = builderMeta.transport === 'local-mac';
 
-    if (isLocalMutating && !hostAwake) {
-      run.status = 'WAITING_FOR_MAC';
-      run.updated_at = Date.now();
-      await persistRun(run);
-      emit('run.status', { run: summarizeRun(run) });
-      return summarizeRun(run);
-    }
-
-    // Safe folder-aware parallelism: cloud/read-only scouts always run parallel;
-    // two mutating runs targeting the same repo/folder auto-queue cleanly.
+    // A wake or lock release can race the queue write. Don't auto-drain
+    // uncommitted work. Recheck the blocker only after successful admission.
     const lockKey = lockKeyForRun(run);
-    if (isLocalMutating && run.cwd && activeFolderLocks.has(lockKey) && activeFolderLocks.get(lockKey) !== run.id) {
-      run.status = 'PAUSED';
-      run.queued_behind_run_id = activeFolderLocks.get(lockKey);
+    if (phoneGo || run.status === 'PAUSED') run.error = null;
+    const owner = isLocalMutating && run.cwd && activeFolderLocks.get(lockKey);
+    const sleeping = isLocalMutating && !hostAwake;
+    if (sleeping || (owner && owner !== run.id)) {
+      run.status = sleeping ? 'WAITING_FOR_MAC' : 'PAUSED';
+      run.queued_behind_run_id = sleeping ? null : owner;
+      enqueue(run);
       run.updated_at = Date.now();
-      await persistRun(run);
+      queueing.add(run);
+      try { await saveStart(); }
+      finally { queueing.delete(run); }
+      if (run.status === 'CANCELLED') return summarizeRun(run);
+      const queue = folderWaiters.get(lockKey);
+      if (hostAwake && !activeFolderLocks.has(lockKey) && queue?.values().next().value === run) {
+        queue.delete(run);
+        if (!queue.size) folderWaiters.delete(lockKey);
+        run.queued_behind_run_id = null;
+        return go(run.id, { review: run.review_mode });
+      }
       emit('run.status', { run: summarizeRun(run) });
       return summarizeRun(run);
     }
     if (isLocalMutating && run.cwd) activeFolderLocks.set(lockKey, run.id);
 
+    attempt.gen = gen;
+    attempts.set(run, attempt);
     run.status = 'RUNNING';
+    run.queued_behind_run_id = null;
     run.updated_at = Date.now();
-    await persistRun(run);
+    await saveStart();
     await updateSleepAssertion();
     emit('run.status', { run: summarizeRun(run) });
 
@@ -850,6 +1111,12 @@ export function createHarness({
         }
       }
 
+      if (isLocalMutating && run.cwd && run.worktree_mode === 'isolated' && execCwd === run.cwd &&
+          (hasReceipt(run) || run.source === 'phone')) {
+        run.phone_isolation_failed = true;
+        throw new Error('Could not create an isolated worktree. No worker was started.');
+      }
+      delete run.phone_isolation_failed;
       const runner = executeWorker || defaultExecuteWorker;
       const projectMdPaths = [];
       if (run.project_slug) {
@@ -893,6 +1160,7 @@ export function createHarness({
           await persistRun(run);
           emit('run.status', { run: summarizeRun(run) });
 
+          if (run.status === 'CANCELLED') break;
           const reviewPacket = buildTaskPacket({
             runId: run.id,
             goal: `Adversarially review ${run.builder}'s output for "${run.goal}". Return only real bugs, edge cases, or design forks.`,
@@ -903,12 +1171,15 @@ export function createHarness({
             workingRules: run.working_rules || [],
           });
           const revOut = await runner(run.reviewer, reviewPacket, { role: 'reviewer', cycle, run, builderOutput: lastEnvelope });
+          if (superseded() || run.status === 'CANCELLED') return summarizeRun(run);
           const rawFindings = Array.isArray(revOut?.findings) ? revOut.findings : [];
           const triage = await triageReviewFindings({
             findings: rawFindings,
             apiKey: getJevKey(),
             fetchImpl,
           });
+          if (superseded()) return summarizeRun(run);
+          if (run.status === 'CANCELLED' || run.status === 'PAUSED') break;
           run.review_findings = triage.findings;
           run.nits_suppressed += triage.nitsSuppressed;
 
@@ -942,6 +1213,7 @@ export function createHarness({
         ? await preflightRebaseCheck(run.worktree.repoDir, run.worktree.worktreeDir, run.worktree.branch, run.worktree.baseBranch)
         : { clean: true, rebased: false, files: [], diffStat: '', patchPreview: '' };
 
+      if (superseded() || run.status === 'CANCELLED') return summarizeRun(run);
       const summaryNote =
         run.silent_loops > 0
           ? `${run.reviewer} caught ${run.silent_loops} issue(s), ${run.builder} fixed cleanly${preflight.clean ? ', pre-flight rebase clean' : ''}.`
@@ -972,11 +1244,15 @@ export function createHarness({
       await persistRun(run);
       releaseFolderLock(run);
       await updateSleepAssertion();
+      if (superseded() || run.status === 'CANCELLED') return summarizeRun(run);
       emit('run.deliverable', { run: summarizeRun(run) });
-      await pingNtfy(`MIM · ${run.project_title || run.project_slug || 'Project'}`, summaryNote);
+      // Optional push delivery must not keep the completed worker busy.
+      void pingNtfy(`MIM · ${run.project_title || run.project_slug || 'Project'}`, summaryNote);
       log({ outcome: 'harness_needs_me', run_id: run.id, project: run.project_slug });
       return summarizeRun(run);
     } catch (err) {
+      // Cancel and pivot already released the lock; a late error must not undo them.
+      if (superseded() || run.status === 'CANCELLED') return summarizeRun(run);
       run.status = 'FAILED';
       run.error = String(err?.message || err).slice(0, 200);
       run.updated_at = Date.now();
@@ -988,8 +1264,55 @@ export function createHarness({
     }
   }
 
-  async function steer(runId, nudge) {
+  // Commit the sealed command and its outcome in one file. If the write
+  // failed, the in-memory receipt retries the write, not the mutation.
+  async function saveMutation(run, action, kind, pending) {
+    if (!action) return persistRun(run);
+    if (kind) {
+      run.phone_actions = [...(run.phone_actions || []).slice(-15), { digest: action.digest, kind }];
+    }
+    try { await persistRun(run, true, pending); }
+    catch { throw storageError(); }
+  }
+
+  async function mutatePhoneRun(cmd, action) {
+    const id = cmd.run_id;
+    await ensurePhoneRun(id, action);
+    const run = runs.get(id);
+    if (!run) throw new Error(`Run not found: ${id}`);
+    const prior = run.phone_actions?.find(a => a.digest === action.digest);
+    if (prior) {
+      await saveMutation(run, action);
+      return { ok: true, kind: prior.kind, run: summarizeRun(run) };
+    }
+    if (run.phone_apply && run.phone_apply.digest !== action.digest) {
+      throw new Error('Check the interrupted Apply on the Mac before changing this run.');
+    }
+    // A late command must never turn a cancellation or failed plan into
+    // success, or rewrite a completed Apply. Recorded retries returned above.
+    if (run.status === 'DONE') throw new Error('This run is already complete.');
+    if (cmd.type === 'cmd.apply' && run.status !== 'NEEDS_ME') {
+      throw new Error('There is no completed result ready to apply.');
+    }
+    if (cmd.type === 'cmd.cancel') return cancel(id, action);
+    if (cmd.type === 'cmd.apply') return apply(id, action);
+    if (cmd.type === 'cmd.steer') {
+      // A major pivot can start another long worker. Return its durable
+      // acceptance to the reader so Cancel can follow it immediately.
+      const pivot = Promise.withResolvers();
+      const result = steer(id, cmd.nudge, { action, accepted: pivot.resolve });
+      return Promise.race([result, pivot.promise.then(() => {
+        const ack = { ok: true, kind: 'major_pivot', run: summarizeRun(run) };
+        const ready = result.then(reply => reply.ready).catch(() => log({ outcome: 'phone_pivot_failed', run_id: id }));
+        return Object.defineProperty(ack, 'ready', { value: ready });
+      })]);
+    }
+    throw new Error('Unknown phone run command.');
+  }
+
+  async function steer(runId, nudge, { action, accepted } = {}) {
     const run = runs.get(runId);
+    if (run?.interrupted) throw new Error(run.error);
     if (!run) throw new Error(`Run not found: ${runId}`);
     const clean = String(nudge || '').trim();
     if (!clean) throw new Error('Steer text is required.');
@@ -1002,8 +1325,47 @@ export function createHarness({
     });
 
     if (verdict.kind === 'abort') {
-      await cancel(runId);
+      await cancel(runId, action, 'abort');
       return { ok: true, kind: 'abort', ms: verdict.ms, source: verdict.source, run: summarizeRun(run) };
+    }
+
+    if (applying.has(run) || run.phone_apply) throw new Error('Check Apply on the Mac before changing this run.');
+    // Reject a Mac or sealed phone pivot before it can relabel an active
+    // worker's result. Legacy unsealed phone callers handle replacement.
+    if ((action || hasReceipt(run) || run.source !== 'phone') && verdict.kind === 'major_pivot' &&
+        (executing(run) || queueing.has(run) || ['PLANNING', 'RUNNING', 'REVIEWING', 'CANCELLED', 'DONE'].includes(run.status))) {
+      throw new Error('Cannot restart this run now. Check the work before submitting a new request.');
+    }
+
+    if (action && verdict.kind === 'major_pivot') {
+      if (run.worktree) throw new Error('Review the existing worktree on the Mac before changing the goal.');
+      // Claim before re-planning can launch another worker. If the write
+      // fails, no work began and the same seal can safely retry.
+      const previous = run.status;
+      run.status = 'PLANNING';
+      // Include the instruction in the receipt even if the planner never
+      // returns. The live run takes the same edit only after this succeeds.
+      const receipts = [...(run.phone_actions || []).slice(-15), { digest: action.digest, kind: 'major_pivot' }];
+      const pending = {
+        phone_actions: receipts,
+        preview: null,
+        goal: `${run.goal} (Pivot: ${clean})`,
+        steers: [...run.steers, { nudge: clean, kind: 'major_pivot', at: Date.now() }],
+      };
+      try {
+        await saveMutation(run, action, null, pending);
+      } catch (err) {
+        if (run.status === 'PLANNING') run.status = previous;
+        throw err;
+      }
+      if (run.status === 'CANCELLED') throw new Error('Pivot cancelled.');
+      if (!action.active()) {
+        Object.assign(run, pending, { interrupted: true, status: 'PAUSED', error: 'Pivot interrupted. Check the run on the Mac.' });
+        throw new Error(run.error);
+      }
+      run.phone_actions = receipts;
+      run.preview = null;
+      accepted();
     }
 
     if (verdict.kind === 'major_pivot') {
@@ -1022,35 +1384,84 @@ export function createHarness({
       run.plan.bullets = [...run.plan.bullets.slice(0, 2), `Live steer: ${clean.slice(0, 96)}`];
     }
     run.updated_at = Date.now();
-    await persistRun(run);
+    await saveMutation(run, action, 'tweak');
     emit('run.status', { run: summarizeRun(run), steer: { kind: 'tweak', nudge: clean, ms: verdict.ms } });
     return { ok: true, kind: 'tweak', ms: verdict.ms, source: verdict.source, run: summarizeRun(run) };
   }
 
-  async function apply(runId) {
+  async function apply(id, action) {
+    const target = runs.get(id);
+    if (!target) throw new Error(`Run not found: ${id}`);
+    if (applying.has(target)) throw new Error('Apply is already in progress.');
+    // Only a real Git operation owns the checkout. A caller waiting for a
+    // replacement plan must not prevent that plan from starting its worker.
+    if (!target.worktree) return applyRun(id, action);
+    applying.add(target);
+    try { return await applyRun(id, action); }
+    finally { applying.delete(target); }
+  }
+
+  async function applyRun(runId, action) {
     const run = runs.get(runId);
+    if (run?.interrupted) throw new Error(run.error);
+    if (run?.phone_isolation_failed) throw new Error(run.error);
+    if (run?.phone_apply && (!run.worktree || run.phone_apply.digest !== action?.digest)) {
+      throw new Error('Inspect the interrupted Apply on the Mac.');
+    }
+    // A pending pivot has its own plan wait. Initial planning has no applicable result.
+    if (executing(run) || queueing.has(run) || (run?.status === 'PLANNING' && !run.gen) ||
+        ['RUNNING', 'REVIEWING', 'PAUSED', 'WAITING_FOR_MAC'].includes(run?.status)) {
+      throw new Error('Run is still in progress.');
+    }
     if (!run) throw new Error(`Run not found: ${runId}`);
     let mergeResult = { ok: true, appliedFiles: [] };
     if (run.worktree) {
-      mergeResult = await applyShadowWorktree(
-        run.worktree.repoDir,
-        run.worktree.worktreeDir,
-        run.worktree.branch,
-        run.worktree.baseBranch
-      );
+      const { repoDir, worktreeDir, branch, baseBranch } = run.worktree;
+      if (run.phone_apply) {
+        // A crash after merge can leave the prepared receipt but no branch.
+        // Never merge again: only acknowledge a commit proven to be on HEAD.
+        const current = await execAsync('git', ['-C', repoDir, 'rev-parse', '--abbrev-ref', 'HEAD']);
+        const merged = await execAsync('git', ['-C', repoDir, 'merge-base', '--is-ancestor', run.phone_apply.commit, 'HEAD']);
+        if (!merged.ok || !current.ok || current.stdout !== run.phone_apply.base) {
+          throw new Error('Interrupted Apply. Inspect the branch and HEAD on the Mac before continuing.');
+        }
+      } else if (action) {
+        const prepare = async commit => {
+          run.phone_apply = { digest: action.digest, commit, base: baseBranch };
+          try { await saveMutation(run, action); }
+          catch (err) { delete run.phone_apply; throw err; }
+          if (!action.active()) throw new Error('Phone disconnected before Apply.');
+        };
+        mergeResult = await applyPhoneWorktree(run.worktree, prepare, action.active);
+      } else {
+        mergeResult = await applyShadowWorktree(repoDir, worktreeDir, branch, baseBranch);
+      }
+      if (run.phone_apply) {
+        delete run.phone_apply;
+        if (!mergeResult.ok) await saveMutation(run, action);
+      }
       if (!mergeResult.ok) return { ok: false, error: mergeResult.error, run: summarizeRun(run) };
       run.worktree = null;
     }
     run.status = 'DONE';
     run.applied_at = Date.now();
     run.updated_at = Date.now();
-    await persistRun(run);
+    await saveMutation(run, action, 'apply');
     emit('run.status', { run: summarizeRun(run), applied: true });
     return { ok: true, ...mergeResult, run: summarizeRun(run) };
   }
 
-  async function cancel(runId) {
+  async function cancel(runId, action, kind = 'cancel') {
     const run = runs.get(runId);
+    if (applying.has(run) || run?.phone_apply) throw new Error('Check Apply on the Mac before cancelling.');
+    if (run) run.queued_behind_run_id = null;
+    if (executing(run)) {
+      run.status = 'CANCELLED';
+      run.updated_at = Date.now();
+      await saveMutation(run, action, kind);
+      emit('run.status', { run: summarizeRun(run) });
+      return { ok: true, run: summarizeRun(run) };
+    }
     if (!run) throw new Error(`Run not found: ${runId}`);
     if (run.worktree) {
       await discardShadowWorktree(run.worktree.repoDir, run.worktree.worktreeDir, run.worktree.branch);
@@ -1058,8 +1469,8 @@ export function createHarness({
     }
     run.status = 'CANCELLED';
     run.updated_at = Date.now();
-    await persistRun(run);
-    releaseFolderLock(run);
+    try { await saveMutation(run, action, kind); }
+    finally { releaseFolderLock(run); }
     await updateSleepAssertion();
     emit('run.status', { run: summarizeRun(run) });
     return { ok: true, run: summarizeRun(run) };
@@ -1163,7 +1574,15 @@ export function createHarness({
 
   return {
     dispatch,
-    go,
+    dispatchPhone,
+    ensurePhoneRun,
+    mutatePhoneRun,
+    goPhone,
+    async go(id, options) {
+      const run = runs.get(id);
+      if (run?.status === 'PLANNING' && !run.gen) throw new Error('Run is still in progress.');
+      return go(id, options);
+    },
     steer,
     apply,
     cancel,

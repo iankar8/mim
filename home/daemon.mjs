@@ -1,6 +1,6 @@
 import {release as osRelease} from 'node:os';// MIM home daemon (Mac): live relay connection, policy, agent adapters, local API for the menu bar app.
 import http from 'node:http';import {execFile} from 'node:child_process';import {readFileSync,writeFileSync,mkdirSync,existsSync,chmodSync,readdirSync,statSync,renameSync,rmSync} from 'node:fs';import * as fsp from 'node:fs/promises';import path from 'node:path';import {randomBytes} from 'node:crypto';
-import {track} from './track.mjs';import * as A from '../client/aim.mjs';import {Home} from '../client/home.mjs';import {getSecret,setSecret,delSecret} from './keychain.mjs';import {adapters,baseAgent,wrap,isSubstantiveMessage,classifyAgentError,parseResetTime,canaryInfo,markCanaryAlive,getBinding,setBinding,listRecentSessionsAsync,getThreadStatsAsync,apiFallbackReply,getExecPolicy,setExecPolicy,buildResumeCommand,resolveSessionTarget,buildSigninCommand} from './adapters.mjs';import {screenAll,screen} from './screen.mjs';import {bus} from './bus.mjs';import {checkUpdate,getPendingUpdate,applyStagedUpdate,shouldAutoApply,getSystemIdleSecondsAsync,isAppRunningAsync,processAnnouncement,dismissAnnouncement,getActiveAnnouncement,VERSION} from './update.mjs';import {phoneChannel} from './phone.mjs';import {createThreads} from './threads.mjs';import {ensureMcpConfig,mcpStatus,removeMcpConfig,ensurePlaybook,removePlaybook,playbookStatus} from './mcp-install.mjs';import {LONG_JOB_THRESHOLD_MS,agentLabel,sanitizeNoticeAction,createNoticeGate,loadProactiveState,dismissSuggestionInDir,pushAgentSuggestion,markCollisionNotified,markCollisionSynced,loadTaskMeta,setTaskMeta,clearTaskDefer,isOnAcPowerAsync,shouldRunIdleQueue,createQuotaWatchdog,createGitDirtyScanner,selectCouncilAgents,detectRepoCollisions,computeSuggestions} from './proactive.mjs';
+import {track} from './track.mjs';import * as A from '../client/aim.mjs';import {Home} from '../client/home.mjs';import {getSecret,setSecret,delSecret} from './keychain.mjs';import {adapters,baseAgent,wrap,isSubstantiveMessage,classifyAgentError,parseResetTime,canaryInfo,markCanaryAlive,getBinding,setBinding,listRecentSessionsAsync,getThreadStatsAsync,apiFallbackReply,getExecPolicy,setExecPolicy,buildResumeCommand,resolveSessionTarget,buildSigninCommand} from './adapters.mjs';import {screenAll,screen} from './screen.mjs';import {bus} from './bus.mjs';import {checkUpdate,getPendingUpdate,applyStagedUpdate,shouldAutoApply,getSystemIdleSecondsAsync,isAppRunningAsync,processAnnouncement,dismissAnnouncement,getActiveAnnouncement,VERSION} from './update.mjs';import {phoneChannel,withPhoneTimeout} from './phone.mjs';import {createThreads} from './threads.mjs';import {ensureMcpConfig,mcpStatus,removeMcpConfig,ensurePlaybook,removePlaybook,playbookStatus} from './mcp-install.mjs';import {LONG_JOB_THRESHOLD_MS,agentLabel,sanitizeNoticeAction,createNoticeGate,loadProactiveState,dismissSuggestionInDir,pushAgentSuggestion,markCollisionNotified,markCollisionSynced,loadTaskMeta,setTaskMeta,clearTaskDefer,isOnAcPowerAsync,shouldRunIdleQueue,createQuotaWatchdog,createGitDirtyScanner,selectCouncilAgents,detectRepoCollisions,computeSuggestions} from './proactive.mjs';
 import {projectsRoot,ensureProjectsRepo,listProjects,readProject,createProject,updateProjectRaw,applyProjectDelta,getProjectHistory,getProjectDiff,restoreProjectVersion,syncProject,pickIdleSyncCandidate,loadProjectsConfig,saveProjectsConfig,checkProjectFreshness,updateWorkingRules,EMBLEM_SHAPES,EMBLEM_COLORS} from './projects.mjs';
 import {createHarness} from './harness.mjs';
 import {recentSupportErrors} from './support-errors.mjs';
@@ -1665,21 +1665,28 @@ sec=await setup();lastSavedSec=JSON.stringify(sec);threads=createThreads({dir:DI
 home=new Home({relay:RELAY,state:sec.home,save:persistHome,fetchImpl:httpFetch});Object.assign(status,{handle:sec.handle,home_id:sec.home.home_id});
 writeFileSync(P('api.json'),JSON.stringify({port:PORT,token:sec.api_token}),{mode:0o600});
 let harness=null;
-const handlePhoneCommand=async(cmd)=>{
+// Share the home state. Only phone requests need the phone channel deadline.
+const phoneFetch=withPhoneTimeout(httpFetch);
+let phoneHome;
+const getPhoneHome=()=>phoneHome??=new Home({relay:RELAY,state:home.st,fetchImpl:phoneFetch});
+const handlePhoneCommand=async(cmd,respond,action)=>{
   if(!harness||!cmd||typeof cmd.type!=='string')return;
   const reqId=cmd.req_id||null;
-  const reply=(type,payload)=>phone?.pushEvent?.({type,req_id:reqId,...payload});
+  const reply=(type,payload)=>respond({type,req_id:reqId,...payload});
   try{
     if(cmd.type==='cmd.snapshot')return reply('project.snapshot',harness.getSnapshot());
     if(cmd.type==='cmd.dispatch'){
-      const ack=harness.dispatch({goal:cmd.goal,projectSlug:cmd.project_slug||null,worker:cmd.worker||'auto',recipe:cmd.recipe||null,source:'phone',forcePlanCard:cmd.direct===true?false:true});
+      const ack=await harness.dispatchPhone({goal:cmd.goal,projectSlug:cmd.project_slug||null,worker:cmd.worker||'auto',recipe:cmd.recipe||null,forcePlanCard:cmd.direct!==true},action);
       return reply('run.ack',{run_id:ack.run_id,status:ack.status,ack_ms:ack.ack_ms});
     }
-    if(cmd.type==='cmd.go')return reply('run.status',{run:await harness.go(cmd.run_id,{review:cmd.review,workerOverride:cmd.worker})});
-    if(cmd.type==='cmd.steer')return reply('run.steer',await harness.steer(cmd.run_id,cmd.nudge||''));
-    if(cmd.type==='cmd.apply')return reply('run.applied',await harness.apply(cmd.run_id));
-    if(cmd.type==='cmd.cancel')return reply('run.status',await harness.cancel(cmd.run_id));
-    if(cmd.type==='cmd.request_preview')return reply('run.preview',harness.getPreview(cmd.run_id));
+    if(cmd.type==='cmd.go')return reply('run.status',{run:await harness.goPhone(cmd.run_id,{review:cmd.review,workerOverride:cmd.worker},action)});
+    if(cmd.type==='cmd.steer')return reply('run.steer',await harness.mutatePhoneRun(cmd,action));
+    if(cmd.type==='cmd.apply')return reply('run.applied',await harness.mutatePhoneRun(cmd,action));
+    if(cmd.type==='cmd.cancel')return reply('run.status',await harness.mutatePhoneRun(cmd,action));
+    if(cmd.type==='cmd.request_preview'){
+      await harness.ensurePhoneRun(cmd.run_id,action);
+      return reply('run.preview',harness.getPreview(cmd.run_id));
+    }
     if(cmd.type==='cmd.save_rules'){
       const saved=harness.saveRules(cmd.project_slug,cmd.rules||[],cmd.mode||'replace');
       return reply('project.snapshot',harness.getSnapshot());
@@ -1688,9 +1695,11 @@ const handlePhoneCommand=async(cmd)=>{
       createProject(DIR,{slug:cmd.slug||cmd.title,title:cmd.title,emblem_shape:cmd.emblem_shape,emblem_color:cmd.emblem_color,rules:cmd.rules});
       return reply('project.snapshot',harness.getSnapshot());
     }
-    if(cmd.type==='cmd.realtime_token')return reply('realtime.token',await harness.mintRealtimeToken({voice:cmd.voice}));
+    if(cmd.type==='cmd.realtime_token')return reply('realtime.token',await harness.mintRealtimeToken({voice:cmd.voice,fetchImpl:phoneFetch}));
   }catch(e){
-    reply('cmd.error',{error:String(e.message||e).slice(0,160)});
+    if(e?.code==='PHONE_STORAGE')throw e;
+    // Keep a rejection in the same reply order as a successful command.
+    return reply('cmd.error',{error:String(e.message||e).slice(0,160)});
   }
 };
 harness=createHarness({
@@ -1704,7 +1713,7 @@ harness=createHarness({
   onEvent:(ev)=>{pushEvt('harness',ev);phone?.pushEvent?.(ev);},
   log,
 });
-fsp.readdir(P('outbox-files')).then(async files=>{const cut=Date.now()-864e5;for(const f of files){const fp=path.join(P('outbox-files'),f);try{if((await fsp.stat(fp)).mtimeMs<cut)await fsp.rm(fp,{force:true});}catch{}}}).catch(()=>{});setTimeout(()=>refreshCodexThreadStatsBg(true),5000).unref();{let last=Date.now();setInterval(()=>{const now=Date.now(),lag=now-last-1000;last=now;if(lag>3000)log({outcome:'event_loop_stall',ms:lag});},1000).unref();}serve();connect();renew();canaries();phone=phoneChannel({relay:RELAY,store:{get:()=>getSecret(KEY+'_phone'),set:v=>setSecret(KEY+'_phone',v),del:()=>delSecret(KEY+'_phone')},getHome:()=>home,held:()=>status.held,decide,onCommand:handlePhoneCommand,getSnapshot:()=>harness.getSnapshot(),connectWs,log,every:+(process.env.AIM_PHONE_EVERY_MS||4000)});
+fsp.readdir(P('outbox-files')).then(async files=>{const cut=Date.now()-864e5;for(const f of files){const fp=path.join(P('outbox-files'),f);try{if((await fsp.stat(fp)).mtimeMs<cut)await fsp.rm(fp,{force:true});}catch{}}}).catch(()=>{});setTimeout(()=>refreshCodexThreadStatsBg(true),5000).unref();{let last=Date.now();setInterval(()=>{const now=Date.now(),lag=now-last-1000;last=now;if(lag>3000)log({outcome:'event_loop_stall',ms:lag});},1000).unref();}serve();connect();renew();canaries();phone=phoneChannel({relay:RELAY,store:{get:()=>getSecret(KEY+'_phone'),set:v=>setSecret(KEY+'_phone',v),del:()=>delSecret(KEY+'_phone')},getHome:getPhoneHome,held:()=>status.held,decide,onCommand:handlePhoneCommand,getRun:id=>harness.getRun(id),getSnapshot:()=>harness.getSnapshot(),connectWs,log,every:+(process.env.AIM_PHONE_EVERY_MS||4000)});
 setInterval(poll,+(process.env.AIM_POLL_MS||30000));
 {
   const ack=home.ack.bind(home);
