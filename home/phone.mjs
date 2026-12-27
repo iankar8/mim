@@ -222,17 +222,18 @@ export function phoneChannel({
       // go() marks the run active synchronously. Don't launch another worker or
       // apply incomplete work while that run is active. Steer and cancel stay live.
       if ((o.type === 'cmd.go' || o.type === 'cmd.apply') &&
-          ['RUNNING', 'REVIEWING'].includes(getRun?.(o.run_id)?.status)) {
+          ['PLANNING', 'RUNNING', 'REVIEWING'].includes(getRun?.(o.run_id)?.status)) {
         await pushEvent({ type: 'cmd.error', req_id: o.req_id, error: 'Run is still in progress.' });
         return;
       }
       let rejected = false;
+      const action = { digest: id, active: () => active(session) };
       const result = onCommand(o, async event => {
         // Apply conflicts and token service failures return ordinary replies
         // with ok:false instead of throwing. They are safe to retry.
         if (event?.type === 'cmd.error' || event?.ok === false) rejected = true;
         return active(session) && pushEvent(event);
-      });
+      }, action);
       const completedAction = () => {
         if (active(session) && !rejected && o.type !== 'cmd.snapshot' && o.type !== 'cmd.request_preview') {
           rememberAction(id);
@@ -241,9 +242,18 @@ export function phoneChannel({
       // These replies can wait on a worker or a separate network service.
       if (o.type === 'cmd.go' || o.type === 'cmd.realtime_token') {
         inFlight.add(id);
-        Promise.resolve(result).then(completedAction)
+        const finished = Promise.resolve(result).then(completedAction)
           .catch(() => log({ outcome: 'phone_command_error', type: o.type }))
           .finally(() => { if (active(session)) inFlight.delete(id); });
+        // Wait for durable admission, never for the worker or the network reply.
+        if (action.started) {
+          try { await action.started; }
+          catch (err) {
+            // Clear the in-flight entry before a queued wake retries this row.
+            await finished;
+            throw err;
+          }
+        }
       } else {
         await result;
         completedAction();

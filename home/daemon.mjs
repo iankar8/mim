@@ -1528,21 +1528,24 @@ let harness=null;
 const phoneFetch=withPhoneTimeout(httpFetch);
 let phoneHome;
 const getPhoneHome=()=>phoneHome??=new Home({relay:RELAY,state:home.st,fetchImpl:phoneFetch});
-const handlePhoneCommand=async(cmd,respond)=>{
+const handlePhoneCommand=async(cmd,respond,action)=>{
   if(!harness||!cmd||typeof cmd.type!=='string')return;
   const reqId=cmd.req_id||null;
   const reply=(type,payload)=>respond({type,req_id:reqId,...payload});
   try{
     if(cmd.type==='cmd.snapshot')return reply('project.snapshot',harness.getSnapshot());
     if(cmd.type==='cmd.dispatch'){
-      const ack=harness.dispatch({goal:cmd.goal,projectSlug:cmd.project_slug||null,worker:cmd.worker||'auto',recipe:cmd.recipe||null,source:'phone',forcePlanCard:cmd.direct===true?false:true});
+      const ack=await harness.dispatchPhone({goal:cmd.goal,projectSlug:cmd.project_slug||null,worker:cmd.worker||'auto',recipe:cmd.recipe||null,forcePlanCard:cmd.direct!==true},action);
       return reply('run.ack',{run_id:ack.run_id,status:ack.status,ack_ms:ack.ack_ms});
     }
-    if(cmd.type==='cmd.go')return reply('run.status',{run:await harness.go(cmd.run_id,{review:cmd.review,workerOverride:cmd.worker})});
-    if(cmd.type==='cmd.steer')return reply('run.steer',await harness.steer(cmd.run_id,cmd.nudge||''));
-    if(cmd.type==='cmd.apply')return reply('run.applied',await harness.apply(cmd.run_id));
-    if(cmd.type==='cmd.cancel')return reply('run.status',await harness.cancel(cmd.run_id));
-    if(cmd.type==='cmd.request_preview')return reply('run.preview',harness.getPreview(cmd.run_id));
+    if(cmd.type==='cmd.go')return reply('run.status',{run:await harness.goPhone(cmd.run_id,{review:cmd.review,workerOverride:cmd.worker},action)});
+    if(cmd.type==='cmd.steer')return reply('run.steer',await harness.mutatePhoneRun(cmd,action));
+    if(cmd.type==='cmd.apply')return reply('run.applied',await harness.mutatePhoneRun(cmd,action));
+    if(cmd.type==='cmd.cancel')return reply('run.status',await harness.mutatePhoneRun(cmd,action));
+    if(cmd.type==='cmd.request_preview'){
+      await harness.ensurePhoneRun(cmd.run_id,action);
+      return reply('run.preview',harness.getPreview(cmd.run_id));
+    }
     if(cmd.type==='cmd.save_rules'){
       const saved=harness.saveRules(cmd.project_slug,cmd.rules||[],cmd.mode||'replace');
       return reply('project.snapshot',harness.getSnapshot());
@@ -1553,7 +1556,9 @@ const handlePhoneCommand=async(cmd,respond)=>{
     }
     if(cmd.type==='cmd.realtime_token')return reply('realtime.token',await harness.mintRealtimeToken({voice:cmd.voice,fetchImpl:phoneFetch}));
   }catch(e){
-    reply('cmd.error',{error:String(e.message||e).slice(0,160)});
+    if(e?.code==='PHONE_STORAGE')throw e;
+    // Keep a rejection in the same reply order as a successful command.
+    return reply('cmd.error',{error:String(e.message||e).slice(0,160)});
   }
 };
 harness=createHarness({
