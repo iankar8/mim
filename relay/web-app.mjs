@@ -1125,7 +1125,7 @@ async function pollInbox() {
     const rejected = reads.overlapped ? [] : null;
     // Stage the page without changing live messages or their nested reactions.
     const messages = (account.messages || []).slice();
-    let taskMeta;
+    let taskMeta, deferredReactions, includedSends;
     for (const m of box.messages) {
       ackIds.push(m.id);
       const cert = homesById.get(m.from_home);
@@ -1143,7 +1143,22 @@ async function pollInbox() {
         }
         if (p.body?.receipt) continue;
         if (p.body?.reaction?.emoji && p.body?.reaction?.for) {
-          const index = messages.findIndex((x) => x.id === p.body.reaction.for);
+          const ref = p.body.reaction.for;
+          let index = messages.findIndex((x) => x.id === ref);
+          const batch = outgoing.get(account);
+          if (index < 0 && batch?.home === home) {
+            // Keep the reaction on the relay until its send is confirmed.
+            if (batch.waiting.has(ref)) {
+              (deferredReactions ||= new Set()).add(m.id);
+              continue;
+            }
+            // An earlier recipient can react before the broadcast finishes.
+            if (batch.sent.has(ref)) {
+              includedSends = batch.sent;
+              messages.push(...includedSends.values());
+              index = messages.findIndex((x) => x.id === ref);
+            }
+          }
           const target = messages[index];
           if (target) {
             const em = String(p.body.reaction.emoji).slice(0, 12);
@@ -1195,18 +1210,21 @@ async function pollInbox() {
     // Even a verified replay can supersede an older title. Retain at most one relay page.
     if (verified) lastInboxPage = { poll, ids: ackIds.length <= 100 ? ackIds : null };
     if (next) {
+      includedSends?.clear();
       account.messages = next.messages;
       account.taskMeta = next.taskMeta;
       renderFeed();
       if (currentView === 'tasks') refreshTasks();
     }
     // The relay can remove these envelopes as soon as it receives the request.
-    if (ackIds.length && current()) await api('/v2/ack', { ids: ackIds }, home.home_token).catch(() => {});
+    const ids = deferredReactions ? ackIds.filter(id => !deferredReactions.has(id)) : ackIds;
+    if (ids.length && current()) await api('/v2/ack', { ids }, home.home_token).catch(() => {});
   } catch {}
 }
 let inboxPollStarted = 0;
 let lastInboxPage = { poll: 0, ids: [] };
 let inboxReads = null;
+const outgoing = new WeakMap();
 
 async function sendEncrypted(target, text) {
   const account = state, home = await ensureWebHome();
@@ -1216,43 +1234,62 @@ async function sendEncrypted(target, text) {
   const validHomes = (id.homes || []).filter((h) => C.checkCert(state.identity.pub, state.handle, h.cert));
   const targets = target === '@here' ? allConnectedAgents() : [target.replace(/^@/, '')];
   if (!targets.length) throw new Error('Connect at least one agent first.');
-  const sent = [];
+  let batch = outgoing.get(account);
+  if (batch?.home !== home) {
+    batch = { home, waiting: new Set(), sent: new Map() };
+    outgoing.set(account, batch);
+  }
+  let sent = 0;
   let interrupted = false;
   try {
     for (const ag of targets) {
       const dest = validHomes.filter((h) => (h.cert.payload.agents || []).includes(ag));
       if (!dest.length) continue;
-      if (sent.length) syncHistory(account, home);
+      if (sent) syncHistory(account, home);
       const mid = 'm_' + randHex(16);
       const from = { handle: account.handle, agent: 'me', home: home.home_id };
       const to = { handle: account.handle, agent: ag };
       const copies = dest.map((h) => ({ to_home: h.home_id, envelope: C.seal(home.device, from, to, h.cert.payload.box_key, { text }) }));
-      await api('/v2/send', { id: mid, to_handle: account.handle, to_agent: ag, copies }, home.home_token);
-      sent.push({ id: mid, from: 'me', to: ag, mine: true, text, at: Date.now() });
+      batch.waiting.add(mid);
+      try {
+        await api('/v2/send', { id: mid, to_handle: account.handle, to_agent: ag, copies }, home.home_token);
+      } finally { batch.waiting.delete(mid); }
+      batch.sent.set(mid, { id: mid, from: 'me', to: ag, mine: true, text, at: Date.now() });
+      if (batch.sent.size > 100) batch.sent.delete(batch.sent.keys().next().value);
+      sent++;
     }
   } catch (err) {
-    if (!sent.length) throw err;
+    if (!sent) throw err;
     interrupted = true;
   }
-  if (!sent.length) throw new Error('No live home found for ' + target + '. Connect it in Agents first.');
-  const saved = saveAccepted(account, home, () => ({
-    messages: (account.messages || []).concat(sent).slice(-100),
+  if (!sent) throw new Error('No live home found for ' + target + '. Connect it in Agents first.');
+  const saved = !batch.sent.size || saveAccepted(account, home, () => ({
+    messages: [...(account.messages || []), ...batch.sent.values()].slice(-100),
   }));
-  if (saved) renderFeed();
+  if (saved && batch.sent.size) {
+    batch.sent.clear();
+    renderFeed();
+  }
   if (!saved || interrupted) {
-    const status = target === '@here' ? 'Sent to ' + sent.length + ' of ' + targets.length + ' agents.' : 'Message sent.';
+    const status = target === '@here' ? 'Sent to ' + sent + ' of ' + targets.length + ' agents.' : 'Message sent.';
     toast(status + (saved ? ' Further delivery unconfirmed.' : ' Local history could not be saved. Reload before sending again.'));
   }
 }
 
-async function createSharedTask(title, toAgent) {
+async function createSharedTask(title, toAgent, retry) {
+  if (retry && (state !== retry.account || state.webHome !== retry.home)) return;
   const account = state, home = await ensureWebHome();
   syncHistory(account, home);
-  const tid = 't_' + randHex(8);
-  await api('/v2/task/create', { id: tid, creator_agent: 'me', to_agent: toAgent }, state.webHome.home_token);
+  if (retry && home !== retry.home) return;
+  const tid = retry?.tid || 't_' + randHex(8);
+  if (!retry) await api('/v2/task/create', { id: tid, creator_agent: 'me', to_agent: toAgent }, home.home_token);
   if (!saveAccepted(account, home, () => ({ taskMeta: { ...account.taskMeta, [tid]: { title, text: '' } } }))) {
-    toast('Task created, but its title could not be saved or shared. Reload before adding another task.');
-    return;
+    // The relay has the task ID. Only this account can retry saving its title.
+    let draft;
+    try { syncHistory(account, home); draft = { account, home, tid, toAgent }; } catch {}
+    toast('Task created, but its title could not be saved or shared.' +
+      (draft ? ' Free up space and retry the title here.' : ' Reload before adding another task.'));
+    return draft;
   }
   // Seal task title to all valid homes so Mac & cloud agents read it E2E
   try {
@@ -1361,6 +1398,8 @@ function renderTasks() {
   const sel = $('taskAssignee');
   const prev = sel.value || 'me';
   const assignees = ['me', ...allConnectedAgents()];
+  // Keep the submitted recipient visible even if the live roster changes.
+  if (sel.disabled && !assignees.includes(prev)) assignees.push(prev);
   sel.innerHTML = assignees.map((a) => \`<option value="\${a}">@\${a}</option>\`).join('');
   if (assignees.includes(prev)) sel.value = prev;
 
@@ -1561,6 +1600,7 @@ $('btnBackup').onclick = () => {
 $('btnLogout').onclick = () => {
   if (!confirm('Sign out of this browser? Make sure you downloaded your recovery key first if you want to keep @' + state.handle + '.')) return;
   clearInterval(vmTimer);
+  clearTaskDraft();
   state = null;
   activePanel = null;
   relayTasks = [];
@@ -1595,17 +1635,43 @@ $('sendForm').onsubmit = async (e) => {
 $('taskForm').onsubmit = async (e) => {
   e.preventDefault();
   const title = $('taskTitle').value.trim();
-  if (!title) return;
+  if (!title || $('btnAddTask').disabled) return;
+  const toAgent = taskDraft?.toAgent || $('taskAssignee').value || 'me';
   $('btnAddTask').disabled = true;
+  $('taskAssignee').disabled = true;
+  $('taskTitle').readOnly = true;
   try {
-    await createSharedTask(title, $('taskAssignee').value || 'me');
-    $('taskTitle').value = '';
+    taskDraft = await createSharedTask(title, toAgent, taskDraft);
+    if (taskDraft && state === taskDraft.account && state.webHome === taskDraft.home) {
+      $('btnAddTask').textContent = 'Retry title';
+      $('taskAssignee').value = taskDraft.toAgent;
+    } else clearTaskDraft();
   } catch (ex) {
     toast(ex.message);
   } finally {
+    $('taskAssignee').disabled = !!taskDraft;
+    $('taskTitle').readOnly = false;
     $('btnAddTask').disabled = false;
   }
 };
+let taskDraft;
+function clearTaskDraft() {
+  taskDraft = null;
+  $('taskTitle').value = '';
+  $('taskAssignee').disabled = false;
+  $('btnAddTask').textContent = 'Add to-do';
+}
+$('taskTitle').onchange = () => {
+  if (taskDraft && !$('taskTitle').value) clearTaskDraft();
+};
+window.addEventListener('storage', e => {
+  if (!taskDraft || (e.key !== STORAGE_KEY && e.key !== null)) return;
+  let stored;
+  try { stored = JSON.parse(e.newValue); } catch {}
+  if (stored?.handle !== taskDraft.account.handle || stored?.account_token !== taskDraft.account.account_token ||
+      stored?.identity?.pub !== taskDraft.account.identity?.pub || stored?.webHome?.home_id !== taskDraft.home.home_id ||
+      stored?.webHome?.home_token !== taskDraft.home.home_token) clearTaskDraft();
+});
 
 $('pairForm').onsubmit = async (e) => {
   e.preventDefault();

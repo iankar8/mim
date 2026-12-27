@@ -8,6 +8,9 @@ const source = html.slice(html.indexOf('async function pollInbox()'), html.index
 const persistence = html.slice(html.indexOf('function loadState()'), html.indexOf('function toast('));
 const webHome = html.slice(html.indexOf('async function ensureWebHome()'), html.indexOf('function cloudPromptFor('));
 const writers = html.slice(html.indexOf('async function sendEncrypted('), html.indexOf('function renderFeed()'));
+const taskForm = html.slice(html.indexOf("$('taskForm').onsubmit"), html.indexOf("$('pairForm').onsubmit"));
+const taskView = html.slice(html.indexOf('function renderTasks()'), html.indexOf('function renderAll()'));
+const signOut = html.slice(html.indexOf("$('btnLogout').onclick"), html.indexOf("$('customForm').onsubmit"));
 const makePage = new Function('localStorage', 'document', 'C', 'api', 'render', 'Date', 'toast', `
   const currentView = 'activity';
   const STORAGE_KEY = 'aim_web_account_v1';
@@ -20,7 +23,20 @@ const makePage = new Function('localStorage', 'document', 'C', 'api', 'render', 
   ${webHome}
   ${source}
   ${writers}
+  const fields = {taskForm: {}, taskTitle: {value: ''}, btnAddTask: {textContent: 'Add to-do'},
+    taskAssignee: {value: 'agent', disabled: false, set innerHTML(value) { this.value = 'me'; }},
+    taskCount: {}, taskList: {}, btnLogout: {}};
+  const $ = id => fields[id];
+  const window = {addEventListener(name, fn) { this[name] = fn; }};
+  let relayTasks = [], activePanel, vmTimer;
+  const renderAll = () => {}, confirm = () => true, clearInterval = () => {};
+  ${taskView}
+  ${signOut}
+  ${taskForm}
   return { session: state, poll: pollInbox, replace(next) { state = next; },
+    fields, submit: () => fields.taskForm.onsubmit({preventDefault() {}}),
+    renderTasks, logout: fields.btnLogout.onclick,
+    storageChanged: () => window.storage?.({key: STORAGE_KEY, newValue: localStorage.value}),
     send: (target = 'agent') => sendEncrypted(target, 'Outgoing'), task: () => createSharedTask('To do', 'agent') };
 `);
 const identity = crypto.newIdentity();
@@ -48,6 +64,7 @@ function page(session = account()) {
   const storage = {
     value: JSON.stringify(session), reads: 0,
     getItem() { this.reads++; return this.value; },
+    removeItem() { this.value = null; },
     setItem(key, value) {
       if (this.fail) throw Error('Quota exceeded');
       events.push('save ' + JSON.parse(value).webHome.home_token);
@@ -713,5 +730,219 @@ test('broadcast saves once, continues across quota failure and stops on account 
       if (mode === 'switch') assert.equal(saved.handle, 'new');
       assert.match(p.notices[0], mode === 'quota' ? /2 of 2.*could not be saved/i : /1 of 2.*could not be saved/i);
     }
+  }
+});
+
+async function heldBroadcast(p, held) {
+  const startSend = Promise.withResolvers(), resume = Promise.withResolvers();
+  const sent = [];
+  const {otherHome} = secondSender();
+  p.relay.roster = () => ({homes: [homes[0], otherHome]});
+  p.relay.send = body => {
+    sent.push(body);
+    if (sent.length === held) { startSend.resolve(); return resume.promise; }
+  };
+  const sending = p.send('@here');
+  await startSend.promise;
+  const rx = message('reaction', {reaction: {for: sent[0].id, emoji: 'ok'}});
+  return {sent, rx, finish: () => { resume.resolve({}); return sending; }};
+}
+
+test('a reaction to a confirmed recipient is saved before ACK while another send is pending', async () => {
+  const p = writerPage();
+  const {sent, rx, finish} = await heldBroadcast(p, 2);
+  await deliverPending(p, [rx]);
+  assert.deepEqual(p.events, ['save test', 'render test', 'ack test']);
+  const during = p.tab().session.messages;
+  assert.deepEqual(during.map(m => m.id), [sent[0].id]);
+  assert.deepEqual(during[0].reactions, {ok: ['agent']});
+  await finish();
+  const after = p.tab().session.messages;
+  assert.deepEqual(sent.map(m => m.to_agent), ['agent', 'other']);
+  assert.deepEqual(after.map(m => m.id), sent.map(m => m.id));
+  assert.deepEqual(after[0], during[0]);
+  assert.deepEqual(p.log.acks, [['reaction']]);
+  assert.equal(p.log.saves, 2);
+});
+
+test('a reaction ahead of the first send confirmation waits without holding unrelated messages', async () => {
+  const p = writerPage();
+  const {sent, rx, finish} = await heldBroadcast(p, 1);
+  await deliverPending(p, [rx, item]);
+  assert.deepEqual(p.log.acks, [['m1']]);
+  assert.deepEqual(p.tab().session.messages.map(m => m.id), ['m1']);
+  await finish();
+  assert.deepEqual(await deliverPending(p, [rx, item]), ['reaction']);
+  const saved = p.tab().session.messages;
+  assert.deepEqual(saved.map(m => m.id), ['m1', ...sent.map(m => m.id)]);
+  assert.deepEqual(saved[1].reactions, {ok: ['agent']});
+  assert.deepEqual(p.log.acks, [['m1'], ['reaction']]);
+});
+
+test('a rejected local write leaves a broadcast reaction pending until storage recovers', async () => {
+  const p = writerPage();
+  const {sent, rx, finish} = await heldBroadcast(p, 2);
+  p.storage.fail = true;
+  await deliverPending(p, [rx]);
+  await finish();
+  assert.deepEqual(p.events, []);
+  assert.deepEqual(p.session.messages, []);
+  p.storage.fail = false;
+  assert.deepEqual(await deliverPending(p, [rx]), ['reaction']);
+  assert.deepEqual(p.log.acks, [['reaction']]);
+  const saved = p.tab().session.messages;
+  assert.equal(saved[0].id, sent[0].id);
+  assert.deepEqual(saved[0].reactions, {ok: ['agent']});
+  assert.equal(sent.length, 2);
+});
+
+test('reactions to confirmed and unconfirmed recipients in one poll have separate ACKs', async () => {
+  const p = writerPage();
+  const {sent, rx, finish} = await heldBroadcast(p, 2);
+  const early = message('early', {reaction: {for: sent[1].id, emoji: 'later'}});
+  await deliverPending(p, [early, rx]);
+  assert.deepEqual(p.log.acks, [['reaction']]);
+  assert.deepEqual(p.tab().session.messages.map(m => m.id), [sent[0].id]);
+  await finish();
+  assert.deepEqual(await deliverPending(p, [early, rx]), ['early']);
+  assert.deepEqual(p.log.acks, [['reaction'], ['early']]);
+  const saved = p.tab().session.messages;
+  assert.deepEqual(saved.map(m => m.id), sent.map(m => m.id));
+  assert.deepEqual(saved.map(m => m.reactions), [{ok: ['agent']}, {later: ['agent']}]);
+});
+
+test('a broadcast reaction never promotes outgoing history into a replacement account', async () => {
+  const p = writerPage();
+  const {rx, finish} = await heldBroadcast(p, 2);
+  const other = JSON.parse(p.storage.value);
+  other.webHome.home_token = 'other';
+  p.storage.value = JSON.stringify(other);
+  p.replace(other);
+  await deliverPending(p, [rx]);
+  await finish();
+  assert.deepEqual(p.events, []);
+  assert.deepEqual(other.messages, []);
+  assert.deepEqual(p.tab().session, other);
+});
+
+test('a task title survives quota failure and a form retry reuses the accepted task', async () => {
+  const p = writerPage();
+  const title = 'Recoverable title';
+  const created = [], shared = [];
+  p.relay.create = body => { created.push(body.id); };
+  p.relay.send = body => { shared.push(body); };
+  p.fields.taskTitle.value = title;
+  p.storage.fail = true;
+  for (let retry = 0; retry < 2; retry++) {
+    await p.submit();
+    assert.equal(p.fields.taskTitle.value, title);
+    assert.equal(p.fields.btnAddTask.disabled, false);
+    assert.equal(p.fields.btnAddTask.textContent, 'Retry title');
+    assert.equal(p.fields.taskAssignee.disabled, true);
+    assert.deepEqual(created, ['t_fixture1']);
+    assert.deepEqual(shared, []);
+    assert.deepEqual(p.tab().session.taskMeta, {});
+    assert.match(p.notices.at(-1), /task created.*could not be saved/i);
+  }
+  p.storage.fail = false;
+  await p.submit();
+  assert.equal(p.fields.taskTitle.value, '');
+  assert.equal(p.fields.btnAddTask.textContent, 'Add to-do');
+  assert.equal(p.fields.taskAssignee.disabled, false);
+  assert.deepEqual(created, ['t_fixture1']);
+  assert.equal(shared.length, 1);
+  const copy = shared[0].copies.find(c => c.to_home === 'one');
+  const delivered = crypto.open(author, copy.envelope, device.sign_pub);
+  assert.deepEqual(delivered.body.task, {id: 't_fixture1', title, to_agent: 'agent'});
+  assert.equal(p.tab().session.taskMeta.t_fixture1.title, title);
+});
+
+test('a title retry follows its original account and never creates a second task', async () => {
+  for (const change of ['history', 'logout', 'replacement', 'changed-home']) {
+    const p = writerPage();
+    p.fields.taskTitle.value = 'Private draft';
+    p.storage.fail = true;
+    const gate = pause(p, 'create');
+    const first = p.submit();
+    await gate.started;
+    await p.submit();
+    gate.resume();
+    await first;
+    assert.equal(p.fields.taskTitle.value, 'Private draft');
+    p.storage.fail = false;
+    const next = JSON.parse(p.storage.value);
+    if (change === 'replacement') next.webHome.home_token = 'other';
+    if (change === 'changed-home') next.webHome.home_id = 'moved';
+    if (change === 'history') next.messages = [{id: 'incoming'}];
+    p.storage.value = change === 'logout' ? null : JSON.stringify(next);
+    p.storageChanged();
+    assert.equal(p.fields.taskTitle.value, change === 'history' ? 'Private draft' : '');
+    await p.submit();
+    assert.equal(p.log.paths.filter(([path]) => path === '/v2/task/create').length, 1);
+    if (change === 'history') {
+      assert.deepEqual(p.tab().session.messages, next.messages);
+      assert.equal(p.tab().session.taskMeta.t_fixture1.title, 'Private draft');
+    } else {
+      assert.deepEqual(p.log.paths, [['/v2/task/create', 'test']]);
+      assert.equal(p.storage.value, change === 'logout' ? null : JSON.stringify(next));
+    }
+  }
+});
+
+test('the accepted assignee stays selected through a pending create, redraw and edited title retry', async () => {
+  const p = writerPage();
+  const gate = pause(p, 'create');
+  const shares = [];
+  p.relay.send = body => { shares.push(body); };
+  p.storage.fail = true;
+  p.fields.taskTitle.value = 'First title';
+  const creating = p.submit();
+  await gate.started;
+  const locked = p.fields.taskAssignee.disabled;
+  if (!locked) p.fields.taskAssignee.value = 'other';
+  delete p.session.cloud.agent;
+  p.renderTasks();
+  gate.resume();
+  await creating;
+  p.renderTasks();
+  assert.deepEqual([locked, p.fields.taskAssignee.disabled, p.fields.taskAssignee.value], [true, true, 'agent']);
+  p.fields.taskTitle.value = 'Edited title';
+  p.fields.taskTitle.onchange?.();
+  p.storage.fail = false;
+  await p.submit();
+  assert.equal(p.log.paths.filter(([path]) => path === '/v2/task/create').length, 1);
+  assert.deepEqual(shares.map(s => s.to_agent), ['agent']);
+  assert.equal(p.tab().session.taskMeta.t_fixture1.title, 'Edited title');
+  assert.equal(p.fields.taskAssignee.disabled, false);
+});
+
+test('an initial task creation error keeps the form editable and makes no local change', async () => {
+  const p = writerPage();
+  p.fields.taskTitle.value = 'Try again';
+  p.relay.create = () => { throw Error('No connection'); };
+  await p.submit();
+  assert.equal(p.fields.taskTitle.value, 'Try again');
+  assert.equal(p.fields.taskTitle.readOnly, false);
+  assert.equal(p.fields.taskAssignee.value, 'agent');
+  assert.equal(p.fields.taskAssignee.disabled, false);
+  assert.equal(p.fields.btnAddTask.textContent, 'Add to-do');
+  assert.deepEqual(p.events, []);
+});
+
+test('explicitly clearing the retry field or signing out discards only the local title', async () => {
+  for (const action of ['clear', 'logout']) {
+    const p = writerPage();
+    p.fields.taskTitle.value = 'Private draft';
+    p.storage.fail = true;
+    await p.submit();
+    assert.equal(p.fields.taskTitle.value, 'Private draft');
+    if (action === 'clear') {
+      p.fields.taskTitle.value = '';
+      p.fields.taskTitle.onchange?.();
+    } else p.logout();
+    assert.equal(p.fields.taskTitle.value, '');
+    assert.equal(p.fields.btnAddTask.textContent, 'Add to-do');
+    assert.equal(p.fields.taskAssignee.disabled, false);
+    assert.deepEqual(p.log.paths, [['/v2/task/create', 'test']]);
   }
 });
