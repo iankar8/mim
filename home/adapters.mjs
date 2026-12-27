@@ -937,7 +937,13 @@ const codex=cliAdapter('codex',{
 });
 const CAN={},CANF=path.join(DIR,'canary-state.json'),internalProbe=Symbol('scheduled canary');
 const canaryEvery=()=>+(process.env.AIM_CANARY_EVERY_MS||6*3600e3);
-const canaryTTL=ok=>ok===false?Math.min(canaryEvery(),30*60e3):canaryEvery();
+// A disk pass covers rapid restarts only. The next poll after this minute must
+// obtain a new answer even if the CLI still reports the same version.
+function canaryTTL({ok,restored}){
+  const every=canaryEvery();
+  if(restored)return Math.min(every,60_000);
+  return ok===false?Math.min(every,30*60e3):every;
+}
 function saveCanary(name,result){
   try{const records=readJsonSafe(CANF)||{};records[name]=result;writeAtomic(CANF,records);}
   catch{
@@ -948,7 +954,7 @@ function saveCanary(name,result){
   }
 }
 // Compare executable and configuration metadata without reading or storing credentials.
-// Unobserved changes (e.g. a remote session revocation) can still take one interval, 6h by default.
+// Remote revocations are visible only on the next real answer or failed task.
 async function canaryKey(name,version){
   const e=process.env,home=e.HOME||os.homedir();
   const claudeDir=e.CLAUDE_CONFIG_DIR||path.join(home,'.claude');
@@ -1002,9 +1008,9 @@ async function checkCanary(ad,name,c){
   const now=Date.now();
   if(!c.at){
     const p=readJsonSafe(CANF)?.[name];
-    if(p?.ok===true&&p.key===key&&Number.isFinite(p.at))Object.assign(c,{ok:true,at:p.at,ran:p.ran||0,key});
+    if(p?.ok===true&&p.key===key&&Number.isFinite(p.at)&&p.at>0)Object.assign(c,{ok:true,at:p.at,ran:p.ran||0,key,restored:true});
   }
-  if(c.key===key&&c.at<=now&&now-c.at<canaryTTL(c.ok))return c.ok;
+  if(c.key===key&&c.at<=now&&now-c.at<canaryTTL(c))return c.ok;
   let ok=false;
   for(let i=0;i<2&&CAN[name]===c;i++){
     const n=Math.floor(Math.random()*90)+10;
@@ -1015,9 +1021,12 @@ async function checkCanary(ad,name,c){
   }
   if(CAN[name]!==c)return null;
   const at=Date.now(),result={ok,at,ran:at-now,key};
-  Object.assign(c,result);saveCanary(name,result);return ok;
+  Object.assign(c,result,{restored:false});saveCanary(name,result);return ok;
 }
-export function canaryInfo(name){const c=CAN[baseAgent(name)];return c?.at?{at:c.at,ran:c.ran,every:canaryTTL(c.ok)}:null;}
+export function canaryInfo(name){
+  const c=CAN[baseAgent(name)];
+  return c?.at?{at:c.at,ran:c.ran,every:canaryTTL(c),restored:!!c.restored}:null;
+}
 export function markCanaryAlive(name){CAN[baseAgent(name)]={ok:true,at:Date.now(),ran:0};}
 // Queue adapter: for agents that can't be called directly (Grok Bot). The home drops a request file in inbox/,
 // wakes the agent through its webhook (re-waking every 5 min as a fallback), and waits for outbox/<id>.reply.txt.

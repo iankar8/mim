@@ -1513,16 +1513,20 @@ function serve(){http.createServer(async(req,res)=>{
   }catch(e){send(e?.status||500,{error:e?.status?e.message:'internal error'});}
 }).listen(PORT,'127.0.0.1');}
 // --- adapter health canaries ------------------------------------------------
-async function canaries(){for(const [name,ad] of Object.entries(adapters)){
+async function checkAgentCanary(name,ad){
   const cd=cooldowns.get(name);
-  if(cd&&cd.until>Date.now())continue;
+  if(cd&&cd.until>Date.now())return;
   const before=status.agents[name];
   try{
     const ok=await ad.health();
-    if(status.agents[name]!==before||cooldowns.get(name)!==cd)continue;
+    if(status.agents[name]!==before||cooldowns.get(name)!==cd)return;
     const ci=ad.canaryInfo?.()||canaryInfo(name);
     setAgent(name,ok===null?'unknown':ok?'up':'down',ci?{canary_at:ci.at,canary_ms:ci.ran,next_at:ci.at+ci.every}:{});
-  }catch(e){if(status.agents[name]===before&&cooldowns.get(name)===cd)setAgent(name,'down',{error:String(e.message).slice(0,120)});}}}
+  }catch(e){if(status.agents[name]===before&&cooldowns.get(name)===cd)setAgent(name,'down',{error:String(e.message).slice(0,120)});}
+}
+async function canaries(){
+  for(const [name,ad] of Object.entries(adapters))await checkAgentCanary(name,ad);
+}
 status.version=VERSION;
 const maybeAutoApply=async()=>{
   if(process.env.AIM_NO_UPDATE==='1'||!existsSync(P('onboarded.json')))return;
@@ -1690,7 +1694,11 @@ async function proactiveTick(){
         if(dec.run){
           const [taskId,info]=pendingIdle[0];
           const cd=cooldowns.get(info.to_agent);
-          if(!(cd&&cd.until>Date.now())&&status.agents[info.to_agent]?.state!=='down'){
+          // A restart pass alone cannot release a deferred job. Refresh just this
+          // agent and let a later tick recheck idle time, AC power and the queue.
+          if(canaryInfo(info.to_agent)?.restored){
+            await checkAgentCanary(info.to_agent,adapters[info.to_agent]);
+          }else if(!(cd&&cd.until>Date.now())&&status.agents[info.to_agent]?.state!=='down'){
             setTaskMeta(DIR,taskId,{dispatched:true,dispatched_at:Date.now()});
             idleQueueRunsThisSession++;
             const from=info.from&&adapters[info.from]?info.from:Object.keys(adapters)[0];
