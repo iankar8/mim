@@ -1,6 +1,8 @@
-// Local self-tests don't wake agents while nobody is at the Mac, and re-run within ~30 s of the user's return.
+// While nobody is at the Mac, local self-tests skip agents whose last self-test passed; failed or never-tested agents keep the
+// normal cadence. Skipped agents are re-tested soon after the user returns, without a second test at the next regular slot.
 // Real home/daemon.mjs against a local mock relay; fake security/agent CLIs on PATH; the daemon's absolute /usr/sbin/ioreg
 // call is redirected (via a --import preload) to a fake ioreg on PATH whose idle time the test controls. Never real agents/Keychain/relay.
+// The last tests run the daemon's scheduler code under a fake clock (vm), so they take no real time.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
@@ -10,8 +12,9 @@ import {createHash, randomBytes} from 'node:crypto';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import {fileURLToPath} from 'node:url';
-import {setTimeout as delay} from 'node:timers/promises';
+import {setTimeout as delay, setImmediate as nextTurn} from 'node:timers/promises';
 import * as A from '../client/aim.mjs';
 
 const AGENTS = ['claude', 'codex', 'opencode', 'agy'];
@@ -87,9 +90,11 @@ else console.log(JSON.stringify({status:'SUCCESS',response:n,conversation_id:'co
   writeFileSync(PRE, `import {createRequire,syncBuiltinESMExports} from 'node:module';const cp=createRequire(import.meta.url)('node:child_process');
 for(const fn of ['execFile','execFileSync','spawn','spawnSync']){const o=cp[fn];cp[fn]=function(f,...r){f=String(f);return o.call(this,f==='/usr/sbin/ioreg'||f==='/usr/bin/pmset'?${JSON.stringify(BIN)}+'/'+f.split('/').pop():f,...r);};}
 syncBuiltinESMExports();`);
+  // env.recs seeds selftest.jsonl; records 30 s old put the first scheduled slot 40 s after boot (60 s interval).
+  if (env.recs) writeFileSync(path.join(DIR, 'selftest.jsonl'), env.recs.map((r) => JSON.stringify({at: Date.now() - 30000, remote: false, ...r})).join('\n') + '\n');
   writeFileSync(path.join(DIR, 'onboarded.json'), JSON.stringify({at: Date.now()}));
   const idle = (v) => writeFileSync(IDLE, v == null ? '' : String(v));
-  idle(env.IDLE ?? 7200);
+  idle('IDLE' in env ? env.IDLE : 7200);
   const port = 47100 + Math.floor(Math.random() * 800);
   const child = spawn(process.execPath, ['--import', PRE, DAEMON], {cwd: tmp, stdio: ['ignore', 'ignore', 'pipe'], env: {
     PATH: `${BIN}:/usr/bin:/bin:/usr/sbin:/sbin:${path.dirname(process.execPath)}`, HOME, TMPDIR: os.tmpdir(), AIM_HOME_DIR: DIR, AIM_KEY_NS: 'fixture', AIM_PORT: String(port), AIM_RELAY: relay.url,
@@ -106,32 +111,139 @@ const until = async (fn, ms, what) => { const end = Date.now() + ms; while (Date
 const realTests = (d, since) => d.recs().filter((r) => !r.live_skip && r.at >= since);
 const stCalls = (d, since) => d.calls().filter((c) => c.kind === 'selftest' && c.t >= since);
 
-test('away: no local self-test wakes (live_skip still recorded); forced tests still run; a test lands within ~30 s of return; null idle never skips', {timeout: 170000}, async (t) => {
+test('away: healthy agents are not woken (live_skip still recorded); forced tests still run; return re-tests them once, without a second run at the next slot', {timeout: 150000}, async (t) => {
   const d = await boot(t);
   // A real message makes claude "alive", so the first slot (40 s after boot) writes a live_skip record for it.
   await delay(Math.max(0, d.T0 + 22000 - Date.now()));
   await d.api('/api/send', {from: 'me', targets: ['claude'], text: 'hello, a real message'});
   await until(() => d.calls().some((c) => c.kind === 'message' && c.name === 'claude'), 15000, 'claude to answer the real message');
-  // Forced (POST /api/selftest) runs every local agent even while away.
+  // Forced (POST /api/selftest) runs every local agent even while away; afterwards all four are known healthy.
   const tf = Date.now(); await d.api('/api/selftest', {});
   assert.deepEqual(realTests(d, tf).map((r) => [r.agent, r.ok]).sort(), AGENTS.map((a) => [a, true]).sort(), 'forced test runs all agents while away');
   const tSlot = Date.now();
   await until(() => d.recs().some((r) => r.live_skip && r.agent === 'claude' && r.at >= tSlot), 35000, 'the first scheduled slot (claude live_skip)');
   await delay(3000);
-  assert.deepEqual(stCalls(d, tSlot), [], 'away slot must not wake any local agent');
+  assert.deepEqual(stCalls(d, tSlot), [], 'away slot must not wake a healthy local agent');
   assert.deepEqual(realTests(d, tSlot), [], 'away skip writes no record');
-  // The user comes back: a fresh self-test should land within ~30 s, well before the next 60 s slot.
+  // The user comes back: the skipped agents are re-tested by the return watch (here every 30 s = AIM_SELFTEST_MS/2), before the next slot.
   const tRet = Date.now(); d.idle(0);
   await until(() => ['codex', 'opencode', 'agy'].every((a) => realTests(d, tRet).some((r) => r.agent === a && r.ok)), 40000, 'a self-test after return');
   const lat = Math.max(...realTests(d, tRet).map((r) => r.at)) - tRet;
   assert.ok(lat <= 36000, `return test latency ${lat} ms`);
-  // ioreg yields nothing (null idle, like non-macOS): the next scheduled slot tests every agent as before.
-  d.idle(null); const tNull = Date.now();
-  await until(() => AGENTS.every((a) => realTests(d, tNull).some((r) => r.agent === a && r.ok)), 75000, 'null-idle slot to test every agent');
+  // The next regular slot (claude is no longer "alive", so it gets a real test) must not repeat the return tests seconds later.
+  await until(() => realTests(d, tRet).some((r) => r.agent === 'claude'), 45000, 'the next regular slot');
+  await delay(2000);
+  for (const a of AGENTS) {
+    const at = realTests(d, tRet).filter((r) => r.agent === a).map((r) => r.at);
+    for (let i = 1; i < at.length; i++) assert.ok(at[i] - at[i - 1] > 15000, `${a} tested twice ${at[i] - at[i - 1]} ms apart after return`);
+  }
+});
+
+test('away: failed agents keep the normal cadence, so setup recovers and the first hello works without waiting for a return', {timeout: 90000}, async (t) => {
+  // Every agent's last self-test failed (a transient outage); the CLIs work again; nobody is at the Mac.
+  const d = await boot(t, {recs: AGENTS.map((agent) => ({agent, ok: false, reason: 'fixture outage'}))});
+  assert.deepEqual((await d.api('/api/onboarding')).agents.filter((a) => a.where === 'mac' && a.connected), []);
+  assert.equal((await d.api('/api/status')).health.level, 'down');
+  await until(() => AGENTS.every((a) => realTests(d, d.T0).some((r) => r.agent === a && r.ok)), 60000, 'the first slot to re-test the failed agents while away');
+  assert.equal(stCalls(d, d.T0).length, AGENTS.length, 'one self-test per agent');
+  const o = await d.api('/api/onboarding'), s = await d.api('/api/status');
+  assert.deepEqual(o.agents.filter((a) => a.where === 'mac' && a.connected).map((a) => a.name).sort(), [...AGENTS].sort());
+  assert.notEqual(s.health.level, 'down');
+  const hi = await d.api('/api/onboarding/hello', {});
+  assert.equal(hi.ok, true, 'hello after recovery: ' + JSON.stringify(hi));
+});
+
+test('null idle (ioreg prints nothing, like non-macOS) never skips healthy agents', {timeout: 90000}, async (t) => {
+  const d = await boot(t, {IDLE: null, recs: AGENTS.map((agent) => ({agent, ok: true}))});
+  await until(() => AGENTS.every((a) => realTests(d, d.T0).some((r) => r.agent === a && r.ok)), 60000, 'null-idle slot to test every agent');
 });
 
 test('AIM_SELFTEST_WHILE_AWAY=1 restores self-tests while away', {timeout: 90000}, async (t) => {
-  const d = await boot(t, {vars: {AIM_SELFTEST_WHILE_AWAY: '1'}});
-  await until(() => AGENTS.every((a) => realTests(d, d.T0).some((r) => r.agent === a && r.ok)), 70000, 'opt-out slot to test every agent');
+  const d = await boot(t, {vars: {AIM_SELFTEST_WHILE_AWAY: '1'}, recs: AGENTS.map((agent) => ({agent, ok: true}))});
+  await until(() => AGENTS.every((a) => realTests(d, d.T0).some((r) => r.agent === a && r.ok)), 60000, 'opt-out slot to test every agent');
   assert.equal(stCalls(d, d.T0).length, AGENTS.length);
+});
+
+// --- Fake clock: run the daemon's own scheduler code (from `let stRunning=false` to `setInterval(refreshTasks`) in a vm with a
+// virtual timeline, fake idle samples and a fake selfTestOne. Default 30 min interval; no processes, sockets or real waiting. ---
+const DAY = 86400, ORIGIN = 1750000000000, SIM = ['alpha', 'beta', 'gamma', 'delta'];
+async function simulate({duration = DAY, back = Infinity, seed = 'healthy', alphaBadUntil = 0, remoteDelay = 0, proactive = false, force = null, env = {}} = {}) {
+  const code = readFileSync(DAEMON, 'utf8');
+  const slice = code.slice(code.indexOf('function healthSummary()'), code.indexOf('async function selfTestOne(')) + '\n' + code.slice(code.indexOf('let stRunning=false'), code.indexOf('setInterval(refreshTasks,60000)'));
+  assert.ok(slice.includes('function selfTestAll('), 'scheduler slice not found');
+  let now = 0, probes = 0; const timers = [], recs = [], calls = [], stState = {};
+  const later = (fn, ms, every = 0) => { const tm = {at: now + ms, fn, every, unref: () => tm}; timers.push(tm); return tm; };
+  // seed: 'healthy' = every agent passed, 'alpha-failed' = alpha failed and the others passed, null = never tested. 1760 s old -> first slot at 40 s.
+  if (seed) for (const a of SIM) { const ok = !(seed === 'alpha-failed' && a === 'alpha'); recs.push({agent: a, at: ORIGIN - 1760000, ok, remote: false}); stState[a] = ok; }
+  const ctx = vm.createContext({process: {env: {AIM_SELFTEST: '1', ...env}}, adapters: Object.fromEntries(SIM.map((a) => [a, {}])), sec: {account_token: 'x', home: {home_id: 'here'}},
+    Date: {now: () => ORIGIN + now}, setTimeout: later, setInterval: (fn, ms) => later(fn, ms, ms), dayKey: (ms) => Math.floor(ms / 864e5), asks: {},
+    stRecs: recs, STEVERY: 1800000, stState, onDemandAgents: () => new Set(), cooldowns: new Map(), lastAlive: new Map(), pushStRec: (r) => recs.push(r),
+    status: {agents: {}, homes: remoteDelay ? [{home_id: 'other', agents: ['remote']}] : []},
+    getSystemIdleSecondsAsync: async () => { probes++; return now < back * 1000 ? 7200 + now / 1000 : Math.min(10, (now - back * 1000) / 1000); },
+    selfTestOne: async (agent, remote) => {
+      calls.push({s: now / 1000, agent, remote});
+      if (remote && remoteDelay) await new Promise((res) => later(res, remoteDelay * 1000));
+      const ok = !(agent === 'alpha' && now < alphaBadUntil * 1000);
+      recs.push({at: ORIGIN + now, agent, ok, remote}); stState[agent] = ok;
+    }});
+  vm.runInContext(slice, ctx);
+  if (proactive) later(() => (ctx.stIdle || ctx.getSystemIdleSecondsAsync)(), 60300, 60000);// proactiveTick's existing 60 s idle sample (project idle sync)
+  if (force != null) later(() => ctx.selfTestAll({force: true}), force * 1000);
+  const health = [];
+  for (let i = 0; i < 20000; i++) {
+    timers.sort((x, y) => x.at - y.at);
+    if (!timers.length || timers[0].at > duration * 1000) break;
+    const tm = timers.shift(); now = tm.at;
+    if (tm.every) later(tm.fn, tm.every, tm.every);
+    tm.fn(); await nextTurn(); await nextTurn();
+  }
+  const local = calls.filter((c) => !c.remote);
+  return {probes, local, remote: calls.filter((c) => c.remote), recs: recs.filter((r) => r.at > ORIGIN), health: ctx.healthSummary(), of: (a) => local.filter((c) => c.agent === a).map((c) => c.s)};
+}
+const minGap = (r) => Math.min(...SIM.flatMap((a) => r.of(a).slice(1).map((s, i) => s - r.of(a)[i])));
+const callSet = (r) => new Set(r.local.concat(r.remote).map((c) => c.agent + '@' + c.s));
+
+test('fake clock: healthy agents are not woken during a 24 h absence; idle probes stay bounded', async () => {
+  const away = await simulate();
+  assert.equal(away.local.length, 0, 'no local self-test while away (main: 192)');
+  assert.ok(away.probes <= 1010, `${away.probes} idle probes/day with no other idle sampler (4c22470: 2,927)`);
+  const shared = await simulate({proactive: true});
+  assert.equal(shared.local.length, 0);
+  assert.ok(shared.probes - 1439 <= 48, `${shared.probes - 1439} probes/day beyond proactiveTick's own 1,439`);
+  const never = await simulate({seed: null});
+  assert.deepEqual(never.local.map((c) => c.s), [40, 40, 40, 40], 'never-tested agents are tested at the first slot, then skipped once healthy');
+});
+
+test('fake clock: a failed agent keeps the normal cadence while away and recovers like main', async () => {
+  const broken = await simulate({seed: 'alpha-failed', alphaBadUntil: Infinity});
+  assert.equal(broken.of('alpha').length, 48, 'still-failing agent: 48 checks/day, as on main');
+  assert.equal(broken.local.length, 48, 'healthy agents stay skipped');
+  const fixed = await simulate({seed: 'alpha-failed', alphaBadUntil: 5000});
+  assert.equal(fixed.recs.find((r) => r.agent === 'alpha' && r.ok).at - ORIGIN, 5440 * 1000, 'recovers at the first slot after the fix (main: 5440 s)');
+  assert.equal(fixed.of('alpha').length, 4, 'then skipped while away like any healthy agent');
+  assert.notEqual(fixed.health.level, 'down');
+});
+
+test('fake clock: a return right before a slot gives one check per agent; the active cadence is unchanged', async () => {
+  for (const [back, proactive] of [[1700, false], [1790, true], [1829, false], [1845, false]]) {
+    const r = await simulate({duration: 3700, back, proactive});
+    const soon = r.local.filter((c) => c.s >= back && c.s < back + 900);
+    assert.equal(soon.length, 4, `back at ${back}: ${JSON.stringify(soon)}`);
+    assert.ok(minGap(r) >= 900, `back at ${back}: same agent tested ${minGap(r)} s apart`);
+    assert.ok(soon[0].s - back <= 91, `back at ${back}: first check ${soon[0].s - back} s after return`);
+    assert.ok(r.recs.every((x) => callSet(r).has(x.agent + '@' + (x.at - ORIGIN) / 1000)), 'every record comes from a real call (nothing inferred)');
+  }
+  const active = await simulate({back: 0});
+  assert.deepEqual(active.of('alpha'), Array.from({length: 48}, (_, i) => 40 + 1800 * i), 'active day: every slot, as on main');
+  assert.equal(active.local.length, 192);
+  const forced = await simulate({duration: 900, force: 121});
+  assert.deepEqual(forced.local.map((c) => c.s), [121, 121, 121, 121], 'forced test runs every agent while away');
+  const optout = await simulate({env: {AIM_SELFTEST_WHILE_AWAY: '1'}});
+  assert.equal(optout.local.length, 192, 'opt-out restores every slot');
+});
+
+test('fake clock: a remote self-test already running delays the return check until it finishes (documented limit)', async () => {
+  const r = await simulate({duration: 1000, back: 51, remoteDelay: 180});
+  assert.equal(r.remote.length, 1);
+  assert.deepEqual(r.local.map((c) => c.s), [220, 220, 220, 220], 'return run starts as soon as the in-flight remote test (40 s + 180 s) ends');
 });

@@ -1606,13 +1606,21 @@ async function selfTestOne(target,remote,tmo=STTMO){const from=remote?Object.key
   const prev=stState[target];stState[target]=ok;
   if(!ok&&prev!==false){log({outcome:'alert_selftest_failed',agent:target,reason});notice('st_'+target+'_'+Date.now(),target+' failed its health check',reason);}
   if(ok&&prev===false){log({outcome:'selftest_recovered',agent:target});notice('str_'+target+'_'+Date.now(),target+' passed its health check again','Round trip is working.');}}
-let stRunning=false,stAwaySkipped=false;
-async function selfTestAll({force=false}={}){if(stRunning||!sec.account_token||process.env.AIM_SELFTEST==='0')return;stRunning=true;try{
+// Away (macOS): when nobody has touched the Mac for a whole slot, only agents whose last self-test passed are skipped (no record written);
+// failed or never-tested agents keep the normal cadence. Every idle sample (the slot's, proactiveTick's) checks for the user's return; the
+// return watch probes on its own only when no other sample arrived for STPOLL (longer than proactiveTick's 60 s, so usually it never probes).
+// The return run tests just the skipped agents; the next regular slot then skips an agent whose return test passed under STEVERY/2 ago.
+let stRunning=false,stReturnDue=false,stIdleN=0;const stAwaySkipped=new Set(),stReturnAt=new Map(),STPOLL=Math.min(90000,STEVERY/2);
+function stArm(){const n=++stIdleN;if(stAwaySkipped.size)setTimeout(()=>{if(n===stIdleN)void stIdle();},STPOLL).unref?.();}
+function stIdleSeen(v){if(stAwaySkipped.size&&v!=null&&v<+(process.env.AIM_AWAY_IDLE_S||120)){++stIdleN;stReturnDue=true;if(!stRunning)void selfTestAll({ret:true});}else stArm();}
+async function stIdle(){const v=await getSystemIdleSecondsAsync();stIdleSeen(v);return v;}
+async function selfTestAll({force=false,ret=false}={}){if(stRunning||!sec.account_token||process.env.AIM_SELFTEST==='0')return;stRunning=true;try{
   const skip=new Set([...(process.env.AIM_SELFTEST_SKIP||'').split(',').filter(Boolean),...onDemandAgents()]);
   const local=Object.keys(adapters),remote=[...new Set((status.homes||[]).filter(h=>h.home_id!==sec.home.home_id&&!h.on_demand).flatMap(h=>h.agents))].filter(a=>a!=='probe'&&!local.includes(a)&&!skip.has(a));
-  // Nobody has touched the Mac since the previous slot: don't wake local agents (no record written); the return check below re-runs on input. null (non-macOS) never skips.
-  const idle=!force&&process.env.AIM_SELFTEST_WHILE_AWAY!=='1'&&local.length?await getSystemIdleSecondsAsync():null,away=idle!=null&&idle*1000>=STEVERY;if(!away)stAwaySkipped=false;
+  const only=ret?new Set(stAwaySkipped):null;// null idle (non-macOS), force, opt-out and the return run never skip
+  const idle=!ret&&!force&&process.env.AIM_SELFTEST_WHILE_AWAY!=='1'&&local.length?await stIdle():null,away=idle!=null&&idle*1000>=STEVERY;if(!away){stAwaySkipped.clear();stReturnDue=false;}
   for(const a of local){
+    if(only&&!only.has(a))continue;
     const code=status.agents[a]?.code,cd=cooldowns.get(a);
     if(!force&&(code==='not_signed_in'||code==='not_installed'||code==='bad_model'||(cd&&cd.until>Date.now())))continue;
     const aliveAt=lastAlive.get(a);
@@ -1620,12 +1628,14 @@ async function selfTestAll({force=false}={}){if(stRunning||!sec.account_token||p
       const rec={at:Date.now(),agent:a,from:'live',ok:true,ms:0,remote:false,live_skip:true};
       pushStRec(rec);stState[a]=true;continue;
     }
-    if(away){stAwaySkipped=true;continue;}
-    await selfTestOne(a,false);
+    if(away&&stState[a]===true){stAwaySkipped.add(a);continue;}
+    const rt=stReturnAt.get(a);if(!force&&!ret&&rt&&Date.now()-rt<STEVERY/2&&stState[a]===true)continue;
+    await selfTestOne(a,false);if(ret)stReturnAt.set(a,Date.now());
   }
-  const RE=+(process.env.AIM_SELFTEST_REMOTE_MS||3*3600e3);for(const a of remote){const l=[...stRecs].reverse().find(r=>r.agent===a);if(l&&Date.now()-l.at<RE-60000)continue;await selfTestOne(a,true);}}finally{stRunning=false;}}
-if(sec.account_token&&process.env.AIM_SELFTEST!=='0'){const lastRun=stRecs.length?stRecs[stRecs.length-1].at:0;setTimeout(()=>{selfTestAll();setInterval(selfTestAll,STEVERY);},Math.max(40000,STEVERY-(Date.now()-lastRun)));
-  setInterval(async()=>{if(!stAwaySkipped||stRunning)return;const i=await getSystemIdleSecondsAsync();if(i!=null&&i<+(process.env.AIM_AWAY_IDLE_S||120)&&!stRunning){stAwaySkipped=false;void selfTestAll();}},30000).unref?.();}
+  if(away)stArm();
+  const RE=+(process.env.AIM_SELFTEST_REMOTE_MS||3*3600e3);if(!ret)for(const a of remote){const l=[...stRecs].reverse().find(r=>r.agent===a);if(l&&Date.now()-l.at<RE-60000)continue;await selfTestOne(a,true);}}
+  finally{stRunning=false;if(stReturnDue)void selfTestAll({ret:true});}}
+if(sec.account_token&&process.env.AIM_SELFTEST!=='0'){const lastRun=stRecs.length?stRecs[stRecs.length-1].at:0;setTimeout(()=>{selfTestAll();setInterval(selfTestAll,STEVERY);},Math.max(40000,STEVERY-(Date.now()-lastRun)));}
 setInterval(refreshTasks,60000);refreshFriends();setInterval(refreshFriends,+(process.env.AIM_FRIENDS_MS||20000));setInterval(renew,6*3600e3);setInterval(canaries,+(process.env.AIM_CANARIES_MS||10*60e3));
 // Proactive background ticks: return-from-away coalesced flush (30s), quota reset watchdog + idle-deferred task runner (60s).
 setInterval(()=>{void noticeGate.tick().catch(()=>{});},30000);
@@ -1663,7 +1673,7 @@ async function proactiveTick(){
       const meta=loadTaskMeta(DIR);
       const pendingIdle=Object.entries(meta).filter(([,v])=>v&&v.defer==='idle'&&!v.dispatched&&v.to_agent&&v.to_agent!=='me'&&adapters[v.to_agent]);
       if(pendingIdle.length){
-        const [idleSeconds,onAcPower]=await Promise.all([getSystemIdleSecondsAsync(),isOnAcPowerAsync()]);
+        const [idleSeconds,onAcPower]=await Promise.all([stIdle(),isOnAcPowerAsync()]);
         const dec=shouldRunIdleQueue({idleSeconds,onAcPower,runsThisSession:idleQueueRunsThisSession,busy:busy.size>0||(status.working||[]).length>0});
         if(dec.run){
           const [taskId,info]=pendingIdle[0];
@@ -1685,7 +1695,7 @@ async function proactiveTick(){
     projectIdleSyncing=true;
     try{
       if(busy.size===0&&(status.working||[]).length===0){
-        const idleSeconds=await getSystemIdleSecondsAsync();
+        const idleSeconds=await stIdle();// same probe; also serves as the self-test return check
         if(idleSeconds>=900){
           const cand=await pickIdleSyncCandidate(DIR);
           if(cand){
