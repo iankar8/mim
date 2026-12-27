@@ -7,7 +7,15 @@ import {recentSupportErrors} from './support-errors.mjs';
 import {httpFetch,connectWs} from './net.mjs';
 const RELAY=process.env.AIM_RELAY||'https://aim2-relay-stage.ian-208.workers.dev',DIR=process.env.AIM_HOME_DIR||path.join(process.env.HOME,'.aim2'),PORT=+(process.env.AIM_PORT||47811),APP_DIR=path.dirname(process.argv[1]);
 const KEY=process.env.AIM_KEY_NS||'mac';mkdirSync(DIR,{recursive:true,mode:0o700});chmodSync(DIR,0o700);
-const P=n=>path.join(DIR,n),load=(n,d)=>{try{return JSON.parse(readFileSync(P(n),'utf8'));}catch{return d;}},save=(n,v)=>{const dst=P(n),tmp=`${dst}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;writeFileSync(tmp,JSON.stringify(v,null,1),{mode:0o600});renameSync(tmp,dst);};
+const P=n=>path.join(DIR,n),load=(n,d)=>{try{return JSON.parse(readFileSync(P(n),'utf8'));}catch{return d;}},save=(n,v)=>{
+  const dst=P(n),tmp=`${dst}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  try{writeFileSync(tmp,JSON.stringify(v,null,1),{mode:0o600});renameSync(tmp,dst);}
+  catch(e){
+    // A failed title batch retries each poll. Don't accumulate full temporary copies.
+    if(n==='task-titles.json')try{rmSync(tmp,{force:true});}catch{}
+    throw e;
+  }
+};
 const capMap=(m,max)=>{while(m.size>max)m.delete(m.keys().next().value);};
 const capSet=(s,max)=>{while(s.size>max)s.delete(s.values().next().value);};
 const TRK={onboarding_done:['onboarding_done',1],friend_request:['friend_request'],friend_accept:['friend_accept',1],sent:['first_send',1],reply_received:['first_reply',1],connect_done:['agent_connected'],answered:['daily_active']};
@@ -220,6 +228,71 @@ function refreshOwnerTasks(){
   queueMicrotask(()=>{ownerBatch=undefined;});
   void refreshTasks(ownerBatch);
 }
+// Only verified owner tasks enter a run. Keep duplicate deliveries busy
+// until the atomic save finishes. All runs in a poll share the list read.
+const ownerTasks=[];
+const ownerTitleError='Could not save owner task titles';
+let ownerFailure=null,titleWake=null;
+function flushOwnerTasks(){
+  if(!ownerTasks.length)return;
+  const batch=ownerTasks.splice(0);
+  let reading=true;
+  try{
+    let titles;
+    try{titles=JSON.parse(readFileSync(P('task-titles.json'),'utf8'));}
+    catch(e){if(e.code!=='ENOENT')throw e;titles={};}
+    if(!titles||typeof titles!=='object'||Array.isArray(titles))throw new Error('invalid titles');
+    reading=false;
+    for(const {id,title} of batch)titles[id]=title;
+    save('task-titles.json',titles);
+  }catch{
+    // Leave the whole batch on the relay. Never replace an unreadable file.
+    // An earlier edit must not replay over a newer edit in this page.
+    ownerFailure=reading?'read':'write';
+    queueMicrotask(()=>{ownerFailure=null;});
+    status.last_error||=ownerTitleError;
+    return;
+  }finally{
+    for(const {m} of batch)busy.delete(m.id);
+  }
+  for(const {m,meta,id} of batch){
+    log({...meta,outcome:'owner_todo_received',task_id:id});
+    refreshOwnerTasks();
+    done(m);
+  }
+}
+function recoverOwnerWake(){
+  // Only guarded live polls track missed wakes. A short page may have room
+  // for unrelated work even while the title snapshot is still unreadable.
+  if(typeof wakePoll!=='function'||!wakeOwed||!status.connected)return;
+  if(reconnectReadPending||ackWait||pinnedPage)return;
+  const socket=liveWs;
+  // Give a transient file replacement one second to settle. Use the normal
+  // recovery read as the only check, without keeping or replaying the batch.
+  titleWake=setTimeout(()=>{
+    titleWake=null;
+    if(polling||!status.connected||liveWs!==socket||status.last_error!==ownerTitleError)return;
+    if(!reconnectReadPending&&!ackWait&&!pinnedPage)wakePoll(true);
+  },1000);
+  titleWake.unref();
+}
+function ownerPageDispatcher(remaining,normalRead){
+  if(titleWake){clearTimeout(titleWake);titleWake=null;}
+  const shortCleanPage=normalRead&&remaining<100&&!status.last_error;
+  // Poll can dispatch directly or through the in-flight guard. Keep the
+  // guard's completion promise so a wake can wait for asynchronous actions.
+  const dispatch=typeof dispatchInboxMessage==='function'?dispatchInboxMessage:process_;
+  return m=>{
+    const pending=dispatch(m);
+    // Count even busy or duplicate rows. Flush before poll checks for errors
+    // and before an earlier receipt's queued ACK can run.
+    if(--remaining===0){
+      flushOwnerTasks();
+      if(shortCleanPage&&ownerFailure==='read'&&status.last_error===ownerTitleError)recoverOwnerWake();
+    }
+    return pending;
+  };
+}
 // --- policy ---------------------------------------------------------------
 // What "Include app details" attaches: version, macOS, agent states and the last error codes. No message text, keys or paths.
 function supportContext(){const errs=recentSupportErrors(P('events.jsonl'));
@@ -245,8 +318,13 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
   const ret=retries.get(m.id);if(ret&&(ret.exhausted||Date.now()<ret.nextAt))return;
   const own=m.from.handle===sec.handle,ad=adapters[m.to.agent];
   const meta={id:m.id,from:m.from.handle+'/'+m.from.agent,to:m.to.agent};
+  const ownerTask=m.to.agent==='me'&&m.body?.task;
   // Invite codes on request: an own agent sends exactly "MIM invite" or "MIM invite 3". Handled here with no agent wake.
-  {const iv=/^\s*[am]im invites?(?:\s+(\d{1,2}))?\s*$/i.exec(String(m.body?.text??''));if(iv&&!m.body?.in_reply_to){
+  const iv=/^\s*[am]im invites?(?:\s+(\d{1,2}))?\s*$/i.exec(String(m.body?.text??''));
+  // The web app also sends the title as text. Flush before an invite
+  // or any other body that could take precedence over the owner task.
+  if(ownerTasks.length&&(!ownerTask||iv||Object.keys(m.body).some(k=>k!=='task'&&k!=='text')))flushOwnerTasks();
+  if(iv&&!m.body?.in_reply_to){
     if(!own||!sec.account_token){log({...meta,outcome:'invite_request_refused'});return done(m);}
     const n=Math.min(Math.max(+iv[1]||1,1),5),codes=[];let err=null;
     for(let i=0;i<n;i++){const r=await httpFetch(RELAY+'/v2/invite/create',{method:'POST',headers:{authorization:'Bearer '+sec.account_token,'content-type':'application/json'},body:'{}'}).then(r=>r.json()).catch(e=>({error:e.message}));if(r.code)codes.push(r.code);else{err=r.error;break;}}
@@ -254,7 +332,7 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
     const text=codes.length?`New MIM invite code${codes.length>1?'s':''} (single use, expire ${exp}): ${codes.join(', ')}`+(err?`. Stopped early: ${err}`:''):`No codes made: ${err||'unknown error'}`;
     try{const at=m.from.handle===sec.handle?m.from.agent:null;if(at)await home.send(m.to.agent&&adapters[m.to.agent]?m.to.agent:Object.keys(adapters)[0],sec.handle,at,{text,in_reply_to:m.id});persistHome();}catch(e){log({...meta,outcome:'invite_reply_failed',error:String(e.message).slice(0,80)});}
     try{writeFileSync(P('invites-issued.jsonl'),JSON.stringify({at:new Date().toISOString(),for:m.from.agent,codes})+'\n',{flag:'a',mode:0o600});}catch{}
-    log({...meta,outcome:'invites_issued',count:codes.length});return done(m);}}
+    log({...meta,outcome:'invites_issued',count:codes.length});return done(m);}
   // Zero-token delivery / thinking receipts (always addressed to_agent:'me' for backwards compatibility with older homes).
   if(m.body?.receipt&&m.body?.for){
     const st=m.body.receipt==='thinking'?'thinking':'delivered';
@@ -314,8 +392,20 @@ async function process_(m){if(handled.has(m.id)||busy.has(m.id))return;
     }
     if(ad){const R=P('queue/'+m.to.agent+'/replies');await fsp.mkdir(R,{recursive:true,mode:0o700});await fsp.writeFile(path.join(R,m.body.in_reply_to+'.json'),JSON.stringify({id:m.id,in_reply_to:m.body.in_reply_to,from:'@'+meta.from,own,text:own?rawTxt:wrap({own,from:m.from,text:rawTxt})},null,1),{mode:0o600});pruneDir(R,50);bus.emit('arrive',m.to.agent);ad.wake?.('reply');}
     return done(m);}
-  if(m.body?.task&&m.to.agent==='me'){const t=m.body.task;if(!own||!/^t_[a-z0-9]{8,40}$/.test(t?.id||'')){log({...meta,outcome:'task_rejected'});return done(m);}
-    const tt=load('task-titles.json',{});tt[t.id]=String(t.title||'').slice(0,200);save('task-titles.json',tt);log({...meta,outcome:'owner_todo_received',task_id:t.id});refreshOwnerTasks();return done(m);}
+  if(ownerTask){
+    const t=ownerTask;
+    if(!own||!/^t_[a-z0-9]{8,40}$/.test(t.id||'')){
+      flushOwnerTasks();
+      log({...meta,outcome:'task_rejected'});
+      return done(m);
+    }
+    if(ownerFailure)return;
+    const title=String(t.title||'').slice(0,200);
+    // Direct retries outside poll still need to flush.
+    if(!ownerTasks.length)queueMicrotask(flushOwnerTasks);
+    busy.add(m.id);
+    ownerTasks.push({m,meta,id:t.id,title});
+    return;}
   if(m.body?.task){const t=m.body.task;if(!own){log({...meta,outcome:'task_from_outsider_ignored'});return done(m);}
     if(!ad||!/^t_[a-z0-9]{8,40}$/.test(t?.id||'')){log({...meta,outcome:'task_rejected'});return done(m);}
     const title=String(t.title||'').slice(0,200),text=String(t.text||'').slice(0,6000),sc=screen(title+'\n'+text);const D=P('queue/'+m.to.agent+'/tasks');await fsp.mkdir(D,{recursive:true,mode:0o700});
@@ -705,6 +795,9 @@ async function poll(){if(polling)return;polling=true;try{const {messages=[],reje
     notice('cert_warn_'+cert_warning.status+'_'+Math.floor(Date.now()/(6*3600e3)),title,body,null,{urgent:true});
     if(sec.identity&&sec.account_token)void renew();
   }
+  // Wrap both poll entry points. Direct retries still use the outer process_.
+  const normalRead=typeof recovery==='boolean'&&!recovery&&!rejected.length;
+  const dispatchInboxMessage=ownerPageDispatcher(messages.length,normalRead),process_=dispatchInboxMessage;
   for(const al of delivery_alerts){
     if(!al||!al.id||seenDeliveryAlerts.has(al.id))continue;
     seenDeliveryAlerts.add(al.id);capSet(seenDeliveryAlerts,200);
