@@ -9,9 +9,25 @@ const transportErrors=new Set([
 ]);
 const transportCode=e=>e?.code??e?.cause?.code;
 const retryLookup=e=>e?.status===408||e?.status===429||(e?.status>=500&&e.status<600)||transportErrors.has(transportCode(e));
+function otherSender(snapshot,page){
+  const next=snapshot?.other,held=snapshot?.held;
+  // The two reads can race another client or expiry. Only extend the exact
+  // page we deferred, and never let an extra ACK target an ID in that page.
+  if(!Array.isArray(held)||held.length<100||held.length>199||
+     !page.every((m,i)=>m.id===held[i])||held.some(id=>typeof id!=='string'||id.length>80||id.includes(':'))||
+     new Set(held).size!==held.length)return null;
+  if(typeof next?.id!=='string'||!next.id||next.id.length>80||next.id.includes(':')||held.includes(next.id)||
+     typeof next.from_handle!=='string'||!/^[a-z0-9_]{3,30}$/.test(next.from_handle)||
+     next.from_handle===page[0].from_handle||typeof next.from_home!=='string'||!next.from_home||
+     typeof next.to_agent!=='string'||!next.to_agent||typeof next.envelope?.ct!=='string'||!next.envelope.ct)return null;
+  return next;
+}
 export class Home{
   constructor({relay,state={},save=()=>{},fetchImpl=fetch}){this.relay=relay;this.st=state;this.save=save;this.f=fetchImpl;this.pins=new A.Pins(state.pins||(state.pins={}));}
-  async api(path,body,token=this.st.home_token,signal){const r=await this.f(this.relay+path,{method:body?'POST':'GET',headers:{'content-type':'application/json',...(token?{authorization:'Bearer '+token}:{})},body:body?JSON.stringify(body):undefined,signal});
+  async api(path,body,token=this.st.home_token,signal,onHeaders){const r=await this.f(this.relay+path,{method:body?'POST':'GET',headers:{'content-type':'application/json',...(token?{authorization:'Bearer '+token}:{})},body:body?JSON.stringify(body):undefined,signal,onHeaders});
+    // Native fetch returns at headers. The Node transport can also report
+    // them earlier via onHeaders, even when a broken body rejects the fetch.
+    onHeaders?.(r.status,r.headers);
     const j=await r.json().catch(e=>{
       // Native fetch can lose the connection after returning the headers.
       if(r.ok&&path.startsWith('/v2/identity/')&&transportErrors.has(transportCode(e)))throw e;
@@ -59,14 +75,20 @@ export class Home{
     return {id,...r};}
   async inbox({signal}={}){
     await A.ready;
+    let backoff=false,extraDeadline;
+    const observeHeaders=(status,headers)=>{
+      if(status===429||headers?.['retry-after']!=null||
+         (typeof headers?.get==='function'&&headers.get('retry-after')!=null))backoff=true;
+    };
     // Keep cancellation local to this poll, including the one socket retry.
     // A transport can report a reset or return a late body after cancellation.
-    const read=async path=>{
-      signal?.throwIfAborted();
-      try{return await this.api(path,undefined,undefined,signal);}
-      finally{signal?.throwIfAborted();}
+    const read=async (path,body)=>{
+      const active=signal??extraDeadline;
+      active?.throwIfAborted();
+      try{return await this.api(path,body,undefined,active,observeHeaders);}
+      finally{active?.throwIfAborted();}
     };
-    const res=await read('/v2/inbox');const messages=Array.isArray(res?.messages)?res.messages:[];const out=[],bad=[];
+    const res=await read('/v2/inbox');let messages=Array.isArray(res?.messages)?res.messages:[];const out=[],bad=[];
     // Reuse a sender's directory only within this poll. Bound staleness if other
     // lookups stall, and verify the pin and the specific home's cert on every hit.
     const identities=new Map();
@@ -79,7 +101,7 @@ export class Home{
       catch(e){
         // Recover one stale keep-alive socket without doubling requests for a
         // page of distinct senders during a widespread outage.
-        if(retriedSocket||!closedSocket.has(transportCode(e)))throw e;
+        if(backoff||e.status===429||retriedSocket||!closedSocket.has(transportCode(e)))throw e;
         retriedSocket=true;
         return read(path);
       }
@@ -92,9 +114,32 @@ export class Home{
       return h&&A.checkCert(id.identity_key,m.from_handle,h.cert)?h:null;
     };
     const order=messages.map((_,i)=>i);
-    let grouped=false;
-    for(const i of order){const m=messages[i];try{
-      if(unavailable.has(m.from_handle)){deferred[i]=m.id;continue;}
+    // A legacy relay never advertises this read. Deliver alerts and warnings
+    // promptly, even if another request would stall until the poll deadline.
+    const canReadOther=res?.can_read_other===true&&messages.length===100&&lastMessage.size===1&&
+      !res.delivery_alerts?.length&&!res.cert_warning;
+    let grouped=false,held;
+    for(const i of order){const m=messages[i];
+      if(unavailable.has(m.from_handle)){
+        deferred[i]=m.id;
+        if(canReadOther&&!backoff&&i===99&&!out.length&&!bad.length){
+          // One-shot has no enclosing deadline. Bound the entire optional
+          // path, including the directory read and any remaining socket retry.
+          if(!signal)extraDeadline=AbortSignal.timeout(2000);
+          const snapshot=await read('/v2/inbox',{other_sender:true}).catch(()=>{signal?.throwIfAborted();});
+          const next=!backoff&&otherSender(snapshot,messages);
+          if(next){
+            // Keep all other queued IDs deferred. The daemon protects any
+            // already-handled replays from eviction without ACKing them.
+            held=snapshot.held.slice(100);
+            lastMessage.set(next.from_handle,next);
+            order.push(messages.length);
+            messages=messages.concat(next);
+          }
+        }
+        continue;
+      }
+      try{
       const cached=identities.get(m.from_handle);
       const last=lastMessage.get(m.from_handle)===m;
       if(last)identities.delete(m.from_handle);
@@ -115,7 +160,9 @@ export class Home{
         let id;
         try{id=await lookup(m.from_handle);}
         catch(e){
+          if(extraDeadline?.aborted){held=undefined;break;}
           if(signal?.aborted||!retryLookup(e))throw e;
+          if(e.status===429)backoff=true;
           unavailable.add(m.from_handle);
           deferred[i]=m.id;
           continue;
@@ -136,6 +183,7 @@ export class Home{
       signal?.throwIfAborted();
       bad[i]={id:m.id,from_handle:m.from_handle,from_home:m.from_home,error:e.message};
     }}
+    if(held)deferred.push(...held);
     // Skip holes in the original page order without dropping an empty deferred ID.
     this.save(this.st);return {messages:out.filter(Boolean),rejected:bad.filter(Boolean),deferred:deferred.filter(()=>true),cert_warning:res?.cert_warning||null,delivery_alerts:Array.isArray(res?.delivery_alerts)?res.delivery_alerts:[]};}
   async attach(toHandle,name,bytes){await A.ready;const L=A.lockFile(bytes);const r=await this.f(this.relay+'/v2/blob?to='+toHandle,{method:'POST',headers:{authorization:'Bearer '+this.st.home_token,'content-type':'application/octet-stream'},body:L.cipher});

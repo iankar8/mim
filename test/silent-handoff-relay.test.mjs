@@ -469,3 +469,63 @@ test('delivery_alerts: unacked_slow, message_expired, lease_expired persistence,
     await e.mf.dispose();
   }
 });
+
+test('an authenticated inbox read can select one other sender from a bounded complete live snapshot', async () => {
+  const e = await setupRelay();
+  try {
+    const alice = await e.person('alice', ['grok']), carol = await e.person('carol', ['claude']);
+    const home = alice.home.st, other = carol.home.st, t = Math.floor(Date.now() / 1000);
+    const read = async token => e.api('/v2/inbox', {other_sender: true, to_home: home.home_id}, token);
+    const inspect = async () => (await read(home.home_token)).json();
+    const db = e.db;
+    const row = (id, sender, exp, acked = 0) => {
+      const envelope = A.seal(sender.device, {handle: sender.handle, home: sender.home_id, agent: sender.agents[0]},
+        {handle: 'alice', agent: 'grok'}, home.device.box_pub, {text: id});
+      return db.prepare('INSERT INTO messages(id,from_handle,from_home,to_handle,to_agent,to_home,envelope,created_at,expires_at,acked) VALUES(?,?,?,?,?,?,?,?,?,?)')
+        .bind(id + ':' + home.home_id, sender.handle, sender.home_id, 'alice', 'grok', home.home_id, JSON.stringify(envelope), t, exp, acked);
+    };
+    // All 200 rows share a timestamp. The regular inbox decides the first page.
+    const pending = Array.from({length: 198}, (_, i) => row('a' + i, home, t + 600));
+    pending.push(row('older', other, t + 600), row('newer', other, t + 600),
+      row('gone', other, t - 1), row('complete', other, t + 600, 1));
+    for (let i = 0; i < pending.length; i += 16) await db.batch(pending.slice(i, i + 16));
+    const primary = await (await e.api('/v2/inbox', null, home.home_token)).json();
+    assert.equal(primary.messages.length, 100);
+    assert.equal(primary.can_read_other, true);
+    assert.equal((await read(null)).status, 401);
+    assert.equal((await read(alice.token)).status, 401);
+    assert.deepEqual(await (await read(other.home_token)).json(), {});
+    await db.prepare('UPDATE homes SET last_seen=1 WHERE home_id=?').bind(home.home_id).run();
+    await db.prepare("INSERT INTO delivery_alerts(id,handle,to_home,kind,created_at,acked) VALUES('waiting','alice',?,'unacked_slow',?,0)")
+      .bind(home.home_id, t).run();
+    const snapshot = await inspect();
+    assert.equal(snapshot.other.id, 'older');
+    assert.equal(snapshot.held.length, 199);
+    assert.deepEqual(snapshot.held.slice(0, 100), primary.messages.map(m => m.id));
+    assert.equal(snapshot.held.at(-1), 'newer');
+    assert.equal((await db.prepare("SELECT acked FROM delivery_alerts WHERE id='waiting'").first()).acked, 0);
+    assert.equal((await db.prepare('SELECT last_seen FROM homes WHERE home_id=?').bind(home.home_id).first()).last_seen, 1);
+    const calls = [];
+    const reader = new Home({relay: e.relay, state: home, fetchImpl: async (url, opts) => {
+      calls.push(opts.method + ' ' + new URL(url).pathname);
+      return url.endsWith('/identity/alice') ? Response.json({}, {status: 503}) : e.f(url, opts);
+    }});
+    assert.deepEqual((await reader.inbox()).delivery_alerts.map(a => a.id), ['waiting']);
+    assert.deepEqual(calls.splice(0), ['GET /v2/inbox', 'GET /v2/identity/alice']);
+    const result = await reader.inbox();
+    assert.deepEqual(calls, ['GET /v2/inbox', 'GET /v2/identity/alice', 'POST /v2/inbox', 'GET /v2/identity/carol']);
+    assert.deepEqual(result.deferred, snapshot.held);
+    assert.deepEqual(result.messages.map(m => m.body.text), ['older']);
+    assert.deepEqual(result.delivery_alerts, []);
+    assert.equal((await db.prepare('SELECT COUNT(*) n FROM messages WHERE acked=1').first()).n, 1);
+    await row('too-many', other, t + 600).run();
+    assert.deepEqual(await inspect(), {});
+    await reader.ack(['older']);
+    assert.equal((await inspect()).other.id, 'newer');
+    await db.prepare('UPDATE messages SET created_at=? WHERE id=?').bind(t - 1, 'newer:' + home.home_id).run();
+    assert.deepEqual(await inspect(), {}); // Mixed first page never needs the extra read.
+    assert.equal((await (await e.api('/v2/inbox', null, home.home_token)).json()).can_read_other, undefined);
+  } finally {
+    await e.mf.dispose();
+  }
+});

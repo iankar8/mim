@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -473,4 +473,200 @@ test('regrouping after a slow lookup preserves deferred IDs in page order, inclu
   assert.deepEqual(box.messages.map(m => m.id), ['msg0', 'msg1']);
   assert.deepEqual(box.rejected, []);
   assert.deepEqual(box.deferred, ['msg2', '', 'msg4', 'msg5', '', 'msg7']);
+});
+
+test('a failed full page can open one other sender only from the same complete snapshot', async t => {
+  const f = await fixture(t);
+  // This page never opens, so reuse the sealed envelope with separate relay IDs.
+  f.add('alice');
+  for (let i = 1; i < 100; i++) f.messages.push({...f.messages[0], id: 'primary' + i});
+  const tail = f.add('carol'), next = f.messages.pop(), ids = f.messages.map(m => m.id);
+  const home = new Home({relay: f.relay, state: f.state, fetchImpl: httpFetch});
+  let mode, extra;
+  f.stall = (req, res) => {
+    if (req.url === '/v2/inbox') {
+      if (req.method === 'GET') {
+        const box = {messages: f.messages, can_read_other: true};
+        if (mode === 'warning') box.cert_warning = {status: 'expired'};
+        if (mode === 'alert') box.delivery_alerts = [{id: 'alert'}];
+        res.end(JSON.stringify(box));
+        return true;
+      }
+      extra++;
+      if (mode === 'rate limited read') { res.writeHead(429); res.end('{}'); return true; }
+      if (mode !== 'interrupted read') {
+        const held = [...ids, 'later'], other = structuredClone(next);
+        if (mode === 'reordered') held.reverse();
+        if (mode === 'partial') held.length = 99;
+        if (mode === 'too many') held.push(...Array(99).fill('overflow'));
+        if (mode === 'duplicate') other.id = ids[0];
+        if (mode === 'same sender') other.from_handle = 'alice';
+        if (mode === 'missing envelope') delete other.envelope;
+        if (mode === 'wrong route') other.to_agent = 'wrong';
+        if (mode === 'bad signature') other.envelope = f.messages[0].envelope;
+        res.end(JSON.stringify({other, held}));
+        return true;
+      }
+    } else if (req.url === '/v2/identity/carol' && mode === 'interrupted identity') f.lookups.push('carol');
+    else return false;
+    res.writeHead(200, {'content-length': 500});
+    res.write('{"partial":');
+    setTimeout(() => req.socket.destroy(), 5);
+    return true;
+  };
+  for (mode of ['warning', 'alert', '429', 'rate limited read', 'interrupted read', 'reordered', 'partial',
+    'too many', 'duplicate', 'same sender', 'missing envelope', 'interrupted identity', 'wrong route', 'bad signature', 'ok']) {
+    f.fault = mode === '429' ? 429 : 503;
+    extra = 0;
+    const box = await home.inbox();
+    const checked = ['interrupted identity', 'wrong route', 'bad signature', 'ok'].includes(mode);
+    assert.equal(extra, ['429', 'warning', 'alert'].includes(mode) ? 0 : 1, mode);
+    assert.deepEqual(f.lookups.splice(0), mode === 'interrupted identity' ? ['alice', 'carol', 'carol']
+      : checked ? ['alice', 'carol'] : ['alice'], mode);
+    assert.deepEqual(box.messages.map(m => m.id), mode === 'ok' ? [tail] : [], mode);
+    assert.deepEqual(box.rejected.map(m => m.id), ['wrong route', 'bad signature'].includes(mode) ? [tail] : [], mode);
+    assert.deepEqual(box.deferred, mode === 'interrupted identity' ? [...ids, tail, 'later'] : checked ? [...ids, 'later'] : ids, mode);
+    if (mode === 'warning') assert.equal(box.cert_warning.status, 'expired');
+    if (mode === 'alert') assert.deepEqual(box.delivery_alerts, [{id: 'alert'}]);
+    assert.deepEqual(f.acks, []);
+  }
+});
+
+test('the optional read shares the poll deadline and cancellation never turns into rejection', async t => {
+  const f = await fixture(t), controller = new AbortController();
+  const messages = Array.from({length: 100}, (_, i) => ({id: String(i), from_handle: 'alice'}));
+  const paths = [];
+  const home = new Home({relay: f.relay, state: f.state, fetchImpl: async (url, opts) => {
+    assert.equal(opts.signal, controller.signal);
+    paths.push(opts.method + ' ' + new URL(url).pathname);
+    if (opts.method === 'POST') {
+      assert.deepEqual(JSON.parse(opts.body), {other_sender: true});
+      controller.abort(new Error('deadline'));
+      throw Object.assign(new Error('reset'), {code: 'ECONNRESET'});
+    }
+    if (url.endsWith('/inbox')) return Response.json({messages, can_read_other: true});
+    return Response.json({}, {status: 503});
+  }});
+  await assert.rejects(home.inbox({signal: controller.signal}), /deadline/);
+  assert.deepEqual(paths, ['GET /v2/inbox', 'GET /v2/identity/alice', 'POST /v2/inbox']);
+  assert.deepEqual(f.state.pins, {});
+});
+
+test('an extra receipt cannot evict an already handled reaction hidden behind it', async t => {
+  const f = await fixture(t), opts = localHome(t, f);
+  Object.assign(opts.env, {AIM_PORT: '0', AIM_AGENTS: 'local', AIM_POLL_MS: '200'});
+  const file = name => join(opts.cwd, name);
+  const target = {id: 'target', thread: 'local', text: 'item', at: Date.now(), status: 'sent',
+    reactions: [{emoji: '👀', from: '@alice/claude', at: Date.now()}]};
+  writeFileSync(file('threads.jsonl'), JSON.stringify(target) + '\n');
+  f.add('carol');
+  for (let i = 1; i < 100; i++) f.messages.push({...f.messages[0], id: 'front' + i});
+  const fresh = f.add('alice', {receipt: 'delivered', for: target.id}, 'claude', 'me');
+  const replay = f.add('alice', {reaction: {emoji: '👀', for: target.id}}, 'claude', 'me');
+  writeFileSync(file('handled.json'), JSON.stringify([replay, ...Array.from({length: 1999}, (_, i) => 'old' + i)]));
+  let polls = 0;
+  f.stall = (req, res) => {
+    if (req.url === '/v2/identity/carol') { res.writeHead(503); res.end('{}'); return true; }
+    if (req.url !== '/v2/inbox') return false;
+    const rows = f.messages.filter(m => !f.acks.includes(m.id));
+    if (req.method === 'POST') {
+      const other = rows[100];
+      res.end(JSON.stringify({other, held: rows.filter(m => m !== other).map(m => m.id)}));
+    } else {
+      polls++;
+      res.end(JSON.stringify({messages: rows.slice(0, 100), can_read_other: true}));
+    }
+    return true;
+  };
+  const child = spawn(process.execPath, [main], opts);
+  try {
+    const end = Date.now() + 15000;
+    while (polls < 4 || !f.acks.includes(fresh)) {
+      assert.equal(child.exitCode, null);
+      assert.ok(Date.now() < end, 'no progress during full-page outage');
+      await sleep(20);
+    }
+    assert.ok(f.acks.every(id => id === fresh || id === replay));
+    assert.equal(f.acks.filter(id => id === fresh).length, 1);
+    const saved = JSON.parse(readFileSync(file('handled.json'), 'utf8'));
+    assert.equal(saved.length, 2000);
+    assert.ok(saved.includes(replay));
+    const rows = readFileSync(file('threads.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(rows.filter(r => r.patch?.reactions).length, 0);
+    assert.equal(rows.filter(r => r.patch?.status === 'delivered').length, 1);
+  } finally {
+    if (child.exitCode === null && !child.signalCode) { child.kill(); await once(child, 'exit'); }
+  }
+});
+
+function blockedPage(f) {
+  f.add('alice');
+  for (let i = 1; i < 100; i++) f.messages.push({...f.messages[0], id: 'p' + i});
+  f.add('carol', {in_reply_to: 'prior', text: 'healthy'});
+  const other = f.messages.pop();
+  return {page: {messages: f.messages, can_read_other: true}, extra: {other, held: f.messages.map(m => m.id)}};
+}
+
+test('a 429 or Retry-After prevents immediate retries even when the directory body breaks', async t => {
+  const f = await fixture(t), {page, extra} = blockedPage(f);
+  let target, status, interrupted, posts;
+  f.stall = (req, res) => {
+    if (req.url === '/v2/inbox') {
+      if (req.method === 'POST') posts++;
+      res.end(JSON.stringify(req.method === 'POST' ? extra : page));
+      return true;
+    }
+    const handle = req.url.split('/').at(-1);
+    f.lookups.push(handle);
+    if (handle !== target) { res.writeHead(503); res.end('{}'); return true; }
+    const headers = status === 503 ? {'retry-after': '60'} : {};
+    if (interrupted) {
+      res.writeHead(status, {...headers, 'content-length': 500});
+      res.write('{"partial":');
+      setTimeout(() => req.socket.destroy(), 15);
+    } else { res.writeHead(status, headers); res.end('{}'); }
+    return true;
+  };
+  for (const fetchImpl of [httpFetch, fetch]) {
+    const home = new Home({relay: f.relay, state: f.state, fetchImpl});
+    for (target of ['alice', 'carol']) for (status of [429, 503]) for (interrupted of [true, false]) {
+      posts = 0;
+      const box = await home.inbox();
+      const primary = target === 'alice';
+      assert.deepEqual(f.lookups.splice(0), primary ? ['alice'] : ['alice', 'carol']);
+      assert.equal(posts, primary ? 0 : 1);
+      assert.deepEqual(box.deferred, primary ? extra.held : [...extra.held, extra.other.id]);
+      assert.deepEqual(box.rejected, []);
+      assert.deepEqual(box.messages, []);
+    }
+  }
+});
+
+test('one-shot releases its lock and abandons a stalled optional read or directory body', {timeout: 30000}, async t => {
+  const f = await fixture(t), opts = localHome(t, f), {page, extra} = blockedPage(f);
+  const run = async () => JSON.parse((await promisify(execFile)(process.execPath, [main, 'once', 'inbox'],
+    {...opts, timeout: 6000})).stdout);
+  let stage, partial, closed;
+  f.fault = 503;
+  f.stall = (req, res) => {
+    if (req.url === '/v2/inbox' && req.method === 'GET') { res.end(JSON.stringify(page)); return true; }
+    if (req.url === '/v2/inbox' && stage !== 'post') { res.end(JSON.stringify(extra)); return true; }
+    if (req.url !== '/v2/inbox' && !(stage === 'lookup' && req.url === '/v2/identity/carol')) return false;
+    res.once('close', () => closed++);
+    if (partial) { res.writeHead(200, {'content-length': 500}); res.write('{"partial":'); }
+    return true;
+  };
+  for (stage of ['post', 'lookup']) for (partial of [false, true]) {
+    closed = 0;
+    const result = await run();
+    assert.equal(result.deferred, 100);
+    assert.equal(result.rejected, 0);
+    assert.deepEqual(result.replies_to_you, []);
+    assert.deepEqual(f.acks, []);
+    assert.equal(closed, 1);
+    assert.equal(existsSync(join(opts.cwd, 'once.lock')), false);
+  }
+  stage = null;
+  assert.deepEqual((await run()).replies_to_you.map(m => m.id), [extra.other.id]);
+  assert.deepEqual(f.acks, [extra.other.id]);
 });
