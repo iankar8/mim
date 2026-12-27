@@ -610,6 +610,14 @@ setInterval(connectTick,5000);
 async function done(m){handled.add(m.id);capSet(handled,2000);save('handled.json',[...handled]);try{await home.ack([m.id]);}catch{}}
 let polling=false,lastCertWarnAt=0,lastAutoRenewAt=0;
 const seenDeliveryAlerts=new Set();
+// The relay can return the same row until it is acknowledged. Some actions,
+// including invite creation, await I/O before entering the normal agent queue.
+const dispatching=new Set();
+async function dispatchInboxMessage(m){
+  if(dispatching.has(m.id))return;
+  dispatching.add(m.id);
+  try{await process_(m);}finally{dispatching.delete(m.id);}
+}
 async function poll(){if(polling)return;polling=true;try{const {messages=[],rejected=[],cert_warning=null,delivery_alerts=[]}=await Promise.race([home.inbox(),new Promise((_,no)=>setTimeout(()=>no(new Error("relay inbox timeout 30s")),30000))]);persistHome();status.last_poll=Date.now();status.last_error=null;
   for(const r of rejected){
     log({id:r.id,outcome:'rejected',error:r.error});
@@ -655,17 +663,21 @@ async function poll(){if(polling)return;polling=true;try{const {messages=[],reje
     }
     notice('da_'+al.id,title,body,null,{urgent:true});
   }
-  for(const m of messages)process_(m);
+  const handlers=messages.map(dispatchInboxMessage);
+  const fullPage=messages.length+rejected.length>=100?new Set([...messages,...rejected].map(m=>m.id)):null;
+  // The deadline read may already have advanced. Only the same 100 rows can still be pinned.
+  if(pinnedPage&&(wakeOwed||!fullPage||[...fullPage].some(id=>!pinnedPage.ids.has(id))))pinnedPage=null;
   // An intervening full page can still hide the woken row. Keep one follow-up and its original deadline.
-  const rows=messages.length+rejected.length;
-  if(!status.last_error&&(wakeOwed||(ackWait&&rows>=100))){
+  if(!status.last_error&&(wakeOwed||(ackWait&&fullPage))){
     const deadline=ackWait?.deadline;
-    queueMicrotask(()=>followUp(rows,deadline)); // Let same-turn ACK batches start first.
+    queueMicrotask(()=>followUp(fullPage,handlers,deadline)); // Let same-turn ACK batches start first.
   }
 }catch(e){status.last_error=String(e.message).slice(0,160);}finally{
   // Retire the previous wait even on failure, so a stale callback can't bypass backoff.
   if(ackWait){clearTimeout(ackWait.timer);ackWait=null;}
+  if(status.last_error)pinnedPage=null;
   polling=false;wakeOwed=false;
+  resumePinnedPage();
 }}
 // --- live connection with reconnect ---------------------------------------
 let reconnectTimer=null;
@@ -673,22 +685,33 @@ function scheduleReconnect(){if(reconnectTimer)return;reconnectTimer=setTimeout(
 // A live wake that lands mid-poll is owed ONE follow-up read (dropping it left the new message for the 30 s poll).
 // A later wake can use a spare slot on a short page immediately. At the relay's 100-row limit,
 // wait for ACKs to make room (at most 3 s).
-let wakeOwed=false,ackWait=null;
+let wakeOwed=false,ackWait=null,pinnedPage=null;
 const acksInFlight=new Set();
 function wakePoll(){
   if(polling){wakeOwed=true;return;}
-  if(!ackWait||ackWait.rows<100)return poll();
+  if(!ackWait?.fullPage)return poll();
 }
-function followUp(rows,deadline=Date.now()+3000){
-  if(!acksInFlight.size)return poll();
-  const wait=ackWait={rows,deadline};
-  const finish=()=>{
+async function followUp(fullPage,handlers,deadline=Date.now()+3000){
+  const wait=ackWait={fullPage,deadline};
+  const finish=(expired=false)=>{
     if(ackWait!==wait||polling)return;
     clearTimeout(wait.timer);ackWait=null; // The scheduled read must not re-arm itself.
+    if(expired&&fullPage)pinnedPage={ids:fullPage,freed:false};
     poll();
   };
-  wait.timer=setTimeout(finish,Math.max(0,deadline-Date.now()));
-  Promise.allSettled([...acksInFlight]).then(finish);
+  wait.timer=setTimeout(()=>finish(true),Math.max(0,deadline-Date.now()));
+  // A single agent can take minutes. Only give a burst time to start its ACKs,
+  // sharing one deadline across both the handlers and their network requests.
+  if(handlers.length>1)await Promise.allSettled(handlers);
+  if(ackWait!==wait)return;
+  await Promise.allSettled([...acksInFlight]);
+  finish();
+}
+function resumePinnedPage(){
+  // A late ACK may arrive while the deadline read is still verifying the old page.
+  if(polling||!pinnedPage?.freed)return;
+  pinnedPage=null;
+  void poll();
 }
 function connect(){let ws;try{ws=connectWs(RELAY.replace(/^http/,'ws')+'/v2/live',{headers:{authorization:'Bearer '+home.st.home_token}});}catch(e){return scheduleReconnect();}
   const onDown=()=>{if(status.connected)log({outcome:'disconnected'});status.connected=false;scheduleReconnect();};
@@ -1596,7 +1619,21 @@ harness=createHarness({
 });
 fsp.readdir(P('outbox-files')).then(async files=>{const cut=Date.now()-864e5;for(const f of files){const fp=path.join(P('outbox-files'),f);try{if((await fsp.stat(fp)).mtimeMs<cut)await fsp.rm(fp,{force:true});}catch{}}}).catch(()=>{});setTimeout(()=>refreshCodexThreadStatsBg(true),5000).unref();{let last=Date.now();setInterval(()=>{const now=Date.now(),lag=now-last-1000;last=now;if(lag>3000)log({outcome:'event_loop_stall',ms:lag});},1000).unref();}serve();connect();renew();canaries();phone=phoneChannel({relay:RELAY,store:{get:()=>getSecret(KEY+'_phone'),set:v=>setSecret(KEY+'_phone',v),del:()=>delSecret(KEY+'_phone')},getHome:()=>home,held:()=>status.held,decide,onCommand:handlePhoneCommand,getSnapshot:()=>harness.getSnapshot(),connectWs,log,every:+(process.env.AIM_PHONE_EVERY_MS||4000)});
 setInterval(poll,+(process.env.AIM_POLL_MS||30000));
-{const ack=home.ack.bind(home);home.ack=ids=>{const p=ack(ids);acksInFlight.add(p);p.finally(()=>acksInFlight.delete(p)).catch(()=>{});return p;};} // every ack goes through here (wakePoll waits on these)
+{
+  const ack=home.ack.bind(home);
+  home.ack=async ids=>{
+    const request=ack(ids);
+    acksInFlight.add(request);
+    try{
+      const result=await request;
+      if(pinnedPage&&ids.some(id=>pinnedPage.ids.has(id))){
+        pinnedPage.freed=true;
+        resumePinnedPage();
+      }
+      return result;
+    }finally{acksInFlight.delete(request);}
+  };
+}
 // Watchdog: a home that cannot complete a relay check-in for WATCHDOG_S exits so its supervisor restarts it.
 // Grant a 60s grace window after macOS sleep/wake wall-clock jumps so waking laptops don't kill & wipe daemon state.
 const WD=+(process.env.AIM_WATCHDOG_S||150)*1000,bootAt=Date.now();

@@ -28,7 +28,8 @@ test('live wakes during an in-flight poll', async t => {
   const receipt = n => ({id: 'r_' + n + '_' + Date.now(), from_handle: handle, from_home: 'h_vm', to_agent: 'me',
     envelope: A.seal(vm, {handle, agent: 'grok', home: 'h_vm'}, {handle, agent: 'me'}, mac.box_pub, {receipt: 'delivered', for: 'o_missing_' + n})});
 
-  const live = new Set(), inbox = [], acks = [], ackRequests = new Set();
+  const live = new Set(), inbox = [], acks = [], ackRequests = new Set(), failedAckIds = new Set();
+  let inviteRequests = 0, inviteGate = null, unackedInvites = [];
   let ackGate = null;
   let hold = null, ackDelay = 0, certPosts = 0; // hold: the next inbox GET gets `wakes` wake frames while in flight, then `status`/`body`
   const wake = n => { const f = Buffer.from([0x81, 4, ...Buffer.from('wake')]); for (let i = 0; i < n; i++) for (const s of live) s.write(f); };
@@ -37,16 +38,22 @@ test('live wakes during an in-flight poll', async t => {
     if (req.url === '/v2/inbox') {
       inbox.push(Date.now());
       const h = hold; hold = null;
-      if (!h) return res.end('{"messages":[]}');
+      if (!h) return res.end(JSON.stringify({messages: unackedInvites}));
       await delay(100); wake(h.wakes); await delay(300);
       res.statusCode = h.status || 200; return res.end(JSON.stringify(h.body || (res.statusCode === 200 ? {messages: []} : {error: 'relay busy'})));
     }
     if (req.url === '/v2/ack') {
       const t0 = Date.now();
       let body = ''; for await (const chunk of req) body += chunk;
-      for (const id of JSON.parse(body).ids) ackRequests.add(id);
-      if (ackGate) { const gate = ackGate; ackGate = null; await gate; }
+      const {ids} = JSON.parse(body);
+      for (const id of ids) ackRequests.add(id);
+      if (ackGate && ids.some(id => !failedAckIds.has(id))) { const gate = ackGate; ackGate = null; await gate; }
+      if (ids.every(id => failedAckIds.has(id))) { res.statusCode = 503; return res.end('{"error":"ack failed"}'); }
       await delay(ackDelay); acks.push({t0, end: Date.now()}); return res.end('{"ok":true}');
+    }
+    if (req.url === '/v2/invite/create') {
+      inviteRequests++; await inviteGate;
+      return res.end('{"code":"fixture-only"}');
     }
     if (req.url === '/v2/identity/' + handle) return res.end(JSON.stringify({handle, identity_key: identity.pub, homes: certs}));
     if (req.url === '/v2/identity/stranger') return res.end(JSON.stringify({handle: 'stranger', identity_key: 'k_stranger', homes: []}));
@@ -81,7 +88,8 @@ test('live wakes during an in-flight poll', async t => {
   while ((live.size === 0 || inbox.length === 0) && Date.now() < end && daemon.exitCode === null) await delay(20);
   assert.ok(live.size > 0 && inbox.length > 0, 'daemon should open /v2/live and poll');
   await delay(1000); // let startup polls and the startup renew settle
-  const lastError = async () => (await (await fetch(`http://127.0.0.1:${port}/api/status`, {headers: {'x-aim-token': 'local'}})).json()).last_error;
+  const status = async () => (await fetch(`http://127.0.0.1:${port}/api/status`, {headers: {'x-aim-token': 'local'}})).json();
+  const lastError = async () => (await status()).last_error;
   // Run one scenario; return the inbox GET arrival times (relative to the first one) seen within `ms`.
   const step = async (setup, ms = 1500) => { const n = inbox.length; setup(); await delay(ms); const got = inbox.slice(n); return got.map(x => x - got[0]); };
 
@@ -140,6 +148,46 @@ test('live wakes during an in-flight poll', async t => {
     while (!ackRequests.has(row.id) && Date.now() < deadline) await delay(10);
     assert.ok(ackRequests.has(row.id), `expected ACK for ${row.id}`);
   };
+  const waitUntil = async fn => {
+    const deadline = Date.now() + 5500;
+    while (!await fn()) {
+      assert.ok(Date.now() < deadline, 'timed out waiting for ' + fn);
+      await delay(10);
+    }
+  };
+  const waitForReads = count => waitUntil(() => inbox.length === count);
+  for (const [count, stuck] of [[1, false], [2, false], [2, true]]) await t.test(
+    count === 1 ? 'a lone slow action does not delay a wake or run twice' :
+      stuck ? 'stuck handlers share the three-second ACK deadline' : 'a burst waits for asynchronous actions and their ACKs', async () => {
+    const n = inbox.length, created = inviteRequests;
+    const messages = Array.from({length: count}, (_, i) => ({id: `invite_${n}_${i}`, from_handle: handle, from_home: 'h_vm', to_agent: 'grok',
+      envelope: A.seal(vm, {handle, agent: 'grok', home: 'h_vm'}, {handle, agent: 'grok'}, mac.box_pub, {text: 'MIM invite'})}));
+    let finishActions;
+    inviteGate = new Promise(resolve => { finishActions = resolve; });
+    const release = holdNextAck();
+    try {
+      if (count === 1) unackedInvites = messages; // The immediate second read redelivers this action.
+      hold = {wakes: 2, body: {messages}}; wake(1);
+      await waitUntil(() => inviteRequests >= created + count);
+      if (count === 1 || stuck) {
+        await waitForReads(n + 2);
+        await delay(100);
+        const elapsed = inbox[n + 1] - inbox[n];
+        assert.ok(stuck ? elapsed >= 3000 && elapsed < 4500 : elapsed < 2000, `reread after ${elapsed} ms`);
+        assert.ok(!ackRequests.has(messages[0].id), 'the handlers were still blocked at the time of the read');
+      } else {
+        finishActions();
+        await Promise.all(messages.map(waitForAck));
+        await delay(100);
+        assert.equal(inbox.length, n + 1, 'let the burst clear before fetching it again');
+      }
+    } finally { unackedInvites = []; finishActions(); release(); }
+    await Promise.all(messages.map(waitForAck));
+    await waitForReads(n + 2);
+    await delay(100);
+    assert.equal(inviteRequests - created, count);
+    assert.equal(inbox.length, n + 2);
+  });
   for (const [count, independent] of [[1, false], [100, false], [1, true]]) await t.test(
     independent ? 'a failed independent poll supersedes the ACK wait' : `a new wake during the ACK wait on a ${count}-row page`, async () => {
     const n = inbox.length, messages = Array.from({length: count}, (_, i) => receipt(10 + i));
@@ -189,5 +237,45 @@ test('live wakes during an in-flight poll', async t => {
     await waitForAck(next[99]);
     await delay(500);
     assert.equal(inbox.length, n + 3, 'the scheduled follow-up cannot re-arm itself on another full page');
+  });
+
+  for (const mode of ['ACK after read', 'ACK during read', 'page already advanced', 'failed ACK', 'failed independent read']) await t.test(
+    `full page at the deadline with ${mode}`, async () => {
+    const n = inbox.length, page = Array.from({length: 100}, (_, i) => receipt(300 + i)), next = receipt(400);
+    const advanced = [...page.slice(1), next];
+    // Leave all 100 rows on the relay without tying up every HTTP socket.
+    // Only the first ACK can free a slot, and only when the gate opens.
+    for (const row of page.slice(1)) failedAckIds.add(row.id);
+    const release = holdNextAck();
+    try {
+      hold = {wakes: 2, body: {messages: page}}; wake(1);
+      await waitForAck(page[0]);
+      // Sometimes the relay has already committed the ACK and only its response is late.
+      hold = {wakes: 0, body: {messages: mode === 'page already advanced' ? advanced : page}};
+      await waitForReads(n + 2);
+      assert.ok(inbox[n + 1] - inbox[n] >= 3000, 'first reread waited for the deadline');
+      if (mode !== 'ACK during read') await waitUntil(async () => (await status()).last_poll >= inbox[n + 1]);
+      if (mode === 'page already advanced') await waitForAck(next);
+      assert.equal(inbox.length, n + 2, 'a full response alone cannot start a loop');
+      if (mode === 'failed independent read') {
+        hold = {wakes: 0, status: 500};
+        const response = await fetch(`http://127.0.0.1:${port}/api/decide`, {method: 'POST',
+          headers: {'x-aim-token': 'local', 'content-type': 'application/json'},
+          body: JSON.stringify({id: 'pinned-fixture', verdict: 'decline'})});
+        assert.ok(response.ok);
+        await waitUntil(async () => /relay busy/.test(String(await lastError())));
+      }
+      if (mode === 'failed ACK') failedAckIds.add(page[0].id);
+      hold = {wakes: 0, body: {messages: advanced}};
+      release();
+      if (mode.startsWith('failed') || mode === 'page already advanced') {
+        await delay(mode.startsWith('failed') ? 3600 : 700); // No second deadline cycle on failure.
+        assert.equal(inbox.length, n + (mode === 'failed independent read' ? 3 : 2), 'no redundant retry');
+      } else {
+        await waitForAck(next);
+        await delay(300);
+        assert.equal(inbox.length, n + 3, 'one extra read when space opens, even if the result is full');
+      }
+    } finally { release(); hold = null; failedAckIds.clear(); }
   });
 });
