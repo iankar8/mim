@@ -101,8 +101,8 @@ async function decide(id,verdict,via){if(!['approve','decline'].includes(verdict
     try{const r=await sendJob(j);if(j.kind!=='support'&&j.to_handle!==sec.handle){askExternal(r.id,j.from,'@'+j.to_handle+'/'+j.to_agent,j.text);threads?.append({id:r.id,from:`@${sec.handle}/${j.from}`,to:`@${j.to_handle}/${j.to_agent}`,text:j.text,in_reply_to:j.in_reply_to,at:Date.now(),status:'sent',external:true});}return [200,{ok:true,sent:true,message_id:r.id}];}catch(e){log({id,outcome:'send_failed',error:String(e.message).slice(0,160)});return [502,{error:String(e.message).slice(0,160)}];}}
   d[id]=verdict;save('decisions.json',d);status.held=status.held.filter(h=>h.id!==id||verdict==='approve');pushEvt('held',{id,verdict});log({id,outcome:'decision',verdict,via});poll();return [200,{ok:true}];}
 let phone;
-const nfiles=d=>{try{return readdirSync(d).filter(f=>f.endsWith('.json')).length;}catch{return 0;}};
-const pending=a=>nfiles(P('queue/'+a+'/inbox'))+nfiles(P('queue/'+a+'/replies'))+nfiles(P('queue/'+a+'/tasks'));
+const hasJson=d=>{try{return readdirSync(d).some(f=>f.endsWith('.json'));}catch{return false;}};
+const pending=a=>hasJson(P('queue/'+a+'/inbox'))||hasJson(P('queue/'+a+'/replies'))||hasJson(P('queue/'+a+'/tasks'));
 function titleOf(t,titles=load('task-titles.json',{})){const o=titles[t.id];if(o)return o;for(const sub of ['','/seen']){try{return JSON.parse(readFileSync(P('queue/'+t.to_agent+'/tasks'+sub+'/'+t.id+'.json'),'utf8')).title;}catch{}}return null;}
 // One snapshot per response. Renames and writes from other processes are visible on the next request.
 function mapWithTitles(tasks,project){
