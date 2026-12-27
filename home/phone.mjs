@@ -61,10 +61,12 @@ export function phoneChannel({
   onCommand = null,
   getRun = null,
   getSnapshot = null,
+  // Cheap, in-memory run summaries. Without it the timer keeps reading every tick.
+  listRuns = null,
   connectWs = null,
   log = () => {},
   every = 4000,
-  // While the owner-tagged socket is open, the timer's network read is a safety net.
+  // While the owner-tagged socket is open and nothing is pending, the timer's network read is a safety net.
   safetyEvery = 30_000,
 }) {
   let cfg = null;
@@ -119,6 +121,20 @@ export function phoneChannel({
   }
   // IVs (first 16 b64u chars) of our own pushes: an echo of one must never move the phone->Mac cursor past an unread command.
   const ownIv = new Set();
+  // An open socket can still miss a frame. While a late Cancel, Apply, Go or
+  // approval could let unwanted work start or continue, keep the short read.
+  // Unknown or missing state counts as pending.
+  const endStates = new Set(['DONE', 'FAILED', 'CANCELLED']);
+  function nothingPending() {
+    try {
+      const h = held();
+      if (!Array.isArray(h) || h.length) return false;
+      const runs = listRuns?.();
+      return Array.isArray(runs) && runs.every((r) => endStates.has(r?.status));
+    } catch {
+      return false;
+    }
+  }
 
   const tryLoad = () => {
     try {
@@ -461,10 +477,11 @@ export function phoneChannel({
     ensureWs();
     const session = cfg;
     // Each live frame wakes its own ordered read, so with the owner-tagged socket
-    // open the timer only reads every safetyEvery. Held approvals keep every.
-    // Wall time counts sleep; a clock set backwards reads at once.
+    // open and nothing pending the timer only reads every safetyEvery. Held
+    // approval pushes keep every. Wall time counts sleep; a clock set backwards reads at once.
     const age = Date.now() - readAt;
-    const read = !scheduled || !wsConnected || !wsMac || readFor !== session || age < 0 || age >= safetyEvery;
+    const read = !scheduled || !wsConnected || !wsMac || readFor !== session || age < 0 || age >= safetyEvery ||
+      !nothingPending();
     // Outbound notices can wait on the network without blocking inbound reads.
     polling = (read ? wakeReplay(session) : receiving.then(() => true)).then(async ok => {
       if (!ok || !active(session)) return;
