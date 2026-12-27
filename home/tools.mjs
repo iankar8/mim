@@ -1,5 +1,5 @@
 // Shared agent tools (used by the MCP server and the command-line helper).
-import {readFileSync,readdirSync,mkdirSync,copyFileSync,statSync} from 'node:fs';import * as fsp from 'node:fs/promises';import path from 'node:path';import {randomBytes} from 'node:crypto';import {getSecret as readSecret} from './keychain.mjs';import os from 'node:os';import {httpFetch} from './net.mjs';
+import {readFileSync,readdirSync,mkdirSync,copyFileSync,statSync,openSync,readSync,closeSync} from 'node:fs';import * as fsp from 'node:fs/promises';import path from 'node:path';import {randomBytes} from 'node:crypto';import {getSecret as readSecret} from './keychain.mjs';import os from 'node:os';import {httpFetch} from './net.mjs';
 const DIR=process.env.AIM_HOME_DIR||path.join(process.env.HOME,'.aim2'),AGENT=process.env.AIM_MCP_AGENT||(process.env.AIM_AGENTS||'grok').split(',')[0].trim(),KEY=process.env.AIM_KEY_NS||'mac';
 // Read localhost daemon port & API token straight from 0600 api.json (avoids slow/flaky Keychain calls in MCP hot path).
 // Falls back to Keychain only if an older daemon wrote api.json without a token field.
@@ -50,7 +50,23 @@ export const tools=[
  {name:'aim_project_update',description:'Merge a structured delta into a Dynamic Project\'s PROJECT.md and commit atomically to Git. Safe for read_only agents — the MIM daemon writes and commits the file.',inputSchema:{type:'object',properties:{slug:{type:'string',description:'Project slug, e.g. "arcana/public-ai-native-index".'},summary:{type:'string',description:'1-line Git commit summary of what changed.'},delta:{type:'object',description:'Structured delta to merge into PROJECT.md.',properties:{summary:{type:'string'},status:{type:'string',enum:['active','paused','archived']},state_updates:{type:'array',items:{type:'string'}},decisions_add:{type:'array',items:{type:'string'}},decisions_supersede:{type:'array',items:{type:'object',properties:{old_match:{type:'string'},replacement:{type:'string'}},required:['old_match','replacement']}},next_add:{type:'array',items:{type:'string'}},next_done:{type:'array',items:{type:'string'}},conflicts:{type:'array',items:{type:'string'}},artifacts:{type:'array',items:{type:'object',properties:{name:{type:'string'},path:{type:'string'},url:{type:'string'},note:{type:'string'}}}}}}},required:['slug','delta']}},
  {name:'aim_project_sync',description:'Trigger a targeted delta sync for one Dynamic Project (or all dirty active projects if slug is omitted). Uses a 0-token local pre-check first; quiet projects skip waking agents.',inputSchema:{type:'object',properties:{slug:{type:'string',description:'Optional project slug. Omit to sync all dirty active projects.'},include_children:{type:'boolean',description:'When syncing a parent project, also sync its active sub-projects.'},force:{type:'boolean',description:'Force sync even if Stage 0 pre-check sees no local changes.'}}}}];
 // aim_context v0: read-only digest of tasks, recent activity and (optionally) a local brain. Never throws.
-const head=(f,n)=>{try{return readFileSync(f,'utf8').slice(0,n);}catch{return '';}};
+function head(f,n){
+  try{
+    const fd=openSync(f,'r');
+    try{
+      // Up to three UTF-8 bytes per UTF-16 unit, plus one if the slice
+      // ends on the high surrogate of a four-byte character.
+      const buf=Buffer.alloc(3*n+1);
+      let used=0;
+      while(used<buf.length){
+        const count=readSync(fd,buf,used,buf.length-used,null);
+        if(!count)break;
+        used+=count;
+      }
+      return buf.toString('utf8',0,used).slice(0,n);
+    }finally{closeSync(fd);}
+  }catch{return '';}
+}
 export function readBrain(home=os.homedir()){
   try{
     const b=path.join(home,'brain');let parts=[];
