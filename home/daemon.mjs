@@ -3,6 +3,7 @@ import http from 'node:http';import {execFile} from 'node:child_process';import 
 import {track} from './track.mjs';import * as A from '../client/aim.mjs';import {Home} from '../client/home.mjs';import {getSecret,setSecret,delSecret} from './keychain.mjs';import {adapters,baseAgent,wrap,isSubstantiveMessage,classifyAgentError,parseResetTime,canaryInfo,markCanaryAlive,getBinding,setBinding,listRecentSessionsAsync,getThreadStatsAsync,apiFallbackReply,getExecPolicy,setExecPolicy,buildResumeCommand,resolveSessionTarget,buildSigninCommand} from './adapters.mjs';import {screenAll,screen} from './screen.mjs';import {bus} from './bus.mjs';import {checkUpdate,getPendingUpdate,applyStagedUpdate,shouldAutoApply,getSystemIdleSecondsAsync,isAppRunningAsync,processAnnouncement,dismissAnnouncement,getActiveAnnouncement,VERSION} from './update.mjs';import {phoneChannel} from './phone.mjs';import {createThreads} from './threads.mjs';import {ensureMcpConfig,mcpStatus,removeMcpConfig,ensurePlaybook,removePlaybook,playbookStatus} from './mcp-install.mjs';import {LONG_JOB_THRESHOLD_MS,agentLabel,sanitizeNoticeAction,createNoticeGate,loadProactiveState,dismissSuggestionInDir,pushAgentSuggestion,markCollisionNotified,markCollisionSynced,loadTaskMeta,setTaskMeta,clearTaskDefer,isOnAcPowerAsync,shouldRunIdleQueue,createQuotaWatchdog,createGitDirtyScanner,selectCouncilAgents,detectRepoCollisions,computeSuggestions} from './proactive.mjs';
 import {projectsRoot,ensureProjectsRepo,listProjects,readProject,createProject,updateProjectRaw,applyProjectDelta,getProjectHistory,getProjectDiff,restoreProjectVersion,syncProject,pickIdleSyncCandidate,loadProjectsConfig,saveProjectsConfig,checkProjectFreshness,updateWorkingRules,EMBLEM_SHAPES,EMBLEM_COLORS} from './projects.mjs';
 import {createHarness} from './harness.mjs';
+import {recentSupportErrors} from './support-errors.mjs';
 import {httpFetch,connectWs} from './net.mjs';
 const RELAY=process.env.AIM_RELAY||'https://aim2-relay-stage.ian-208.workers.dev',DIR=process.env.AIM_HOME_DIR||path.join(process.env.HOME,'.aim2'),PORT=+(process.env.AIM_PORT||47811),APP_DIR=path.dirname(process.argv[1]);
 const KEY=process.env.AIM_KEY_NS||'mac';mkdirSync(DIR,{recursive:true,mode:0o700});chmodSync(DIR,0o700);
@@ -68,7 +69,7 @@ function setAgent(name,state,extra={}){const {suppressNotice,...cleanExtra}=extr
 let lastSavedSec='';
 function persistHome(){sec.home=home.st;const j=JSON.stringify(sec);if(j===lastSavedSec)return;setSecret(KEY,sec);lastSavedSec=j;}
 const emitNotice=(id,title,body,action=null)=>{const cleanAction=sanitizeNoticeAction(action);status.notices.unshift({id,title,body:String(body).slice(0,140),at:Date.now(),...(cleanAction?{action:cleanAction}:{})});status.notices.length=Math.min(status.notices.length,20);pushEvt('status',{notice:id});};
-const noticeGate=createNoticeGate({emitNotice,getIdleSeconds:getSystemIdleSecondsAsync,quietHours:process.env.AIM_QUIET_HOURS??'22:00-07:30'});
+const noticeGate=createNoticeGate({emitNotice,quietHours:process.env.AIM_QUIET_HOURS??'22:00-07:30'});
 const notice=(id,title,body,action=null,opts={})=>{void noticeGate.notify(id,title,body,action,opts);};
 const quotaWatchdog=createQuotaWatchdog({dir:DIR});
 const gitDirtyScanner=createGitDirtyScanner();
@@ -102,7 +103,13 @@ async function decide(id,verdict,via){if(!['approve','decline'].includes(verdict
 let phone;
 const nfiles=d=>{try{return readdirSync(d).filter(f=>f.endsWith('.json')).length;}catch{return 0;}};
 const pending=a=>nfiles(P('queue/'+a+'/inbox'))+nfiles(P('queue/'+a+'/replies'))+nfiles(P('queue/'+a+'/tasks'));
-function titleOf(t){const o=load('task-titles.json',{})[t.id];if(o)return o;for(const sub of ['','/seen']){try{return JSON.parse(readFileSync(P('queue/'+t.to_agent+'/tasks'+sub+'/'+t.id+'.json'),'utf8')).title;}catch{}}return null;}
+function titleOf(t,titles=load('task-titles.json',{})){const o=titles[t.id];if(o)return o;for(const sub of ['','/seen']){try{return JSON.parse(readFileSync(P('queue/'+t.to_agent+'/tasks'+sub+'/'+t.id+'.json'),'utf8')).title;}catch{}}return null;}
+// One snapshot per response. Renames and writes from other processes are visible on the next request.
+function mapWithTitles(tasks,project){
+  if(tasks.length===0)return [];
+  const titles=load('task-titles.json',{});
+  return tasks.map(t=>project(t,titleOf(t,titles)));
+}
 const friendMeta=new Map();
 function friendAgentsFromId(id,handle){
   if(!id||!Array.isArray(id.homes))return [];
@@ -129,15 +136,17 @@ async function verifyFriend(handle){
   return {handle,pinned:true,status:pinStatus,safety,agents};
 }
 async function refreshFriends(){if(!sec?.account_token)return;try{const r=await httpFetch(RELAY+'/v2/friends',{headers:{authorization:'Bearer '+sec.account_token}}).then(r=>r.json());status.friends=r.friends||[];pushEvt('status',{friends:true});
+  // Threads use the raw list even when Friends is hidden. Only the Friends UI needs agent metadata.
+  if(!FRIENDS_ON)return;
   for(const f of status.friends){
-    if(FRIENDS_ON&&f.incoming&&!(seenReq.has(f.handle))){seenReq.add(f.handle);capSet(seenReq,500);notice('fr_'+f.handle,'@'+f.handle+' wants to be friends','Open MIM to accept. Nothing is delivered from them until you do.');}
+    if(f.incoming&&!(seenReq.has(f.handle))){seenReq.add(f.handle);capSet(seenReq,500);notice('fr_'+f.handle,'@'+f.handle+' wants to be friends','Open MIM to accept. Nothing is delivered from them until you do.');}
     if(f.state==='accepted'&&home){const prev=friendMeta.get(f.handle);if(!prev||Date.now()-prev.checked>5*60e3){home.api('/v2/identity/'+f.handle).then(id=>{const pin=home.pins.store[f.handle];if(!pin||pin===id.identity_key){friendMeta.set(f.handle,{agents:friendAgentsFromId(id,f.handle),checked:Date.now()});capMap(friendMeta,200);}}).catch(()=>{});}}
   }}catch{}}
 const seenReq=new Set();
-async function refreshTasks(){try{const r=await home.api('/v2/task/list');status.working=r.tasks.filter(t=>t.state==='claimed').map(t=>({agent:t.claimed_by,task:titleOf(t),until:t.lease_until}));pushEvt('tasks',{});}catch{}}
+async function refreshTasks(){try{const r=await home.api('/v2/task/list');status.working=mapWithTitles(r.tasks.filter(t=>t.state==='claimed'),(t,title)=>({agent:t.claimed_by,task:title,until:t.lease_until}));pushEvt('tasks',{});}catch{}}
 // --- policy ---------------------------------------------------------------
 // What "Include app details" attaches: version, macOS, agent states and the last error codes. No message text, keys or paths.
-function supportContext(){let errs=[];try{errs=readFileSync(P('events.jsonl'),'utf8').trim().split('\n').slice(-400).map(l=>{try{return JSON.parse(l);}catch{return null;}}).filter(e=>e&&(e.error_code||/error|fail|down|skipped/.test(e.outcome||''))).slice(-8).map(e=>({at:e.t,outcome:e.outcome,code:e.error_code||e.code||undefined,agent:e.agent||undefined}));}catch{}
+function supportContext(){const errs=recentSupportErrors(P('events.jsonl'));
   return {version:VERSION,os:'macOS '+osRelease(),agents:Object.fromEntries(Object.entries(status.agents||{}).map(([k,v])=>[k,v.state+(v.code?':'+v.code:'')])),recent_errors:errs};}
 let _policiesCache=null;
 const policies=()=>_policiesCache||(_policiesCache=load('policies.json',{}));  // friend handle -> ask | auto | deliver
@@ -601,8 +610,33 @@ setInterval(connectTick,5000);
 async function done(m){handled.add(m.id);capSet(handled,2000);save('handled.json',[...handled]);try{await home.ack([m.id]);}catch{}}
 let polling=false,lastCertWarnAt=0,lastAutoRenewAt=0;
 const seenDeliveryAlerts=new Set();
-async function poll(){if(polling)return;polling=true;try{const {messages=[],rejected=[],cert_warning=null,delivery_alerts=[]}=await Promise.race([home.inbox(),new Promise((_,no)=>setTimeout(()=>no(new Error("relay inbox timeout 30s")),30000))]);persistHome();status.last_poll=Date.now();status.last_error=null;
-  for(const r of rejected){
+// The relay can return the same row until it is acknowledged. Some actions,
+// including invite creation, await I/O before entering the normal agent queue.
+const dispatching=new Set();
+async function dispatchInboxMessage(m){
+  if(dispatching.has(m.id))return;
+  dispatching.add(m.id);
+  try{await process_(m);}finally{dispatching.delete(m.id);}
+}
+async function poll({recovery=false}={}){if(polling)return;polling=true;try{const {messages=[],rejected=[],deferred=[],cert_warning=null,delivery_alerts=[]}=await Promise.race([home.inbox(),new Promise((_,no)=>setTimeout(()=>no(new Error("relay inbox timeout 30s")),30000))]);persistHome();status.last_poll=Date.now();status.last_error=null;
+  if(deferred.length){
+    // Protect known replays from eviction by this page's new completions.
+    // Never mark a new deferred ID handled or ACK it before verification.
+    for(const id of deferred)if(handled.delete(id))handled.add(id);
+    status.last_error=`Sender lookup unavailable. Retrying ${deferred.length} message${deferred.length===1?'':'s'} on the next poll.`;
+    if(deferred.length>=100)status.last_error+=' Newer messages may be queued behind this full page.';
+    if(status.last_error.startsWith('Sender lookup unavailable.'))status.last_error+=' Sender identity could not be verified.';
+    log({outcome:'sender_lookup_deferred',count:deferred.length});
+  }
+  // The directory can still be offline when the inbox comes back. Home.inbox
+  // reports those failures as rejections. Leave them for a normal read:
+  // acknowledging an unverified row would erase it on the relay.
+  if(recovery&&rejected.length){
+    status.last_error='Some messages could not be verified during reconnect. Retrying on the next poll.';
+    log({outcome:'reconnect_verification_deferred',count:rejected.length});
+  }
+  const confirmed=recovery?[]:rejected;
+  for(const r of confirmed){
     log({id:r.id,outcome:'rejected',error:r.error});
     const errStr=String(r.error||'');
     if(/sender home not verified|identity changed|not verified|bad sender signature/i.test(errStr)){
@@ -610,7 +644,7 @@ async function poll(){if(polling)return;polling=true;try{const {messages=[],reje
       if(/not verified/i.test(errStr)&&sec.identity&&sec.account_token&&Date.now()-lastAutoRenewAt>5*60e3){lastAutoRenewAt=Date.now();void renew();}
     }
   }
-  if(rejected.length)await home.ack(rejected.map(r=>r.id)).catch(()=>{});
+  if(confirmed.length)await home.ack(confirmed.map(r=>r.id)).catch(()=>{});
   if(cert_warning&&Date.now()-lastCertWarnAt>=6*3600e3){
     lastCertWarnAt=Date.now();
     const expired=cert_warning.status==='expired';
@@ -646,13 +680,55 @@ async function poll(){if(polling)return;polling=true;try{const {messages=[],reje
     }
     notice('da_'+al.id,title,body,null,{urgent:true});
   }
-  for(const m of messages)process_(m);}catch(e){status.last_error=String(e.message).slice(0,160);}finally{polling=false;}}
+  for(const m of messages)void dispatchInboxMessage(m);
+}catch(e){status.last_error=String(e.message).slice(0,160);}finally{
+    polling=false;
+    // A read started before the new handshake may have missed messages queued offline.
+    // Consume the flag before the next read, even if the previous request failed.
+    if(reconnectReadPending){
+      reconnectReadPending=false;
+      if(status.connected||!status.last_error)void poll({recovery:true});
+    }
+  }}
 // --- live connection with reconnect ---------------------------------------
-let reconnectTimer=null;
-function scheduleReconnect(){if(reconnectTimer)return;reconnectTimer=setTimeout(()=>{reconnectTimer=null;connect();},5000);}
+let reconnectTimer=null,reconnectMs=0,liveWs=null,liveSince=0,reconnectReadPending=false;
+function readOnReconnect(){
+  if(polling)reconnectReadPending=true;
+  else void poll({recovery:true});
+}
+function scheduleReconnect(){
+  if(reconnectTimer)return;
+  // Jitter the first retry, then back off to the previous 5 s interval.
+  reconnectMs=reconnectMs?Math.min(reconnectMs*2,5000):250+Math.floor(Math.random()*500);
+  reconnectTimer=setTimeout(()=>{reconnectTimer=null;connect();},reconnectMs);
+}
 function connect(){let ws;try{ws=connectWs(RELAY.replace(/^http/,'ws')+'/v2/live',{headers:{authorization:'Bearer '+home.st.home_token}});}catch(e){return scheduleReconnect();}
-  const onDown=()=>{if(status.connected)log({outcome:'disconnected'});status.connected=false;scheduleReconnect();};
-  ws.onopen=()=>{status.connected=true;poll();};ws.onmessage=()=>poll();ws.onclose=ws.onerror=onDown;}
+  liveWs=ws;
+  ws.onclose=ws.onerror=()=>{
+    if(ws!==liveWs)return; // An error can also fire close, including after another connection.
+    liveWs=null;
+    const wasConnected=status.connected;
+    status.connected=false;
+    if(wasConnected){
+      log({outcome:'disconnected'});
+      // A flapping socket just polled on open. Reset and read only after a stable session.
+      if(performance.now()-liveSince>=10000){reconnectMs=0;readOnReconnect();}
+    }
+    scheduleReconnect();
+  };
+  ws.onopen=()=>{
+    if(ws!==liveWs)return;
+    status.connected=true;liveSince=performance.now();
+    if(reconnectMs)readOnReconnect();
+    else void poll();
+  };
+  ws.onmessage=()=>{
+    if(ws!==liveWs)return;
+    // A wake on the new socket can also precede recovery of the directory.
+    // Protect those early reads for one old retry interval.
+    void poll({recovery:reconnectMs>0&&performance.now()-liveSince<5000});
+  };
+}
 // --- certificate renewal (24h certs, renew every 6h) ----------------------
 async function renew(){if(!sec.identity)return;try{await Home.renewAll({relay:RELAY,accountToken:sec.account_token,identity:sec.identity,handle:sec.handle,fetchImpl:httpFetch,agentsFor:{[sec.home.home_id]:Object.keys(adapters)}});status.cert_renewed=Date.now();}catch(e){status.last_error='renew: '+e.message;}}
 // --- local API for the menu bar app ---------------------------------------
@@ -1337,7 +1413,7 @@ function serve(){http.createServer(async(req,res)=>{
         refreshTasks();
         return send(200,{ok:true,id,to_agent:toAgent});
       }
-      if(op==='list'){const r=await home.api('/v2/task/list');const meta=loadTaskMeta(DIR);return send(200,{tasks:r.tasks.map(t=>({...t,title:titleOf(t),...(meta[t.id]?.defer?{defer:meta[t.id].defer}:{})}))});}}
+      if(op==='list'){const r=await home.api('/v2/task/list');const meta=loadTaskMeta(DIR);return send(200,{tasks:mapWithTitles(r.tasks,(t,title)=>({...t,title,...(meta[t.id]?.defer?{defer:meta[t.id].defer}:{})}))});}}
     catch(e){return send(e.status||502,{error:String(e.message).slice(0,160)});}
     return send(404,{error:'unknown task call'});}
   // "Message Ian": one built-in support thread, text only. Diagnostics are attached only when the user ticks the box.

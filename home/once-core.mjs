@@ -18,7 +18,7 @@ export async function runOnce(cmd,args=[],opt={}){
     const repliedArr=existsSync(REP)?JSON.parse(readFileSync(REP,'utf8')):[],replied=new Set(Array.isArray(repliedArr)?repliedArr:[]);
     const saveReplied=()=>writeAtomic(REP,JSON.stringify([...replied].slice(-500)));
     const titles=()=>existsSync(TT)?JSON.parse(readFileSync(TT,'utf8')):{},[a,b,c,d]=args;
-    if(cmd==='inbox'){const {messages=[],rejected=[],cert_warning=null,delivery_alerts=[]}=await home.inbox();const mine=[],replies=[],tasks=[],ackNow=[...rejected.map(r=>r.id)];
+    if(cmd==='inbox'){const {messages=[],rejected=[],deferred=[],cert_warning=null,delivery_alerts=[]}=await home.inbox();const mine=[],replies=[],tasks=[],ackNow=[...rejected.map(r=>r.id)];
       for(const m of messages){const own=m.from.handle===sec.handle;
         if(replied.has(m.id)){ackNow.push(m.id);continue;}
         if(m.body?.receipt||m.body?.reaction||m.body?._cc){ackNow.push(m.id);continue;}
@@ -34,7 +34,19 @@ export async function runOnce(cmd,args=[],opt={}){
       savePend();if(ackNow.length)await home.ack(ackNow);for(const r of rejected)log({id:r.id,outcome:'rejected',error:r.error});
       if(cert_warning)log({outcome:'cert_warning',status:cert_warning.status,hours_left:cert_warning.hours_left});
       for(const al of delivery_alerts)log({outcome:'delivery_alert',alert_id:al.id,kind:al.kind,msg_id:al.msg_id,task_id:al.task_id,to_agent:al.to_agent});
-      return {waiting:mine,replies_to_you:replies,new_tasks:tasks,rejected:rejected.length,...(cert_warning?{cert_warning}:{}),...(delivery_alerts.length?{delivery_alerts}:{}),note:mine.length?'Answer each with: once reply <id> "<text>"':'Nothing waiting.'};}
+      const notes=[];
+      if(mine.length)notes.push('Answer each with: once reply <id> "<text>"');
+      if(replies.length)notes.push('See replies_to_you for new replies.');
+      if(tasks.length)notes.push('See new_tasks for new tasks.');
+      if(deferred.length){
+        log({outcome:'sender_lookup_deferred',count:deferred.length});
+        notes.push('Sender lookup unavailable. Run once inbox again to retry deferred messages.');
+      }
+      // The relay returns the oldest 100 unacknowledged rows, without a cursor.
+      if(messages.length+rejected.length+deferred.length>=100){
+        notes.push(deferred.length?'Newer messages may be queued behind this full page.':'This page was full. Run once inbox again to check for newer messages.');
+      }
+      return {waiting:mine,replies_to_you:replies,new_tasks:tasks,rejected:rejected.length,...(deferred.length?{deferred:deferred.length}:{}),...(cert_warning?{cert_warning}:{}),...(delivery_alerts.length?{delivery_alerts}:{}),note:notes.join(' ')||'Nothing waiting.'};}
     if(cmd==='reply'){const p=pend[a];if(!p)return {error:'no fetched message with that id (run once inbox first)',code:2};
       const r=await home.send(AGENT,p.from.handle,p.from.agent,{text:String(b||'').slice(0,8000),in_reply_to:a});delete pend[a];savePend();replied.add(a);saveReplied();await home.ack([a]).catch(()=>{});log({id:a,outcome:'answered',reply_id:r.id});return {ok:true,reply_id:r.id};}
     if(cmd==='send'){const raw=String(a||'').trim();const full=/^@?([a-z0-9_]+)\/([a-z0-9_-]+)$/i.exec(raw);const short=!full&&/^@?([a-z0-9_]{2,20})$/i.exec(raw);
