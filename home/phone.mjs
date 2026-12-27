@@ -61,9 +61,13 @@ export function phoneChannel({
   onCommand = null,
   getRun = null,
   getSnapshot = null,
+  // Cheap, in-memory run summaries. Without it the timer keeps reading every tick.
+  listRuns = null,
   connectWs = null,
   log = () => {},
   every = 4000,
+  // While the owner-tagged socket is open and nothing is pending, the timer's network read is a safety net.
+  safetyEvery = 30_000,
 }) {
   let cfg = null;
   let pairing = null;
@@ -78,6 +82,11 @@ export function phoneChannel({
   let wsConnected = false;
   let wsReconnectTimer = null;
   let wsBackoffMs = 1000;
+  // Set when the socket opened with the home bearer; cleared if it echoes our own push (tagged 'phone').
+  let wsMac = false;
+  // Start time of the last replay() that finished, and for which session.
+  let readAt = 0;
+  let readFor = null;
   // Direct (socket-only) messages can precede a durable copy. Sequence alone
   // isn't proof that a later row is the same command.
   const direct = new Set();
@@ -112,6 +121,20 @@ export function phoneChannel({
   }
   // IVs (first 16 b64u chars) of our own pushes: an echo of one must never move the phone->Mac cursor past an unread command.
   const ownIv = new Set();
+  // An open socket can still miss a frame. While a late Cancel, Apply, Go or
+  // approval could let unwanted work start or continue, keep the short read.
+  // Unknown or missing state counts as pending.
+  const endStates = new Set(['DONE', 'FAILED', 'CANCELLED']);
+  function nothingPending() {
+    try {
+      const h = held();
+      if (!Array.isArray(h) || h.length) return false;
+      const runs = listRuns?.();
+      return Array.isArray(runs) && runs.every((r) => endStates.has(r?.status));
+    } catch {
+      return false;
+    }
+  }
 
   const tryLoad = () => {
     try {
@@ -301,6 +324,9 @@ export function phoneChannel({
   }
 
   async function replay(session) {
+    // A read that fails or is still running doesn't count: the next tick reads.
+    const started = Date.now();
+    readFor = null;
     // A failed checkpoint must be retried before dispatching more actions.
     // Keep the in-memory cursor so recovery here doesn't repeat the last one.
     if ((session.after || 0) !== savedAfter) save();
@@ -350,6 +376,10 @@ export function phoneChannel({
         if (direct.size > frameLimit) direct.delete(direct.values().next().value);
       }
     }
+    if (active(session)) {
+      readFor = session;
+      readAt = started;
+    }
   }
 
   function closeWs() {
@@ -386,6 +416,7 @@ export function phoneChannel({
       sock.onopen = () => {
         if (ws !== sock || !active(session)) return;
         wsConnected = true;
+        wsMac = !!authHeader;
         wsBackoffMs = 1000;
         // Catch up any missed monotonic replay entries immediately on reconnect
         if (polling) wakeReplay(session);
@@ -395,6 +426,8 @@ export function phoneChannel({
         if (ws !== sock || !active(session)) return;
         try {
           const parsed = JSON.parse(String(ev?.data || ''));
+          // Only a 'phone'-tagged socket gets our own pushes back. It won't carry commands.
+          if (typeof parsed?.blob === 'string' && ownIv.has(parsed.blob.slice(0, 16))) wsMac = false;
           if (typeof parsed?.blob === 'string' && parsed.blob && !ownIv.has(parsed.blob.slice(0, 16))) {
             const seq = parsed.seq ?? 0;
             if (!Number.isSafeInteger(seq) || seq < 0) return;
@@ -438,13 +471,19 @@ export function phoneChannel({
     }
   }
 
-  async function tick() {
+  async function tick(scheduled = false) {
     if (loadFailed && !pairing) tryLoad();
     if (!active(cfg) || polling) return polling;
     ensureWs();
     const session = cfg;
+    // Each live frame wakes its own ordered read, so with the owner-tagged socket
+    // open and nothing pending the timer only reads every safetyEvery. Held
+    // approval pushes keep every. Wall time counts sleep; a clock set backwards reads at once.
+    const age = Date.now() - readAt;
+    const read = !scheduled || !wsConnected || !wsMac || readFor !== session || age < 0 || age >= safetyEvery ||
+      !nothingPending();
     // Outbound notices can wait on the network without blocking inbound reads.
-    polling = wakeReplay(session).then(async ok => {
+    polling = (read ? wakeReplay(session) : receiving.then(() => true)).then(async ok => {
       if (!ok || !active(session)) return;
       if (cfg.cred) {
         cfg.pushed ??= {};
@@ -528,7 +567,7 @@ export function phoneChannel({
     return relay.replace(/\/$/, '') + '/approve#c=' + chan + '&t=' + token + '&k=' + k;
   }
 
-  const timer = setInterval(tick, every);
+  const timer = setInterval(() => tick(true), every);
   timer.unref?.();
   if (cfg) ensureWs();
 
