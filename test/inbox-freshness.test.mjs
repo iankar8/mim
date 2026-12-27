@@ -88,6 +88,39 @@ test('revocation is checked again when verification itself crosses the deadline'
   assert.deepEqual(box.rejected.map(m => m.id), ['m1']);
 });
 
+for (const [first, second, refresh] of [
+  [199, 0, false], [200, 0, true], [201, 0, true], [500, 0, true],
+  [110, 89, false], [110, 90, true],
+]) {
+  test(`directory reuse includes the first check (${first} + ${second} ms)`, async t => {
+    const f = page(t, ['alice', 'alice']);
+    const check = f.home.pins.check.bind(f.home.pins);
+    let checks = 0;
+    t.mock.method(f.home.pins, 'check', (...args) => {
+      const result = check(...args);
+      if (++checks === 1) {
+        f.clock += first;
+        f.docs.get('alice').homes = [];
+      } else if (checks === 2) f.clock += second;
+      return result;
+    });
+    const box = await f.home.inbox();
+    assert.deepEqual(f.lookups, refresh ? ['alice', 'alice'] : ['alice']);
+    assert.equal(checks, refresh && second ? 3 : 2);
+    assert.deepEqual(box.messages.map(m => m.id), refresh ? ['m0'] : ['m0', 'm1']);
+    assert.deepEqual(box.rejected.map(m => [m.id, m.error]), refresh ? [['m1', 'sender home not verified']] : []);
+  });
+}
+
+test('a slow directory lookup does not consume the reuse window before the response arrives', async t => {
+  const f = page(t, ['alice', 'alice', 'alice', 'alice']);
+  f.onLookup = () => { f.clock += 310; };
+  const box = await f.home.inbox();
+  assert.deepEqual(f.lookups, ['alice']);
+  assert.deepEqual(box.messages.map(m => m.id), ['m0', 'm1', 'm2', 'm3']);
+  assert.deepEqual(box.rejected, []);
+});
+
 test('five slow requests held for approval cannot hide the receipt behind them', async t => {
   const f = page(t, ['alice', 'bob', 'carol', 'dora', 'ellen', 'frank'],
     i => i === 5 ? {receipt: 'delivered', for: 'outgoing'} : {text: 'awaiting approval'});

@@ -52,9 +52,11 @@ export class Home{
     const lastMessage=new Map(messages.map(m=>[m.from_handle,m]));
     const inboxHomes=new Set(messages.map(m=>m.from_home));
     const verifiedHome=(id,m)=>{
+      // Count validation and filtering against a fresh directory's reuse window.
+      const startedAt=performance.now();
       if(this.pins.check(m.from_handle,id.identity_key)==='changed')throw new Error('sender identity changed');
       const h=id.homes.find(x=>x?.home_id===m.from_home);
-      return h&&A.checkCert(id.identity_key,m.from_handle,h.cert)?h:null;
+      return h&&A.checkCert(id.identity_key,m.from_handle,h.cert)?{cert:h.cert,startedAt}:null;
     };
     const order=messages.map((_,i)=>i);
     let grouped=false;
@@ -83,7 +85,7 @@ export class Home{
         if(!last){
           const homes=id.homes.filter(x=>inboxHomes.has(x?.home_id));
           // Limit reuse to a short burst. Hits must not extend this revocation window.
-          identities.set(m.from_handle,{id:{identity_key:id.identity_key,homes},until:performance.now()+200});
+          identities.set(m.from_handle,{id:{identity_key:id.identity_key,homes},until:h.startedAt+200});
         }
       }
       const p=A.open(this.st.device,m.envelope,h.cert.payload.sign_key);if(p.from.handle!==m.from_handle||p.from.home!==m.from_home||p.to.agent!==m.to_agent||p.to.handle!==this.st.handle)throw new Error('routing mismatch');
