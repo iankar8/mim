@@ -9,6 +9,7 @@ function fixture(t, handle = async () => {}, {held=()=>[], failLoad=false, getRu
   let saved = {chan:'old', k:key, after:0};
   if (held().length) saved.cred={id:'fixture',pub:'fixture'};
   const rows = [], received = [], reads = [], errors = [], writes = [], overflows = [];
+  const rejected = [];
   let socket;
   const home = {
     st: {home_token:'local'},
@@ -40,6 +41,7 @@ function fixture(t, handle = async () => {}, {held=()=>[], failLoad=false, getRu
     log:event=>{
       if (event.outcome==='phone_poll_error') errors.push(event);
       if (event.outcome==='phone_frame_overflow') overflows.push(event);
+      if (event.outcome==='phone_rejected') rejected.push(event.reason);
     }
   });
   t.after(()=>channel.stop());
@@ -49,7 +51,16 @@ function fixture(t, handle = async () => {}, {held=()=>[], failLoad=false, getRu
     return row;
   }
   const frame = row => socket.onmessage({data:JSON.stringify({type:'msg', ...row})});
-  return {home, channel, rows, received, reads, errors, writes, overflows, store, append, frame,
+  function restart(){
+    channel.stop();
+    const next=phoneChannel({
+      relay:'https://local.invalid',store,held:()=>[],every:60000,getHome:()=>home,
+      onCommand:o=>received.push(o.req_id)
+    });
+    t.after(()=>next.stop());
+    return next;
+  }
+  return {home, channel, rows, received, reads, errors, writes, overflows, rejected, store, append, frame, restart,
     get socket(){return socket}, get saved(){return saved}};
 }
 
@@ -57,18 +68,145 @@ test('restart after an interrupted dispatch retries only the unfinished action',
   const f=fixture(t,async id=>{if(id===50)throw Error('interrupted before dispatch')});
   for(let i=1;i<=75;i++)await f.append(i,2*i,'cmd.dispatch');
   await f.channel.tick();
-  f.channel.stop();
   assert.equal(f.saved.after,98);
   assert.equal(f.errors.length,1);
-  const next=phoneChannel({
-    relay:'https://local.invalid',store:f.store,held:()=>[],every:60000,getHome:()=>f.home,
-    onCommand:o=>f.received.push(o.req_id)
-  });
-  t.after(()=>next.stop());
+  const next=f.restart();
   await next.tick();
   assert.deepEqual(f.reads,[0,98]);
   assert.deepEqual(f.received,Array.from({length:75},(_,i)=>i+1));
   assert.equal(f.saved.after,150);
+});
+
+test('identical ciphertext under a new sequence advances replay without executing twice',async t=>{
+  const f=fixture(t);
+  const first=await f.append('one',2,'cmd.dispatch');
+  f.rows.push({...first,seq:12});
+  await f.append('one',17,'cmd.dispatch'); // same request ID, newly sealed command
+  await f.append('two',25,'cmd.cancel');
+  await f.channel.tick();
+  assert.deepEqual(f.received,['one','one','two']);
+  assert.equal(f.saved.after,25);
+  assert.equal(f.reads.length,1);
+  assert.deepEqual(f.writes,[2,17,25]);
+});
+
+test('a second durable copy after a socket-only action cannot consume a different row',async t=>{
+  const f=fixture(t);
+  const first=await f.append('one',7,'cmd.dispatch');
+  f.rows.pop();
+  await f.frame(first);
+  assert.equal(f.saved.after,0);
+  await f.append('two',7,'cmd.dispatch');
+  f.rows.push({...first,seq:9},{...first,seq:11});
+  await f.frame(f.rows.at(-1));
+  assert.deepEqual(f.received,['one','two']);
+  assert.equal(f.saved.after,11);
+});
+
+test('a failed handler can retry, then a second copy is skipped even after a failed save',async t=>{
+  let fail=true;
+  const f=fixture(t,async()=>{if(fail)throw Error('not accepted')});
+  const first=await f.append('one',3,'cmd.dispatch');
+  f.rows.push({...first,seq:20});
+  await f.channel.tick();
+  assert.equal(f.saved.after,0);
+  assert.deepEqual(f.received,[]);
+  fail=false;
+  const save=f.store.set;
+  f.store.set=()=>{throw Error('store offline')};
+  await f.channel.tick();
+  assert.equal(f.saved.after,0);
+  assert.deepEqual(f.received,['one']);
+  f.store.set=save;
+  await f.channel.tick();
+  assert.deepEqual(f.received,['one']);
+  assert.equal(f.saved.after,20);
+});
+
+test('the most recent 16 action digests survive restart with no extra writes',async t=>{
+  const f=fixture(t);
+  for(let i=1;i<=17;i++)await f.append(i,i,'cmd.dispatch');
+  const originalBytes=JSON.stringify(f.saved).length;
+  await f.channel.tick();
+  assert.equal(f.writes.length,17);
+  assert.equal(f.saved.actionDigests.length,16);
+  assert.ok(JSON.stringify(f.saved).length-originalBytes<800);
+  const next=f.restart();
+  f.rows.push({...f.rows[1],seq:23},{...f.rows[16],seq:45});
+  await next.tick();
+  assert.deepEqual(f.received,Array.from({length:17},(_,i)=>i+1));
+  assert.equal(f.saved.after,45);
+});
+
+test('live history works beyond the restart window and clears with a new pairing',async t=>{
+  const f=fixture(t);
+  for(let i=1;i<=51;i++)await f.append(i,i,'cmd.steer');
+  const first=f.rows[0];
+  f.rows.push({...first,seq:57});
+  await f.channel.tick();
+  assert.equal(f.received.length,51);
+  assert.equal(f.saved.after,57);
+  await f.channel.enroll();
+  assert.equal(f.saved.actionDigests,undefined);
+  assert.equal(f.saved.after,0);
+  f.rows.length=0;
+  f.rows.push(first); // the new key must reject it, not find it in old history
+  await f.frame(await f.append(1,2,'cmd.steer'));
+  assert.deepEqual(f.rejected,['undecryptable']);
+  assert.equal(f.received.length,52);
+});
+
+test('a held reply does not mark the action complete or advance the saved cursor',async t=>{
+  const started=Promise.withResolvers(),release=Promise.withResolvers();
+  t.after(()=>release.resolve());
+  const f=fixture(t,async (id,reply)=>reply({type:'run.ack',req_id:id}));
+  f.home.onPut=()=>{started.resolve();return release.promise};
+  await f.append(1,1,'cmd.dispatch');
+  const tick=f.channel.tick();
+  await started.promise;
+  assert.equal(f.saved.after,0);
+  assert.equal(f.saved.actionDigests,undefined);
+  release.resolve();
+  await tick;
+  assert.deepEqual(f.writes,[1]);
+  assert.equal(f.saved.actionDigests.length,1);
+});
+
+test('late Go completion waits for a cursor write and cannot enter a replacement pairing',async t=>{
+  for (const replace of [false,true]){
+    const release=Promise.withResolvers();
+    t.after(()=>release.resolve());
+    const f=fixture(t,async id=>{if(id==='go')await release.promise});
+    const go=await f.append('go',1,'cmd.go');
+    await f.channel.tick();
+    assert.equal(f.saved.actionDigests,undefined);
+    if(replace){await f.channel.enroll();f.rows.length=0}
+    release.resolve();
+    await new Promise(resolve=>setImmediate(resolve));
+    await f.channel.tick();
+    assert.deepEqual(f.writes,replace?[1,0]:[1]);
+    await f.append('read',2,'cmd.snapshot');
+    await f.channel.tick();
+    if(replace)assert.equal(f.saved.actionDigests,undefined);
+    else {
+      assert.equal(f.saved.actionDigests.length,1);
+      f.rows.push({...go,seq:3});
+      await f.channel.tick();
+      assert.deepEqual(f.received,['go','read']);
+    }
+  }
+});
+
+test('a retry can request the same read-only response or repeat a rejected command',async t=>{
+  const f=fixture(t,async (id,respond)=>{if(id==='declined')await respond({type:'cmd.error'})});
+  for(const [id,type] of [['snapshot','cmd.snapshot'],['preview','cmd.request_preview'],['declined','cmd.apply']]){
+    const row=await f.append(id,f.rows.length+1,type);
+    f.rows.push({...row,seq:row.seq+1});
+  }
+  await f.channel.tick();
+  assert.deepEqual(f.received,['snapshot','snapshot','preview','preview','declined','declined']);
+  assert.equal(f.saved.actionDigests,undefined);
+  assert.equal(f.saved.after,6);
 });
 
 test('a failed action checkpoint pauses replay and is retried without repeating the action',async t=>{

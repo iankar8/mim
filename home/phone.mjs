@@ -88,6 +88,17 @@ export function phoneChannel({
   // a full burst of small notifications, leaving room for socket-only frames
   // within the original 500 x 65,536-byte ChanHub payload budget.
   const frameLimit = 1200 + 500;
+  // Retrying one sealed command can append it at multiple durable sequences.
+  // A newly sealed command is distinct even if it reuses the same request ID.
+  const completed = new Set();
+  const restartLimit = 16;
+  let actionDigests = [];
+  function rememberAction(id) {
+    if (completed.has(id)) return;
+    completed.add(id);
+    if (completed.size > frameLimit) completed.delete(completed.values().next().value);
+    actionDigests = [...actionDigests, id].slice(-restartLimit);
+  }
   let pendingBytes = 0;
   function forgetPending(id) {
     const blob = pending.get(id);
@@ -102,6 +113,13 @@ export function phoneChannel({
   const tryLoad = () => {
     try {
       cfg = store.get();
+      if (cfg?.actionDigests !== undefined) {
+        const stored = Array.isArray(cfg.actionDigests) ? cfg.actionDigests : [];
+        for (const id of stored.slice(-restartLimit)) {
+          if (typeof id === 'string' && /^[\w-]{43}$/.test(id)) rememberAction(id);
+        }
+        cfg.actionDigests = actionDigests;
+      }
       lastSaved = cfg ? JSON.stringify(cfg) : '';
       savedAfter = cfg?.after || 0;
       loadFailed = false;
@@ -113,6 +131,9 @@ export function phoneChannel({
   tryLoad();
 
   const save = () => {
+    // Save with the cursor. A background action finishing later is included
+    // on the next checkpoint, never before the handler accepts it.
+    if (actionDigests.length && (cfg.after || 0) !== savedAfter) cfg.actionDigests = actionDigests;
     const j = JSON.stringify(cfg);
     if (j === lastSaved) return;
     store.set(cfg);
@@ -146,7 +167,7 @@ export function phoneChannel({
     }
   }
 
-  async function handleIncomingObject(o, session) {
+  async function handleIncomingObject(o, session, id) {
     if (!o || typeof o !== 'object') return;
     if (o.type === 'enroll') {
       if (cfg.cred) {
@@ -201,17 +222,27 @@ export function phoneChannel({
         await pushEvent({ type: 'cmd.error', req_id: o.req_id, error: 'Run is still in progress.' });
         return;
       }
-      const result = onCommand(o, async event => active(session) && pushEvent(event));
+      let rejected = false;
+      const result = onCommand(o, async event => {
+        if (event?.type === 'cmd.error') rejected = true;
+        return active(session) && pushEvent(event);
+      });
+      const completedAction = () => {
+        if (active(session) && !rejected && o.type !== 'cmd.snapshot' && o.type !== 'cmd.request_preview') {
+          rememberAction(id);
+        }
+      };
       // These replies can wait on a worker or a separate network service.
       if (o.type === 'cmd.go' || o.type === 'cmd.realtime_token') {
-        Promise.resolve(result).catch(() => log({ outcome: 'phone_command_error', type: o.type }));
+        Promise.resolve(result).then(completedAction).catch(() => log({ outcome: 'phone_command_error', type: o.type }));
       } else {
         await result;
+        completedAction();
       }
     }
   }
 
-  async function processBlob(session, blob) {
+  async function processBlob(session, blob, id) {
     let o;
     try {
       o = await open(session.k, blob);
@@ -220,7 +251,7 @@ export function phoneChannel({
       return false;
     }
     if (!active(session)) return false;
-    await handleIncomingObject(o, session);
+    await handleIncomingObject(o, session, id);
     return o;
   }
 
@@ -272,7 +303,7 @@ export function phoneChannel({
         if (!active(session)) return;
         const id = frameId(blob);
         const matched = direct.delete(id);
-        const delivered = matched ? null : await processBlob(session, blob);
+        const delivered = matched || completed.has(id) ? null : await processBlob(session, blob, id);
         if (!active(session)) return;
         forgetPending(id);
         recent.set(seq, id);
@@ -292,7 +323,7 @@ export function phoneChannel({
       if (!active(session)) return;
       const blob = pending.get(id);
       if (!blob) continue;
-      const ok = await processBlob(session, blob);
+      const ok = await processBlob(session, blob, id);
       if (!active(session)) return;
       forgetPending(id);
       if (ok) {
@@ -349,7 +380,11 @@ export function phoneChannel({
             const seq = parsed.seq ?? 0;
             if (!Number.isSafeInteger(seq) || seq < 0) return;
             const id = frameId(parsed.blob);
-            if (direct.has(id)) return;
+            if (direct.has(id) || completed.has(id)) {
+              // A new sequence can also follow a missed, unrelated command.
+              if (seq > (session.after || 0)) return wakeReplay(session);
+              return;
+            }
             if (seq && seq <= session.after && (!recent.has(seq) || recent.get(seq) === id)) return;
             if (!seq && [...recent.values()].includes(id)) return;
             if (pending.has(id)) return receiving;
@@ -444,6 +479,8 @@ export function phoneChannel({
     pendingBytes = 0;
     recent.clear();
     direct.clear();
+    completed.clear();
+    actionDigests = [];
     ownIv.clear();
     lastSaved = '';
     store.del();
