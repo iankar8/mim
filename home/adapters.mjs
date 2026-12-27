@@ -953,6 +953,50 @@ function saveCanary(name,result){
     catch{console.warn('MIM could not invalidate the cached agent health. Restart may reuse a stale result.');}
   }
 }
+async function onPath(name){
+  for(const dir of (process.env.PATH||'').split(path.delimiter)){
+    const candidate=path.resolve(dir,name);
+    try{await fsp.access(candidate,fsp.constants.X_OK);if((await fsp.stat(candidate)).isFile())return candidate;}catch{}
+  }
+  return null;
+}
+async function cliPath(name){return await onPath(name)||({claude:findClaudeBin,codex:findCodexBin,opencode:findOpencodeBin,agy:findAgyBin})[name]();}
+// `<cli> --version` starts the whole CLI on every health poll. Reuse its last good output while the file it
+// runs (after symlinks), a script's interpreter and the environment are unchanged, for one canary interval at most.
+// Any lookup error runs it again. A failed run is never cached, and an invalidated canary forgets the output.
+// Version-manager shims and shell wrappers start another file that can change while they don't: never cached.
+const _verCache=new Map(),_verGen=new Map(),SHELLS=new Set(['sh','bash','zsh','dash','ksh']);
+const SHIM_DIRS=['.volta','.asdf/shims','.local/share/mise/shims','.mise','.nodenv/shims','.rbenv/shims','.pyenv/shims'];
+function forgetVersion(name){_verCache.delete(name);_verGen.set(name,(_verGen.get(name)||0)+1);}
+async function cliIdentity(name){
+  const id=async f=>{const r=await fsp.realpath(f),s=await fsp.stat(r);return [f,r,s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs];};
+  const bin=await id(await cliPath(name)),parts=[bin],home=process.env.HOME||os.homedir();
+  if(bin.slice(0,2).some(f=>SHIM_DIRS.some(d=>f.startsWith(path.join(home,d)+path.sep))))return null;
+  const fh=await fsp.open(bin[1],'r');let head;
+  try{const b=Buffer.alloc(256),{bytesRead}=await fh.read(b,0,256,0);head=b.toString('latin1',0,bytesRead);}finally{await fh.close();}
+  // Without `#!` only a Mach-O or ELF executable is cacheable; a text script runs under /bin/sh.
+  if(!head.startsWith('#!')&&!/^(\x7fELF|\xcf\xfa\xed\xfe|\xce\xfa\xed\xfe|\xca\xfe\xba\xbe|\xfe\xed\xfa\xcf|\xfe\xed\xfa\xce)/.test(head))return null;
+  if(head.startsWith('#!')){
+    const [interp,...args]=head.slice(2).split('\n')[0].trim().split(/\s+/);
+    if(SHELLS.has(path.basename(interp)))return null;
+    parts.push(await id(interp));
+    // `#!/usr/bin/env [-S] node` runs whichever node is first on PATH.
+    const prog=path.basename(interp)==='env'&&args.find(a=>!a.startsWith('-')&&!a.includes('='));
+    if(prog&&SHELLS.has(path.basename(prog)))return null;
+    if(prog)parts.push(await id(prog.includes('/')?prog:await onPath(prog)));
+  }
+  return JSON.stringify([parts,createHash('sha256').update(JSON.stringify(Object.entries(process.env).sort())).digest('hex')]);
+}
+async function cliVersion(name){
+  const gen=_verGen.get(name)||0,now=Date.now();let id=null;
+  try{id=await cliIdentity(name);}catch{}
+  const hit=_verCache.get(name);
+  if(id&&hit?.id===id&&hit.at<=now&&now-hit.at<canaryEvery())return hit.out;
+  _verCache.delete(name);
+  const out=await run(name,['--version'],{timeout:20000});
+  if(id&&gen===(_verGen.get(name)||0))_verCache.set(name,{id,out,at:now});
+  return out;
+}
 // Compare executable and configuration metadata without reading or storing credentials.
 // Remote revocations are visible only on the next real answer or failed task.
 async function canaryKey(name,version){
@@ -966,12 +1010,7 @@ async function canaryKey(name,version){
     opencode:[e.OPENCODE_CONFIG||path.join(ocDir,'opencode.json'),path.join(ocDir,'opencode.jsonc')],
     agy:[path.join(home,'.gemini','settings.json'),path.join(home,'.gemini','config','mcp_config.json')]
   };
-  let bin;
-  for(const dir of (e.PATH||'').split(path.delimiter)){
-    const candidate=path.resolve(dir,name);
-    try{await fsp.access(candidate,fsp.constants.X_OK);if((await fsp.stat(candidate)).isFile()){bin=candidate;break;}}catch{}
-  }
-  bin||=({claude:findClaudeBin,codex:findCodexBin,opencode:findOpencodeBin,agy:findAgyBin})[name]();
+  const bin=await cliPath(name);
   const files=await Promise.all([bin,...config[name],path.join(DIR,'exec-policy.json')].map(async file=>{
     try{const s=await fsp.stat(file);return [file,s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs];}catch{return [file];}
   }));
@@ -991,7 +1030,7 @@ function cliAdapter(name,ad){
     },
     invalidateCanary(){
       // Even repeated failures supersede any reply still waiting on the relay.
-      generation++;
+      generation++;forgetVersion(name);
       const c=CAN[name];
       if(c?.ok===false&&!c.key&&!c.pending)return;
       const failure={ok:false,at:Date.now()};
@@ -1010,7 +1049,7 @@ function cliAdapter(name,ad){
 }
 async function checkCanary(ad,name,c){
   let key;
-  try{const v=await run(name,['--version'],{timeout:20000});key=await canaryKey(name,v);}
+  try{const v=await cliVersion(name);key=await canaryKey(name,v);}
   catch(e){if(CAN[name]!==c)return null;ad.invalidateCanary();throw e;}
   if(CAN[name]!==c)return null;
   const now=Date.now();
