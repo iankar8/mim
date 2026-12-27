@@ -1607,7 +1607,7 @@ async function selfTestOne(target,remote,tmo=STTMO){const from=remote?Object.key
   if(!ok&&prev!==false){log({outcome:'alert_selftest_failed',agent:target,reason});notice('st_'+target+'_'+Date.now(),target+' failed its health check',reason);}
   if(ok&&prev===false){log({outcome:'selftest_recovered',agent:target});notice('str_'+target+'_'+Date.now(),target+' passed its health check again','Round trip is working.');}}
 // Away (macOS): when nobody has touched the Mac for a whole slot, only agents whose last self-test passed are skipped (no record written);
-// failed or never-tested agents keep the normal cadence. Every idle sample (the slot's, proactiveTick's) checks for the user's return; the
+// failed or never-tested agents keep the normal cadence. Every stIdle() sample (the slot's, proactiveTick's project-sync read) checks for the user's return; the
 // return watch probes on its own only when no other sample arrived for STPOLL (longer than proactiveTick's 60 s, so usually it never probes).
 // The return run tests just the skipped agents; the next regular slot then skips an agent whose return test passed under STEVERY/2 ago.
 // A regular slot that lands while a return run is still going is remembered (stMissed) and run once when it ends, so failed,
@@ -1675,7 +1675,7 @@ async function proactiveTick(){
       const meta=loadTaskMeta(DIR);
       const pendingIdle=Object.entries(meta).filter(([,v])=>v&&v.defer==='idle'&&!v.dispatched&&v.to_agent&&v.to_agent!=='me'&&adapters[v.to_agent]);
       if(pendingIdle.length){
-        const [idleSeconds,onAcPower]=await Promise.all([stIdle(),isOnAcPowerAsync()]);
+        const [idleSeconds,onAcPower]=await Promise.all([getSystemIdleSecondsAsync(),isOnAcPowerAsync()]);
         const dec=shouldRunIdleQueue({idleSeconds,onAcPower,runsThisSession:idleQueueRunsThisSession,busy:busy.size>0||(status.working||[]).length>0});
         if(dec.run){
           const [taskId,info]=pendingIdle[0];

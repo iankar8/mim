@@ -59,8 +59,15 @@ async function mockRelay() {
 
 // Boots the daemon. idle(v): v seconds of HID idle; null makes ioreg print nothing (parsed as null, like a Mac without the key).
 async function boot(t, env = {}) {
-  const relay = await mockRelay(); t.after(relay.close);
-  const tmp = mkdtempSync(path.join(os.tmpdir(), 'mim-st-away-')); t.after(() => rmSync(tmp, {recursive: true, force: true}));
+  const relay = await mockRelay();
+  // One teardown hook with a fixed order (separate hooks let rmSync run, and fail, while the daemon was still alive): kill the daemon
+  // and wait for its exit so nothing is still writing into tmp, then close the relay, then remove tmp with retries.
+  let tmp = null, child = null;
+  t.after(async () => {
+    try { if (child?.pid && child.exitCode === null && child.signalCode === null) { const exited = once(child, 'exit'); child.kill('SIGKILL'); await exited; } }
+    finally { relay.close(); if (tmp) rmSync(tmp, {recursive: true, force: true, maxRetries: 10, retryDelay: 200}); }
+  });
+  tmp = mkdtempSync(path.join(os.tmpdir(), 'mim-st-away-'));
   const BIN = path.join(tmp, 'bin'), DIR = path.join(tmp, 'aim'), HOME = path.join(tmp, 'home'), IDLE = path.join(tmp, 'idle'), CALLS = path.join(tmp, 'calls.jsonl');
   for (const d of [BIN, DIR, HOME]) mkdirSync(d, {recursive: true, mode: 0o700});
   const KC = path.join(tmp, 'kc.json');
@@ -96,11 +103,10 @@ syncBuiltinESMExports();`);
   const idle = (v) => writeFileSync(IDLE, v == null ? '' : String(v));
   idle('IDLE' in env ? env.IDLE : 7200);
   const port = 47100 + Math.floor(Math.random() * 800);
-  const child = spawn(process.execPath, ['--import', PRE, DAEMON], {cwd: tmp, stdio: ['ignore', 'ignore', 'pipe'], env: {
+  child = spawn(process.execPath, ['--import', PRE, DAEMON], {cwd: tmp, stdio: ['ignore', 'ignore', 'pipe'], env: {
     PATH: `${BIN}:/usr/bin:/bin:/usr/sbin:/sbin:${path.dirname(process.execPath)}`, HOME, TMPDIR: os.tmpdir(), AIM_HOME_DIR: DIR, AIM_KEY_NS: 'fixture', AIM_PORT: String(port), AIM_RELAY: relay.url,
     AIM_AGENTS: AGENTS.join(','), AIM_NO_UPDATE: '1', AIM_NO_MCP_AUTOCONFIG: '1', AIM_NO_TRACK: '1', AIM_NO_RELAUNCH: '1', AIM_PROJECTS_IDLE_SYNC: '0', AIM_SELFTEST_MS: '60000', ...env.vars}});
   let stderr = ''; child.stderr.on('data', (d) => { stderr += d; });
-  t.after(async () => { if (child.exitCode === null && child.signalCode === null) { const e = once(child, 'exit'); child.kill('SIGKILL'); await e; } });
   const api = async (p, body) => (await fetch(`http://127.0.0.1:${port}${p}`, {method: body ? 'POST' : 'GET', headers: {'x-aim-token': 'local', 'content-type': 'application/json'}, body: body ? JSON.stringify(body) : undefined})).json();
   const T0 = Date.now();
   for (let up = false; !up;) { assert.ok(Date.now() - T0 < 15000 && child.exitCode === null, 'daemon did not start: ' + stderr.slice(-800)); try { up = !!(await api('/api/status')); } catch { await delay(100); } }
