@@ -209,6 +209,46 @@ test('a retry can request the same read-only response or repeat a rejected comma
   assert.equal(f.saved.after,6);
 });
 
+for (const [command,response] of [['cmd.apply','run.applied'],['cmd.realtime_token','realtime.token']]) {
+  test(command+' retries an explicit failure and remembers the succeeding attempt',async t=>{
+    let attempts=0;
+    const f=fixture(t,async (id,reply)=>reply({type:response,ok:++attempts>1,req_id:id}));
+    const first=await f.append('retry',1,command,'a');
+    for(let seq=1;seq<=3;seq++){
+      if(seq>1)f.rows.push({...first,seq});
+      await f.channel.tick();
+      // Wait for the reply even when minting a token runs in the background.
+      const deadline=Date.now()+1000;
+      while(f.received.length<attempts&&Date.now()<deadline)await new Promise(resolve=>setImmediate(resolve));
+      assert.equal(attempts,Math.min(2,seq));
+      assert.equal(f.received.length,attempts);
+      assert.equal(f.saved.after,seq);
+    }
+  });
+}
+
+for (const command of ['cmd.go','cmd.realtime_token']) {
+  test(command+' will not run an identical sealed request twice during a slow reply',async t=>{
+    const gate=Promise.withResolvers(),started=Promise.withResolvers();
+    t.after(()=>gate.resolve());
+    const accepted=[];
+    const f=fixture(t,async (id,reply)=>{
+      accepted.push(id);
+      if(id==='slow')await reply({type:'run.status',req_id:id,ok:true});
+    });
+    f.home.onPut=()=>{started.resolve();return gate.promise};
+    const first=await f.append('slow',1,command,'a');
+    f.rows.push({...first,seq:2});
+    await f.append('cancel',3,'cmd.cancel','a');
+    await f.channel.tick();await started.promise;
+    assert.deepEqual(accepted,['slow','cancel']);
+    assert.deepEqual(f.received,['cancel']);
+    gate.resolve();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(f.received,['cancel','slow']);
+  });
+}
+
 test('a failed action checkpoint pauses replay and is retried without repeating the action',async t=>{
   const f=fixture(t);
   for(let i=1;i<=3;i++)await f.append(i,i,'cmd.dispatch');

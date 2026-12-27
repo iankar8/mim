@@ -91,6 +91,9 @@ export function phoneChannel({
   // Retrying one sealed command can append it at multiple durable sequences.
   // A newly sealed command is distinct even if it reuses the same request ID.
   const completed = new Set();
+  // Background commands can finish their work while the reply is still
+  // being sent. A retry of the same sealed payload shares that attempt.
+  const inFlight = new Set();
   const restartLimit = 16;
   let actionDigests = [];
   function rememberAction(id) {
@@ -215,6 +218,7 @@ export function phoneChannel({
 
     // Typed companion commands (cmd.dispatch, cmd.go, cmd.steer, cmd.apply, cmd.cancel, cmd.request_preview, cmd.save_rules, cmd.create_project, cmd.realtime_token, cmd.snapshot)
     if (typeof o.type === 'string' && o.type.startsWith('cmd.') && typeof onCommand === 'function') {
+      if (inFlight.has(id)) return;
       // go() marks the run active synchronously. Don't launch another worker or
       // apply incomplete work while that run is active. Steer and cancel stay live.
       if ((o.type === 'cmd.go' || o.type === 'cmd.apply') &&
@@ -224,7 +228,9 @@ export function phoneChannel({
       }
       let rejected = false;
       const result = onCommand(o, async event => {
-        if (event?.type === 'cmd.error') rejected = true;
+        // Apply conflicts and token service failures return ordinary replies
+        // with ok:false instead of throwing. They are safe to retry.
+        if (event?.type === 'cmd.error' || event?.ok === false) rejected = true;
         return active(session) && pushEvent(event);
       });
       const completedAction = () => {
@@ -234,7 +240,10 @@ export function phoneChannel({
       };
       // These replies can wait on a worker or a separate network service.
       if (o.type === 'cmd.go' || o.type === 'cmd.realtime_token') {
-        Promise.resolve(result).then(completedAction).catch(() => log({ outcome: 'phone_command_error', type: o.type }));
+        inFlight.add(id);
+        Promise.resolve(result).then(completedAction)
+          .catch(() => log({ outcome: 'phone_command_error', type: o.type }))
+          .finally(() => { if (active(session)) inFlight.delete(id); });
       } else {
         await result;
         completedAction();
@@ -480,6 +489,7 @@ export function phoneChannel({
     recent.clear();
     direct.clear();
     completed.clear();
+    inFlight.clear();
     actionDigests = [];
     ownIv.clear();
     lastSaved = '';
