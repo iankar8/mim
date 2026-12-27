@@ -48,7 +48,7 @@ async function cleanup(env,t=now()){const db=env.DB;
     if(ins?.meta?.changes&&m.from_home){wakeHomes.add(m.from_home);alertedHomes.add(m.from_home);}
   }
   await db.prepare('DELETE FROM messages WHERE expires_at<=? OR (acked=1 AND created_at<=?)').bind(t,t-86400).run();
-  await db.prepare('UPDATE messages SET envelope=? WHERE acked=1 AND envelope<>?').bind('','').run();
+  await db.prepare("UPDATE messages SET envelope=? WHERE acked=1 AND envelope<>''").bind('').run();
   await db.prepare('DELETE FROM delivery_alerts WHERE acked=1 AND created_at<=?').bind(t-172800).run();
   await db.prepare('DELETE FROM chan_msgs WHERE created_at<=?').bind(t-86400).run();
   await db.prepare('DELETE FROM rate WHERE at<=?').bind(t-172800).run();
