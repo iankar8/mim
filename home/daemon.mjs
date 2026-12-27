@@ -671,18 +671,63 @@ async function poll({recovery=false}={}){if(polling)return;polling=true;try{cons
     }
     notice('da_'+al.id,title,body,null,{urgent:true});
   }
-  for(const m of messages)void dispatchInboxMessage(m);
+  const handlers=messages.map(dispatchInboxMessage);
+  const fullPage=messages.length+rejected.length>=100?new Set([...messages,...rejected].map(m=>m.id)):null;
+  // The deadline read may already have advanced. Only the same 100 rows can still be pinned.
+  if(pinnedPage&&(wakeOwed||!fullPage||[...fullPage].some(id=>!pinnedPage.ids.has(id))))pinnedPage=null;
+  // An intervening full page can still hide the woken row. Keep one follow-up and its original deadline.
+  if(!status.last_error&&(wakeOwed||(ackWait&&fullPage))){
+    const deadline=ackWait?.deadline;
+    queueMicrotask(()=>followUp(fullPage,handlers,deadline)); // Let same-turn ACK batches start first.
+  }
 }catch(e){status.last_error=String(e.message).slice(0,160);}finally{
-    polling=false;
+    // Retire the previous wait even on failure, so a stale callback can't bypass backoff.
+    if(ackWait){clearTimeout(ackWait.timer);ackWait=null;}
+    if(status.last_error)pinnedPage=null;
+    polling=false;wakeOwed=false;
     // A read started before the new handshake may have missed messages queued offline.
     // Consume the flag before the next read, even if the previous request failed.
     if(reconnectReadPending){
       reconnectReadPending=false;
       if(status.connected||!status.last_error)void poll({recovery:true});
     }
+    resumePinnedPage();
   }}
 // --- live connection with reconnect ---------------------------------------
 let reconnectTimer=null,reconnectMs=0,liveWs=null,liveSince=0,reconnectReadPending=false;
+// A live wake that lands mid-poll is owed ONE follow-up read (dropping it left the new message for the 30 s poll).
+// A later wake can use a spare slot on a short page immediately. At the relay's 100-row limit,
+// wait for ACKs to make room (at most 3 s).
+let wakeOwed=false,ackWait=null,pinnedPage=null;
+const acksInFlight=new Set();
+function wakePoll(recovery){
+  if(polling){wakeOwed=true;return;}
+  // A wake that takes over a pending read must retain its sender verification protection.
+  if(!ackWait?.fullPage)void poll({recovery:recovery||!!ackWait||!!pinnedPage});
+}
+async function followUp(fullPage,handlers,deadline=Date.now()+3000){
+  const wait=ackWait={fullPage,deadline};
+  const finish=(expired=false)=>{
+    // An overlapping reconnect read consumes the wake, or keeps its deadline on a full page.
+    if(ackWait!==wait||polling)return;
+    clearTimeout(wait.timer);ackWait=null; // The scheduled read must not re-arm itself.
+    if(expired&&fullPage)pinnedPage={ids:fullPage,freed:false};
+    void poll({recovery:true});
+  };
+  wait.timer=setTimeout(()=>finish(true),Math.max(0,deadline-Date.now()));
+  // A single agent can take minutes. Only give a burst time to start its ACKs,
+  // sharing one deadline across both the handlers and their network requests.
+  if(handlers.length>1)await Promise.allSettled(handlers);
+  if(ackWait!==wait)return;
+  await Promise.allSettled([...acksInFlight]);
+  finish();
+}
+function resumePinnedPage(){
+  // A late ACK may arrive while the deadline read is still verifying the old page.
+  if(polling||!pinnedPage?.freed)return;
+  pinnedPage=null;
+  void poll({recovery:true});
+}
 function readOnReconnect(){
   if(polling)reconnectReadPending=true;
   else void poll({recovery:true});
@@ -717,7 +762,7 @@ function connect(){let ws;try{ws=connectWs(RELAY.replace(/^http/,'ws')+'/v2/live
     if(ws!==liveWs)return;
     // A wake on the new socket can also precede recovery of the directory.
     // Protect those early reads for one old retry interval.
-    void poll({recovery:reconnectMs>0&&performance.now()-liveSince<5000});
+    wakePoll(reconnectMs>0&&performance.now()-liveSince<5000);
   };
 }
 // --- certificate renewal (24h certs, renew every 6h) ----------------------
@@ -1623,6 +1668,21 @@ harness=createHarness({
 });
 fsp.readdir(P('outbox-files')).then(async files=>{const cut=Date.now()-864e5;for(const f of files){const fp=path.join(P('outbox-files'),f);try{if((await fsp.stat(fp)).mtimeMs<cut)await fsp.rm(fp,{force:true});}catch{}}}).catch(()=>{});setTimeout(()=>refreshCodexThreadStatsBg(true),5000).unref();{let last=Date.now();setInterval(()=>{const now=Date.now(),lag=now-last-1000;last=now;if(lag>3000)log({outcome:'event_loop_stall',ms:lag});},1000).unref();}serve();connect();renew();canaries();phone=phoneChannel({relay:RELAY,store:{get:()=>getSecret(KEY+'_phone'),set:v=>setSecret(KEY+'_phone',v),del:()=>delSecret(KEY+'_phone')},getHome:()=>home,held:()=>status.held,decide,onCommand:handlePhoneCommand,getSnapshot:()=>harness.getSnapshot(),connectWs,log,every:+(process.env.AIM_PHONE_EVERY_MS||4000)});
 setInterval(poll,+(process.env.AIM_POLL_MS||30000));
+{
+  const ack=home.ack.bind(home);
+  home.ack=async ids=>{
+    const request=ack(ids);
+    acksInFlight.add(request);
+    try{
+      const result=await request;
+      if(pinnedPage&&ids.some(id=>pinnedPage.ids.has(id))){
+        pinnedPage.freed=true;
+        resumePinnedPage();
+      }
+      return result;
+    }finally{acksInFlight.delete(request);}
+  };
+}
 // Watchdog: a home that cannot complete a relay check-in for WATCHDOG_S exits so its supervisor restarts it.
 // Grant a 60s grace window after macOS sleep/wake wall-clock jumps so waking laptops don't kill & wipe daemon state.
 const WD=+(process.env.AIM_WATCHDOG_S||150)*1000,bootAt=Date.now();
