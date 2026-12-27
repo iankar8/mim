@@ -333,7 +333,9 @@ async function scanRecentSessions(b,homeDir,scan,previous){
         // Spend the shared retry only on misses the previous pass didn't confirm.
         const directory=fn===fsp.readdir||fn===rootEntries;
         const lookupFailure=!transient&&(fn===fsp.stat||directory);
-        let retryLookup=false;
+        // Listed sessions and their folders can disappear on the first pass too.
+        // Don't spend the retry on absent roots or optional logs.
+        let retryLookup=!previous&&lookupFailure&&fn!==rootEntries&&b!=='agy'&&e?.code==='ENOENT';
         if(previous&&lookupFailure){
           const file=args[0];
           retryLookup=!e?.code||previous.failedLookups?.get(file)!==e.code;
@@ -341,7 +343,13 @@ async function scanRecentSessions(b,homeDir,scan,previous){
           const optional=e?.code==='ENOENT'&&(fn===rootEntries||(b==='agy'&&file.endsWith('transcript.jsonl')));
           if(retryLookup||!optional)scan.incomplete=true;
         }
-        if((transient||retryLookup)&&!retried){retried=true;continue;}
+        const timeout=e?.code==='ETIMEDOUT';
+        const missingHead=fn===readHeadAsync&&b!=='agy'&&e?.code==='ENOENT';
+        // Even if the file reappears, the timestamp used for sorting may be stale.
+        if(missingHead)scan.incomplete=true;
+        if((transient||retryLookup||timeout||missingHead)&&!retried){retried=true;continue;}
+        // A missing session after stat isn't an empty file. Antigravity logs are optional.
+        if(missingHead)return null;
         if(lookupFailure){
           (scan.failedLookups??=new Map()).set(args[0],e?.code);
           if(previous&&directory)scan.failedDirectoryRecheck=true;
@@ -350,12 +358,24 @@ async function scanRecentSessions(b,homeDir,scan,previous){
           if(attempt<4)continue;
           scan.rootExhausted=true;
         }
-        if(attempt>1||transient||e?.code==='EACCES'||e?.code==='EPERM')scan.incomplete=true;
+        // Don't turn a slow root into four timeout waits, or cache a timed-out scan.
+        if(timeout&&fn===rootEntries)scan.rootExhausted=true;
+        if(attempt>1||transient||timeout||retryLookup||e?.code==='EACCES'||e?.code==='EPERM')scan.incomplete=true;
         throw e;
       }
     }
   };
-  const head=(...args)=>read(readHeadAsync,...args).catch(()=>'');
+  const head=async(parse,file,bytes,buf,mtime)=>{
+    const hadRetry=retried;
+    const text=await read(readHeadAsync,file,bytes,buf).catch(()=>'');
+    // Heads are read serially after sorting. If this read needed the shared
+    // retry, only cache its ordering if the timestamp still matches.
+    if(!hadRetry&&retried&&!scan.incomplete&&mtime!==undefined){
+      const st=await fsp.stat(file).catch(()=>null);
+      if(!st||(b==='claude'?Math.round(st.mtimeMs):st.mtimeMs)!==mtime)scan.incomplete=true;
+    }
+    return text===null?null:parse(text);
+  };
   const found=[];
   if(b==='codex'){
     const root=path.join(homeDir,'.codex','sessions');
@@ -407,10 +427,11 @@ async function scanRecentSessions(b,homeDir,scan,previous){
       const x=found[i];
       const indexedTitle=indexNames.get(x.id)||'';
       const isPinned=pinnedId===x.id||mimThreadId===x.id;
-      let meta=parseCodexHead(await head(x.file,4096,headBuf));
-      if(!indexedTitle&&!meta.preview&&!meta.canary&&!(isAimWorkdir(meta.workdir)&&!isPinned)){
-        meta=parseCodexHead(await head(x.file,32768,headBuf));
+      let meta=await head(parseCodexHead,x.file,4096,headBuf,x.mtime);
+      if(meta&&!indexedTitle&&!meta.preview&&!meta.canary&&!(isAimWorkdir(meta.workdir)&&!isPinned)){
+        meta=await head(parseCodexHead,x.file,32768,headBuf,x.mtime);
       }
+      if(!meta)continue;
       const isWorkCanary=isAimWorkdir(meta.workdir)&&!indexedTitle&&!isPinned;
       if((meta.canary||isWorkCanary)&&!isPinned)continue;
       const folder=meta.workdir?path.basename(meta.workdir):'';
@@ -459,8 +480,9 @@ async function scanRecentSessions(b,homeDir,scan,previous){
     const out=[],cap=Math.min(found.length,scanCap),headBuf=Buffer.allocUnsafe(32768);
     for(let i=0;i<cap&&out.length<limit;i++){
       const item=found[i];
-      let meta=parseClaudeHead(await head(item._file,8192,headBuf));
-      if(!meta.title&&!meta.canary)meta=parseClaudeHead(await head(item._file,32768,headBuf));
+      let meta=await head(parseClaudeHead,item._file,8192,headBuf,item.updated_at);
+      if(meta&&!meta.title&&!meta.canary)meta=await head(parseClaudeHead,item._file,32768,headBuf,item.updated_at);
+      if(!meta)continue;
       const isPinned=pinnedId===item.id;
       if((meta.canary||isAimWorkdir(meta.workdir))&&!isPinned)continue;
       const folder=meta.workdir?path.basename(meta.workdir):item.seg;
@@ -489,7 +511,7 @@ async function scanRecentSessions(b,homeDir,scan,previous){
     const out=[],cap=Math.min(found.length,scanCap),headBuf=Buffer.allocUnsafe(16384);
     for(let i=0;i<cap&&out.length<limit;i++){
       const x=found[i];
-      const meta=parseAgyHead(await head(x.tlog,16384,headBuf));
+      const meta=await head(parseAgyHead,x.tlog,16384,headBuf);
       if(meta.canary&&pinnedId!==x.id)continue;
       out.push({id:x.id,label:meta.title||'Antigravity',updated_at:x.updated_at});
     }

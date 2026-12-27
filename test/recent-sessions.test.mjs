@@ -127,6 +127,7 @@ function failReads(t, method, code, count, matches = () => true) {
 for (const [method, code] of [
   ['readFile', 'EIO'], ['readdir', 'EIO'], ['stat', 'EIO'], ['open', 'EIO'],
   ['readdir', 'EMFILE'], ['readdir', 'ENFILE'],
+  ['readdir', 'ETIMEDOUT'], ['stat', 'ETIMEDOUT'], ['open', 'ETIMEDOUT'],
 ]) {
   test('one ' + method + ' ' + code + ' failure does not give every reader a partial list', async t => {
     const {dir, recent, setBinding, codex} = await fixture(t);
@@ -192,7 +193,7 @@ for (const code of ['EIO', 'EMFILE', 'ENFILE']) {
   }
 }
 
-for (const [code, count] of [['EIO', 2], ['EACCES', 1], ['EPERM', 1]]) {
+for (const [code, count] of [['EIO', 2], ['ETIMEDOUT', 2], ['EACCES', 1], ['EPERM', 1]]) {
   test(code + ' on the newest file cannot pin later readers to the older session', async t => {
     const {dir, recent, setBinding, codex} = await fixture(t);
     sessions(dir, 2);
@@ -207,6 +208,137 @@ for (const [code, count] of [['EIO', 2], ['EACCES', 1], ['EPERM', 1]]) {
     assert.equal(stats.callCount(), count + 3);
   });
 }
+
+test('a first-pass root timeout cannot cache an empty result or multiply retries by reader', async t => {
+  const {dir, recent, setBinding, codex} = await fixture(t);
+  sessions(dir, 2);
+  setBinding('codex', 'auto');
+  const reads = failReads(t, 'readdir', 'ETIMEDOUT', 2);
+  const [lists, ids] = await Promise.all([burst(() => recent('codex')), burst(() => codex.threadAsync())]);
+  for (const list of lists) assert.deepEqual(list, []);
+  for (const sid of ids) assert.equal(sid, null);
+  assert.equal(reads.callCount(), 2);
+  assert.equal(await codex.threadAsync(), id(2));
+  assert.equal(await codex.threadAsync(), id(2));
+  assert.equal(reads.callCount(), 3);
+});
+
+for (const agent of ['codex', 'claude']) {
+  for (const method of agent === 'codex' ? ['readdir'] : ['readdir', 'stat']) {
+    for (const immediate of [true, false]) {
+      test(agent + ' retries a listed directory at ' + method + ', immediate return=' + immediate, async t => {
+        const {dir, recent, setBinding, codex} = await fixture(t, agent);
+        const root = agent === 'codex' ? sessions(dir, 2) : join(dir, '.claude/projects');
+        const target = join(root, 'new'), parked = join(dir, 'parked');
+        if (agent === 'codex') {
+          mkdirSync(target);
+          renameSync(join(root, 'rollout-' + id(2) + '.jsonl'), join(target, id(2) + '.jsonl'));
+        } else {
+          otherSession(dir, agent, 1);
+          otherSession(dir, agent, 2, 'new');
+        }
+        setBinding(agent, 'auto');
+        let now = Date.now(), attempts = 0;
+        t.mock.method(Date, 'now', () => now);
+        const read = fs[method];
+        spy(t, method, async (path, ...args) => {
+          if (path !== target || ++attempts !== 1) return read(path, ...args);
+          renameSync(target, parked);
+          try { return await read(path, ...args); }
+          finally { if (immediate) renameSync(parked, target); }
+        });
+        for (const page of await burst(() => recent(agent))) {
+          assert.deepEqual(page.map(s => s.id), immediate ? [id(2), id(1)] : [id(1)]);
+        }
+        assert.equal(attempts, 2);
+        if (!immediate) renameSync(parked, target);
+        now += 24999;
+        const latest = () => agent === 'codex' ? codex.threadAsync() : recent(agent, 1).then(rows => rows[0]?.id);
+        assert.equal(await latest(), id(2));
+        assert.equal(await latest(), id(2));
+        assert.equal(attempts, immediate ? 2 : 3);
+      });
+    }
+  }
+
+  for (const mode of ['vanish', 'replace', 'older on open', 'older after timeout']) {
+    test(agent + ' refreshes metadata for a disappearing listed session: ' + mode, async t => {
+      const {dir, recent, setBinding, codex} = await fixture(t, agent);
+      if (agent === 'codex') sessions(dir, 2);
+      else for (const i of [1, 2]) otherSession(dir, agent, i);
+      setBinding(agent, 'auto');
+      let now = Date.now();
+      t.mock.method(Date, 'now', () => now);
+      const file = agent === 'codex' ? join(dir, '.codex/sessions/rollout-' + id(2) + '.jsonl')
+        : join(dir, '.claude/projects/demo', id(2) + '.jsonl');
+      const restore = time => { writeFileSync(file, ''); utimesSync(file, time, time); };
+      const method = mode.startsWith('older') ? 'open' : 'stat';
+      const read = fs[method];
+      let attempts = 0;
+      spy(t, method, async (path, ...args) => {
+        if (path !== file || ++attempts !== 1) return read(path, ...args);
+        rmSync(file);
+        try {
+          if (mode === 'older after timeout') throw Object.assign(new Error('timeout'), {code: 'ETIMEDOUT'});
+          return await read(path, ...args);
+        }
+        finally { if (mode !== 'vanish') restore(method === 'open' ? 999 : 1002); }
+      });
+      const dirs = spy(t, 'readdir');
+      const cold = await burst(() => recent(agent));
+      if (method === 'stat') {
+        for (const list of cold) assert.deepEqual(list.map(s => s.id), mode === 'vanish' ? [id(1)] : [id(2), id(1)]);
+        assert.equal(attempts, 2);
+      }
+      const initial = dirs.callCount();
+      if (mode === 'vanish') restore(1002);
+      now += 24999;
+      const latest = () => agent === 'codex' ? codex.threadAsync() : recent(agent, 1).then(rows => rows[0]?.id);
+      const expected = method === 'open' ? id(1) : id(2);
+      assert.equal(await latest(), expected);
+      assert.equal(await latest(), expected);
+      assert.equal(dirs.callCount(), mode === 'replace' ? initial : 2 * initial);
+    });
+  }
+
+  for (const dropAt of [1, 2]) {
+    test(agent + ' skips a session removed before head read ' + dropAt + ' and rechecks after restoration', async t => {
+      const {dir, recent} = await fixture(t, agent);
+      if (agent === 'codex') {
+        sessions(dir, 2);
+        if (dropAt === 2) writeFileSync(join(dir, '.codex/session_index.jsonl'), '');
+      } else {
+        for (const i of [1, 2]) otherSession(dir, agent, i);
+      }
+      const file = agent === 'codex' ? join(dir, '.codex/sessions/rollout-' + id(2) + '.jsonl')
+        : join(dir, '.claude/projects/demo', id(2) + '.jsonl');
+      writeFileSync(file, '');
+      const open = fs.open;
+      let attempts = 0;
+      spy(t, 'open', async (path, ...args) => {
+        if (path === file && ++attempts === dropAt) rmSync(file);
+        return open(path, ...args);
+      });
+      for (const list of await burst(() => recent(agent))) assert.deepEqual(list.map(s => s.id), [id(1)]);
+      assert.equal(attempts, dropAt + 1);
+      writeFileSync(file, '');
+      assert.equal((await recent(agent, 1))[0].id, id(2));
+      const restored = attempts;
+      assert.equal((await recent(agent, 1))[0].id, id(2));
+      assert.equal(attempts, restored);
+    });
+  }
+}
+
+test('a burst shares one retry across all missing session files', async t => {
+  const {dir, recent} = await fixture(t);
+  sessions(dir, 8);
+  const stats = failReads(t, 'stat', 'ENOENT', 9);
+  for (const page of await burst(() => recent('codex'))) assert.deepEqual(page, []);
+  assert.equal(stats.callCount(), 9);
+  for (const page of await burst(() => recent('codex'))) assert.equal(page[0].id, id(8));
+  assert.equal(stats.callCount(), 17);
+});
 
 for (const failures of [2, 3, Infinity]) {
   test('automatic readers behind an empty failed scan share a bounded follow-up, failures=' + failures, async t => {
