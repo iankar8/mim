@@ -1817,23 +1817,31 @@ async function proactiveTick(){
       const meta=loadTaskMeta(DIR);
       const pendingIdle=Object.entries(meta).filter(([,v])=>v&&v.defer==='idle'&&!v.dispatched&&v.to_agent&&v.to_agent!=='me'&&adapters[v.to_agent]);
       if(pendingIdle.length){
-        const [idleSeconds,onAcPower]=await Promise.all([getSystemIdleSecondsAsync(),isOnAcPowerAsync()]);
-        const dec=shouldRunIdleQueue({idleSeconds,onAcPower,runsThisSession:idleQueueRunsThisSession,busy:busy.size>0||(status.working||[]).length>0});
-        if(dec.run){
+        const readings=async()=>{const [idleSeconds,onAcPower]=await Promise.all([getSystemIdleSecondsAsync(),isOnAcPowerAsync()]);return {idleSeconds,onAcPower};};
+        const ready=r=>shouldRunIdleQueue({...r,runsThisSession:idleQueueRunsThisSession,busy:busy.size>0||(status.working||[]).length>0}).run;
+        let r=await readings();
+        if(ready(r)){
           const [taskId,info]=pendingIdle[0];
-          const target=info.to_agent,ad=adapters[target],cd=cooldowns.get(target),state=status.agents[target]?.state;
-          const eligible=!(cd&&cd.until>Date.now())&&state!=='down';
-          // A first empty or retryable failure can leave the UI up. Require a
-          // verified local pass, then reconsider idle and power on a later tick.
-          if(eligible&&ad.hasVerifiedCanary&&(state!=='up'||!ad.hasVerifiedCanary())){
+          const target=info.to_agent,ad=adapters[target];
+          const eligible=()=>{const cd=cooldowns.get(target);return !(cd&&cd.until>Date.now())&&status.agents[target]?.state!=='down';};
+          // A first empty or retryable failure can leave the UI up. Require a verified local pass.
+          const verified=()=>!ad.hasVerifiedCanary||(status.agents[target]?.state==='up'&&ad.hasVerifiedCanary());
+          if(eligible()&&!verified()){
+            // The check can take minutes, so read idle and power again after it. Do it on
+            // this tick: a short AIM_CANARY_EVERY_MS pass can expire before the next one.
             await checkAgentCanary(target,ad);
-          }else if(eligible){
+            r=eligible()&&verified()?await readings():null;
+          }
+          // Overlapping ticks share one check. No await from these final checks to the
+          // mark, so only one tick sees the job pending, fresh and still idle on power.
+          const job=loadTaskMeta(DIR)[taskId];
+          if(r&&ready(r)&&eligible()&&verified()&&job?.defer==='idle'&&!job.dispatched&&job.to_agent===target){
             setTaskMeta(DIR,taskId,{dispatched:true,dispatched_at:Date.now()});
             idleQueueRunsThisSession++;
-            const from=info.from&&adapters[info.from]?info.from:Object.keys(adapters)[0];
-            await home.send(from,sec.handle,info.to_agent,{task:{id:taskId,title:String(info.title||'').slice(0,200),text:String(info.text||'').slice(0,6000)}});
+            const from=job.from&&adapters[job.from]?job.from:Object.keys(adapters)[0];
+            await home.send(from,sec.handle,target,{task:{id:taskId,title:String(job.title||'').slice(0,200),text:String(job.text||'').slice(0,6000)}});
             persistHome();
-            log({outcome:'idle_task_dispatched',task_id:taskId,to:info.to_agent});
+            log({outcome:'idle_task_dispatched',task_id:taskId,to:target});
           }
         }
       }
@@ -1841,7 +1849,7 @@ async function proactiveTick(){
   }catch{}
   // A rapid restart may defer a prompt, but the next normal health poll can
   // be ten minutes away. Recheck expired or invalidated startup passes on this
-  // one-minute tick. Idle tasks above still need their own later decision.
+  // one-minute tick. Idle tasks above make their own decision after their check.
   for(const [name,ad] of Object.entries(adapters)){
     if(!ad.hasVerifiedCanary)continue;
     const ci=canaryInfo(name),current=status.agents[name],now=Date.now();

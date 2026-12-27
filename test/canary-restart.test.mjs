@@ -259,10 +259,10 @@ for(const evidence of ['restored','invalidated','no queued work','invalidated wi
       AIM_NO_MCP_AUTOCONFIG:'1',AIM_PROJECTS_IDLE_SYNC:'0',AIM_SELFTEST:'0',FAKE_FAIL:evidence==='superseded check'?'':'quota'}});
   t.after(async()=>{if(child.exitCode===null&&!child.signalCode){const exit=once(child,'exit');child.kill();await exit;}});
   const pending=()=>queued?!JSON.parse(readFileSync(file('task-meta.json'),'utf8')).job.dispatched:!existsSync(file('task-meta.json'));
-  async function untilState(expected){
+  async function untilState(expected,queuedUntil=true){
     const end=Date.now()+6000;
     for(;;){
-      assert.equal(child.exitCode,null);assert.ok(pending(),'job must stay queued');
+      assert.equal(child.exitCode,null);if(queuedUntil)assert.ok(pending(),'job must stay queued');
       const r=await fetch('http://127.0.0.1:'+port+'/api/status',{headers:{'x-aim-token':'fixture'}}).catch(()=>null);
       if(r?.ok&&(await r.json()).agents.claude?.state===expected)return;
       assert.ok(Date.now()<end,'waiting for '+expected);await wait(20);
@@ -275,9 +275,15 @@ for(const evidence of ['restored','invalidated','no queued work','invalidated wi
     await expect('version1');
     child.send({invalidate:true,ms:60_000});await expect('version2');
     child.send({release:1,error:evidence==='superseded error'});await expect('cancelled');
+    assert.ok(pending(),'a canceled check cannot release the job');
     child.send({release:2});
-    await untilState(evidence==='superseded check'?'up':'down');
-    assert.equal(llmCalls(),n+1);assert.ok(pending());
+    // Only the replacement's own fresh pass may release the job, on this same tick.
+    const fresh=evidence==='superseded check';
+    await untilState(fresh?'up':'down',!fresh);
+    assert.equal(llmCalls(),n+1);
+    if(!fresh)return assert.ok(pending());
+    const end=Date.now()+6000;
+    while(pending()){assert.ok(Date.now()<end,'fresh pass did not release the job');await wait(20);}
     return;
   }
   await untilState('up');assert.equal(llmCalls(),n);
