@@ -51,7 +51,12 @@ export class Home{
       out.push({id:m.id,from:p.from,to:p.to,body:p.body,sent_at:p.sent_at});}catch(e){bad.push({id:m.id,from_handle:m.from_handle,from_home:m.from_home,error:e.message});}}
     this.save(this.st);return {messages:out,rejected:bad,cert_warning:res?.cert_warning||null,delivery_alerts:Array.isArray(res?.delivery_alerts)?res.delivery_alerts:[]};}
   async attach(toHandle,name,bytes){await A.ready;const L=A.lockFile(bytes);const r=await this.f(this.relay+'/v2/blob?to='+toHandle,{method:'POST',headers:{authorization:'Bearer '+this.st.home_token,'content-type':'application/octet-stream'},body:L.cipher});
-    const j=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(j.error||'HTTP '+r.status);e.status=r.status;throw e;}return {blob:j.blob,name:String(name).slice(0,120),size:L.size,sha256:L.sha256,key:L.key,nonce:L.nonce};}
+    const j=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(j?.error||'HTTP '+r.status);e.status=r.status;throw e;}
+    // A 2xx body can still break mid-read. fetchFile needs one unescaped path segment.
+    const blob=j?.blob;
+    if(typeof blob!=='string'||!/^[A-Za-z0-9._~!$&'()*+,;=:@-]+$/.test(blob)||blob==='.'||blob==='..')
+      throw new Error('Could not confirm attachment upload. Retry sending the file.');
+    return {blob,name:String(name).slice(0,120),size:L.size,sha256:L.sha256,key:L.key,nonce:L.nonce};}
   async fetchFile(att){await A.ready;const r=await this.f(this.relay+'/v2/blob/'+att.blob,{headers:{authorization:'Bearer '+this.st.home_token}});if(!r.ok){const e=new Error('download HTTP '+r.status);e.status=r.status;throw e;}return A.unlockFile(await r.arrayBuffer(),att);}
   ack(ids){return this.api('/v2/ack',{ids});}
 }
