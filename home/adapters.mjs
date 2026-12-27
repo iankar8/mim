@@ -1,5 +1,5 @@
 // Per-agent adapters. Each exposes run({own,from,text,mode,id}) -> reply text, and health() -> bool.
-import {execFile} from 'node:child_process';import {readFileSync,writeFileSync,rmSync,mkdirSync,renameSync,statSync,readdirSync,openSync,readSync,closeSync} from 'node:fs';import * as fsp from 'node:fs/promises';import path from 'node:path';import os from 'node:os';import {randomBytes} from 'node:crypto';import {getSecret} from './keychain.mjs';import {bus} from './bus.mjs';import {httpFetch} from './net.mjs';
+import {execFile} from 'node:child_process';import {readFileSync,writeFileSync,rmSync,mkdirSync,renameSync,statSync,readdirSync,openSync,readSync,closeSync} from 'node:fs';import * as fsp from 'node:fs/promises';import path from 'node:path';import os from 'node:os';import {randomBytes,createHash} from 'node:crypto';import {getSecret} from './keychain.mjs';import {bus} from './bus.mjs';import {httpFetch} from './net.mjs';
 const DIR=process.env.AIM_HOME_DIR||path.join(process.env.HOME,'.aim2'),WORK=path.join(DIR,'codex-work');
 const writeAtomic=(file,obj)=>{mkdirSync(path.dirname(file),{recursive:true,mode:0o700});const tmp=`${file}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;writeFileSync(tmp,JSON.stringify(obj),{mode:0o600});renameSync(tmp,file);};
 const readJsonSafe=(file)=>{try{return JSON.parse(readFileSync(file,'utf8'));}catch{return null;}};
@@ -847,7 +847,7 @@ async function runCodexQueuedTurn({id,file,prompt,isFull,wd,timeoutMs=1800000}){
   }
   throw new Error('Codex queued turn timed out');
 }
-const codex={
+const codex=cliAdapter('codex',{
   async threadAsync(){
     const j=readJsonSafe(path.join(DIR,'codex-thread.json'));
     if(!j)return null;
@@ -934,13 +934,108 @@ const codex={
       }
       return (await fsp.readFile(out,'utf8')).trim();
     }finally{await fsp.rm(path.dirname(out),{recursive:true,force:true}).catch(()=>{});done();}},
-  async health(){await run('codex',['--version'],{timeout:20000});return canary(this,'codex');}};
-const CAN={};const canaryEvery=()=>+(process.env.AIM_CANARY_EVERY_MS||6*3600e3);
-// Real canary: ask the agent for a random number; healthy only if it answers correctly. Cached between runs; a failure retries once.
-async function canary(ad,name,force=false){const c=CAN[name]||(CAN[name]={ok:null,at:0,running:false});const ttl=c.ok===false?Math.min(canaryEvery(),30*60e3):canaryEvery();if(c.running||(!force&&Date.now()-c.at<ttl))return c.ok;c.running=true;c.t0=Date.now();
-  try{for(let i=0;i<2;i++){const n=Math.floor(Math.random()*90)+10;try{const t=await ad.run({id:'canary_'+Date.now().toString(36),canary:true,own:true,from:{handle:'aim',agent:'canary'},text:`AIM health check. Reply with the number ${n} only.`});c.ok=new RegExp('\\b'+n+'\\b').test(t);}catch(e){c.ok=false;if(!classifyAgentError(name,e).retryable)break;}if(c.ok)break;}}finally{c.at=Date.now();c.ran=c.at-(c.t0||c.at);c.running=false;}return c.ok;}
-export const canaryInfo=n=>CAN[n]?{at:CAN[n].at,ran:CAN[n].ran,every:canaryEvery()}:null;
-export function markCanaryAlive(name){const c=CAN[name]||(CAN[name]={ok:true,at:0,running:false});c.ok=true;c.at=Date.now();c.ran=0;}
+});
+const CAN={},CANF=path.join(DIR,'canary-state.json'),internalProbe=Symbol('scheduled canary');
+const canaryEvery=()=>+(process.env.AIM_CANARY_EVERY_MS||6*3600e3);
+// A disk pass covers rapid restarts only. The next poll after this minute must
+// obtain a new answer even if the CLI still reports the same version.
+function canaryTTL({ok,restored}){
+  const every=canaryEvery();
+  if(restored)return Math.min(every,60_000);
+  return ok===false?Math.min(every,30*60e3):every;
+}
+function saveCanary(name,result){
+  try{const records=readJsonSafe(CANF)||{};records[name]=result;writeAtomic(CANF,records);}
+  catch{
+    if(result.ok)return;
+    // A disposable cache miss is safer than resurrecting a known-bad pass on restart.
+    try{rmSync(CANF,{force:true});}
+    catch{console.warn('MIM could not invalidate the cached agent health. Restart may reuse a stale result.');}
+  }
+}
+// Compare executable and configuration metadata without reading or storing credentials.
+// Remote revocations are visible only on the next real answer or failed task.
+async function canaryKey(name,version){
+  const e=process.env,home=e.HOME||os.homedir();
+  const claudeDir=e.CLAUDE_CONFIG_DIR||path.join(home,'.claude');
+  const ocDir=e.OPENCODE_CONFIG_DIR||path.join(e.XDG_CONFIG_HOME||path.join(home,'.config'),'opencode');
+  const config={
+    // ~/.claude.json also contains changing runtime counters. Avoid busting the cache on every answer.
+    claude:[path.join(claudeDir,'settings.json'),path.join(claudeDir,'settings.local.json')],
+    codex:[path.join(e.CODEX_HOME||path.join(home,'.codex'),'config.toml')],
+    opencode:[e.OPENCODE_CONFIG||path.join(ocDir,'opencode.json'),path.join(ocDir,'opencode.jsonc')],
+    agy:[path.join(home,'.gemini','settings.json'),path.join(home,'.gemini','config','mcp_config.json')]
+  };
+  let bin;
+  for(const dir of (e.PATH||'').split(path.delimiter)){
+    const candidate=path.resolve(dir,name);
+    try{await fsp.access(candidate,fsp.constants.X_OK);if((await fsp.stat(candidate)).isFile()){bin=candidate;break;}}catch{}
+  }
+  bin||=({claude:findClaudeBin,codex:findCodexBin,opencode:findOpencodeBin,agy:findAgyBin})[name]();
+  const files=await Promise.all([bin,...config[name],path.join(DIR,'exec-policy.json')].map(async file=>{
+    try{const s=await fsp.stat(file);return [file,s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs];}catch{return [file];}
+  }));
+  const settings=name==='claude'?[e.AIM_CLAUDE_LEAN,e.ANTHROPIC_MODEL]:[];
+  return createHash('sha256').update(JSON.stringify([version.trim(),e.PATH,files,settings])).digest('hex').slice(0,16);
+}
+function cliAdapter(name,ad){
+  let generation=0;
+  return {...ad,
+    get canaryGeneration(){return generation;},
+    async run(m){
+      // A local self-test uses canary mode too. Only the scheduled probe manages its own retries.
+      if(!m.own||m[internalProbe])return ad.run.call(this,m);
+      let reply;
+      try{reply=await ad.run.call(this,m);return reply;}
+      finally{if(!reply)this.invalidateCanary();}
+    },
+    invalidateCanary(){
+      // Even repeated failures supersede any reply still waiting on the relay.
+      generation++;
+      const c=CAN[name];
+      if(c?.ok===false&&!c.key&&!c.pending)return;
+      const failure={ok:false,at:Date.now()};
+      CAN[name]=failure;saveCanary(name,failure);
+    },
+    hasVerifiedCanary(){
+      const c=CAN[name];
+      const age=Date.now()-c?.at;
+      return c?.ok===true&&!c.restored&&!c.pending&&age>=0&&age<canaryTTL(c);
+    },
+    health(){
+      const c=CAN[name]||={};
+      return c.pending||=checkCanary(this,name,c).finally(()=>{delete c.pending;});
+    }
+  };
+}
+async function checkCanary(ad,name,c){
+  let key;
+  try{const v=await run(name,['--version'],{timeout:20000});key=await canaryKey(name,v);}
+  catch(e){if(CAN[name]!==c)return null;ad.invalidateCanary();throw e;}
+  if(CAN[name]!==c)return null;
+  const now=Date.now();
+  if(!c.at){
+    const p=readJsonSafe(CANF)?.[name];
+    if(p?.ok===true&&p.key===key&&Number.isFinite(p.at)&&p.at>0)Object.assign(c,{ok:true,at:p.at,ran:p.ran||0,key,restored:true});
+  }
+  if(c.key===key&&c.at<=now&&now-c.at<canaryTTL(c))return c.ok;
+  let ok=false;
+  for(let i=0;i<2&&CAN[name]===c;i++){
+    const n=Math.floor(Math.random()*90)+10;
+    try{
+      const t=await ad.run({[internalProbe]:true,id:'canary_'+Date.now().toString(36),canary:true,own:true,from:{handle:'aim',agent:'canary'},text:`AIM health check. Reply with the number ${n} only.`});
+      if(new RegExp('\\b'+n+'\\b').test(t)){ok=true;break;}
+    }catch(e){if(!classifyAgentError(name,e).retryable)break;}
+  }
+  if(CAN[name]!==c)return null;
+  const at=Date.now(),result={ok,at,ran:at-now,key};
+  Object.assign(c,result,{restored:false});saveCanary(name,result);return ok;
+}
+export function canaryInfo(name){
+  const c=CAN[baseAgent(name)];
+  return c?.at?{at:c.at,ran:c.ran,every:canaryTTL(c),restored:!!c.restored}:null;
+}
+export function markCanaryAlive(name){CAN[baseAgent(name)]={ok:true,at:Date.now(),ran:0};}
 // Queue adapter: for agents that can't be called directly (Grok Bot). The home drops a request file in inbox/,
 // wakes the agent through its webhook (re-waking every 5 min as a fallback), and waits for outbox/<id>.reply.txt.
 // Health comes from a canary: a test message the agent must actually answer. A fresh heartbeat alone never counts.
@@ -969,7 +1064,7 @@ function queue(name,{timeoutMs=+(process.env.AIM_QUEUE_TIMEOUT_MS||20*60e3),cana
   return a;}
 // Claude Code adapter: headless `claude -p` in its own persistent MIM session.
 // Own-account wakes follow the user's execution policy (full action vs read-only); canaries stay stateless & lean; friend replies stay locked down in friendReply().
-const claude={
+const claude=cliAdapter('claude',{
   sid(){const f=path.join(DIR,'claude-session.json'),j=readJsonSafe(f);if(j?.id)return j.id;const id=crypto.randomUUID();writeAtomic(f,{id,fresh:true});return id;},
   async run(m){
     if(!m.own){this.lastMode='friend';return friendReply(m);}
@@ -1014,9 +1109,9 @@ const claude={
       const j=JSON.parse(out);if(isNew&&!isAuto)writeAtomic(f,{id:sid});this.lastMode=isAuto?'auto':'thread';this.lastSessionId=j.session_id||sid;this.lastWorkdir=wd;this.lastUsage={in:j.usage?.input_tokens,cache_read:j.usage?.cache_read_input_tokens,cache_write:j.usage?.cache_creation_input_tokens,out:j.usage?.output_tokens,session_usd:j.total_cost_usd};
       // Rotation: once a wake costs too much (history too long), the next wake starts a fresh session.
       const ctx=(j.usage?.input_tokens||0)+(j.usage?.cache_read_input_tokens||0)+(j.usage?.cache_creation_input_tokens||0);if(!isAuto&&ctx>+(process.env.AIM_ROTATE_TOKENS||60000)){writeAtomic(f,{id:crypto.randomUUID(),fresh:true,rotated_from:sid,at:Date.now()});this.lastUsage.rotated=true;}return String(j.result||'').trim();}finally{done();}},
-  async health(){await run('claude',['--version'],{timeout:20000});return canary(this,'claude');}};
+});
 // OpenCode adapter: headless `opencode run --format json --pure` with its own persistent MIM session.
-export const opencode={
+export const opencode=cliAdapter('opencode',{
   sid(){const j=readJsonSafe(path.join(DIR,'opencode-session.json'));return j?.id&&!j.fresh?j.id:null;},
   async run(m){
     if(!m.own){this.lastMode='friend';return friendReply(m);}
@@ -1052,9 +1147,9 @@ export const opencode={
       if(!m.canary){this.lastSessionId=parsed.sessionId||usedId||null;this.lastWorkdir=wd;}
       return parsed.text;
     }finally{done();}},
-  async health(){await run('opencode',['--version'],{timeout:20000});return canary(this,'opencode');}};
+});
 // Antigravity (`agy`) adapter: headless `agy --output-format json -p <prompt>` with its own persistent MIM conversation.
-export const agy={
+export const agy=cliAdapter('agy',{
   async run(m){
     if(!m.own){this.lastMode='friend';return friendReply(m);}
     const prof=resolveExecProfile(m);
@@ -1095,7 +1190,7 @@ export const agy={
       if(!m.canary){this.lastSessionId=parsed.sessionId||usedId||null;this.lastWorkdir=wd;}
       return parsed.text;
     }finally{done();}},
-  async health(){await run('agy',['--version'],{timeout:20000});return canary(this,'agy');}};
+});
 // Optional direct API fallback when every local CLI is out of usage/down (own account only, tool-less plain text).
 export async function apiFallbackReply(m,opts={}){
   if(!m?.own)return null;
