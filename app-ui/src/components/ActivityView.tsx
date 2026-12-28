@@ -114,11 +114,15 @@ export function ActivityView({
   const [syncingSugId, setSyncingSugId] = useState<string | null>(null);
   const [dismissedSignin, setDismissedSignin] = useState<Record<string, boolean>>({});
   const [checkingSignin, setCheckingSignin] = useState<string | null>(null);
+  const labelsCurrent = useRef(() => false);
 
   const loadSuggestions = useCallback(async () => {
     const r = await api<{ suggestions?: Suggestion[] }>('/api/suggestions');
     if (r.http === 200 && Array.isArray(r.suggestions)) {
-      setSuggestions(r.suggestions);
+      // Only these banners appear in Activity. Reuse empty state while the time labels still match.
+      const next = r.suggestions.filter((sug) => sug?.kind === 'collision' || sug?.kind === 'sync_pair');
+      const reuseEmpty = next.length === 0 && labelsCurrent.current();
+      setSuggestions((prev) => (prev.length === 0 && reuseEmpty ? prev : next));
     }
   }, []);
 
@@ -318,6 +322,24 @@ export function ActivityView({
 
   const visible = collapsedList.filter((m) => !hiddenEmojiIds.has(m.id));
 
+  useLayoutEffect(() => {
+    // The session picker can also show relative ages. Keep its normal refresh.
+    if (isBindableFilter && (s.bindings?.[activeFilter]?.bound_at || recentSessions[activeFilter]?.length)) {
+      labelsCurrent.current = () => false;
+      return;
+    }
+    // Two zones can agree today but differ when a message was sent.
+    const date = new Date();
+    const today = date.toDateString();
+    const offset = (m: ChatMsg) => {
+      date.setTime(m.at);
+      return date.getTimezoneOffset();
+    };
+    const offsets = visible.map(offset);
+    labelsCurrent.current = () =>
+      today === new Date().toDateString() && visible.every((m, i) => offset(m) === offsets[i]);
+  });
+
   const sig = visible
     .map(
       (m) =>
@@ -503,9 +525,7 @@ export function ActivityView({
     void api('/api/suggestions/dismiss', { id: col.id }).catch(() => {});
   }
 
-  const collisionItems = suggestions.filter(
-    (sug) => (sug.kind === 'collision' || sug.kind === 'sync_pair') && !dismissedSugIds[sug.id],
-  );
+  const collisionItems = suggestions.filter((sug) => !dismissedSugIds[sug.id]);
   const unsignedAgents = Object.entries(s.agents ?? {})
     .filter(
       ([name, info]) =>
