@@ -27,3 +27,7 @@ CREATE INDEX IF NOT EXISTS idx_rate_lookup ON rate(handle, kind, at);
 CREATE INDEX IF NOT EXISTS idx_wake_log_lookup ON wake_log(handle, agent, at);
 -- For existing databases apply only the next statement. SQLite implicitly appends the rowid (seq).
 CREATE INDEX IF NOT EXISTS idx_chan_replay ON chan_msgs(chan, dir);
+-- Retention on existing databases needs only the two statements below.
+-- NULL wake times never expire. Excluding them keeps this index out of wake history's ORDER BY.
+CREATE INDEX IF NOT EXISTS idx_rate_retention ON rate(at);
+CREATE INDEX IF NOT EXISTS idx_wake_log_retention ON wake_log(at) WHERE at IS NOT NULL;
