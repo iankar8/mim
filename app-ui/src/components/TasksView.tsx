@@ -31,8 +31,10 @@ export function TasksView({
 }: TasksViewProps): ReactElement {
   const [edit, setEdit] = useState<string | null>(null);
   const [val, setVal] = useState('');
-  const [title, setTitle] = useState('');
-  const [assignee, setAssignee] = useState('me');
+  // The draft is only needed on submit. Keep typing independent of the task list.
+  const titleRef = useRef<HTMLInputElement>(null);
+  const [assignee, setDisplayedAssignee] = useState('me');
+  const assigneeRef = useRef(assignee);
   const [filter, setFilter] = useState<TaskFilter>('all');
   const [sortBy, setSortBy] = useState<TaskSort>('status');
   const [showDone, setShowDone] = useState(false);
@@ -213,13 +215,19 @@ export function TasksView({
     undoToastActiveRef.current = true;
   }
 
+  function setAssignee(next: string) {
+    // A starter or menu choice can be submitted before the next render.
+    assigneeRef.current = next;
+    setDisplayedAssignee(next);
+  }
+
   async function addTask(e: FormEvent) {
     e.preventDefault();
-    const clean = title.trim();
+    const clean = titleRef.current?.value.trim();
     if (!clean) return;
     const tempId = `opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const from = Object.keys(s.usage ?? s.agents)[0] ?? 'me';
-    const target = assignee;
+    const target = assigneeRef.current;
     const optimistic: Task = {
       id: tempId,
       to_agent: target,
@@ -232,19 +240,19 @@ export function TasksView({
       title: clean,
     };
     setTasks((prev) => [optimistic, ...prev]);
-    setTitle('');
+    if (titleRef.current) titleRef.current.value = '';
     showToast(target === 'me' ? 'Added to your to-dos.' : `Assigned to ${ag(target).label}.`);
+    const rollback = (error?: string) => {
+      setTasks((prev) => prev.filter((item) => item.id !== tempId));
+      const input = titleRef.current;
+      if (input && !input.value) input.value = clean;
+      showToast(error ?? 'That did not go through.');
+    };
     try {
       const r = await api<{ ok?: boolean }>('/api/task/create', { from, to_agent: target, title: clean });
-      if (apiFailed(r)) {
-        setTasks((prev) => prev.filter((item) => item.id !== tempId));
-        setTitle((cur) => cur || clean);
-        showToast(r.error ?? 'That did not go through.');
-      }
+      if (apiFailed(r)) rollback(r.error);
     } catch {
-      setTasks((prev) => prev.filter((item) => item.id !== tempId));
-      setTitle((cur) => cur || clean);
-      showToast('That did not go through.');
+      rollback();
     }
     reload();
   }
@@ -425,8 +433,7 @@ export function TasksView({
         <input
           aria-label="New task or to-do"
           placeholder="Add a to-do or assign a task…"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
+          ref={titleRef}
         />
         <SelectMenu
           ariaLabel="Assign to"
@@ -450,7 +457,7 @@ export function TasksView({
                 variant="secondary"
                 type="button"
                 onClick={() => {
-                  setTitle(st.text);
+                  if (titleRef.current) titleRef.current.value = st.text;
                   setAssignee(st.assignee);
                 }}
               >
