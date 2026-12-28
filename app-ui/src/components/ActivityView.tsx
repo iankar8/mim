@@ -101,7 +101,9 @@ export function ActivityView({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [query, setQuery] = useState('');
+  const searchText = useRef('');
+  const [, refreshSearch] = useState(0);
+  const query = searchText.current;
   const [openErr, setOpenErr] = useState<string | null>(null);
   const [openDet, setOpenDet] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
@@ -198,13 +200,28 @@ export function ActivityView({
     return true;
   });
 
-  const visibleRaw = needle
-    ? scoped.filter((m) => {
-        const hay =
-          `${m.text}\n${displayParty(m.from, s.handle)}\n${displayParty(m.to, s.handle)}\n${m.from}\n${m.to}\n${m.status_note ?? ''}`.toLowerCase();
-        return hay.includes(needle);
-      })
-    : scoped;
+  function matchesSearch(m: ChatMsg, needle: string) {
+    const hay =
+      `${m.text}\n${displayParty(m.from, s.handle)}\n${displayParty(m.to, s.handle)}\n${m.from}\n${m.to}\n${m.status_note ?? ''}`.toLowerCase();
+    return hay.includes(needle);
+  }
+  const visibleRaw = needle ? scoped.filter((m) => matchesSearch(m, needle)) : scoped;
+  const canRefine = needle !== '' && visibleRaw.length > 0 && !isBindableFilter;
+  const day = canRefine ? new Date().toDateString() : '';
+  const offsets = canRefine ? visibleRaw.map((m) => new Date(m.at).getTimezoneOffset()) : null;
+
+  function setQuery(value: string) {
+    if (value === searchText.current) return;
+    searchText.current = value;
+    // Extending the last rendered query cannot add matches. Keep the native edit
+    // only if every raw match still qualifies, including folded replies and batches.
+    const next = value.trim().toLowerCase();
+    if (
+      offsets && visible.length > 0 && next.startsWith(needle) && day === new Date().toDateString() &&
+      visibleRaw.every((m, i) => matchesSearch(m, next) && new Date(m.at).getTimezoneOffset() === offsets[i])
+    ) return;
+    refreshSearch((n) => n + 1);
+  }
 
   // 0) Group /council batches (batch_label === '/council') + their in_reply_to replies into side-by-side Council Cards.
   const councilPromptsByBatch = new Map<string, ChatMsg[]>();
@@ -631,7 +648,7 @@ export function ActivityView({
               if (e.key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
-                if (query) setQuery('');
+                if (searchText.current) setQuery('');
                 else setSearchOpen(false);
               }
             }}
