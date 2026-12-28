@@ -3897,6 +3897,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         let body = n["body"] as? String ?? ""
         self.earlyNotices[id] = (title, body)
         self.showMicroToast(title: title, body: body, action: nil, noticeId: id)
+        self.write("microtoast \(id)")
       }
     } }
   }
@@ -3936,11 +3937,13 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         let title = n["title"] as? String ?? "MIM"
         let body = n["body"] as? String ?? ""
         let action = n["action"] as? [String: Any]
-        if let shown = self.earlyNotices.removeValue(forKey: id), action == nil, shown == (title, body) { continue }
+        let shown = self.earlyNotices.removeValue(forKey: id)
+        if let shown, action == nil, shown == (title, body) { continue }
         if self.win?.isVisible != true {
           self.showMicroToast(title: title, body: body, action: action, noticeId: id)
         }
-        self.write("microtoast \(id)")
+        // A changed notice can still be shown, but its first delivery was logged.
+        if shown == nil { self.write("microtoast \(id)") }
       }
       if s["notices"] is [[String: Any]] {
         // A late sample must never replace the newer stack, even after
