@@ -9,6 +9,7 @@ import {createServer} from 'node:http';
 import {once} from 'node:events';
 import {setTimeout as wait} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
+import {createHash} from 'node:crypto';
 import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,existsSync,rmSync} from 'node:fs';
 import os from 'node:os';import path from 'node:path';
 const A=await import('../client/aim.mjs');await A.ready;
@@ -79,18 +80,21 @@ async function fixture(t){
   writeFileSync(file('secrets/fixture.json'),JSON.stringify({...local,api_token:'fixture',account_token:'fixture',home:{...local,home_token:'fixture',device}}));
   writeFileSync(file('task-meta.json'),JSON.stringify({job:JOB}));
   // rows: what the relay committed, keyed like relay/worker.js. attempts: every /v2/send for the agent.
-  const rows=new Map(),attempts=[],held=[];
+  const rows=new Map(),attempts=[],held=[],created=[];
   const commit=m=>{for(const c of m.copies){const k=m.id+':'+c.to_home;if(!rows.has(k))rows.set(k,{id:m.id,body:A.open(device,c.envelope,device.sign_pub).body});}};
   const relay=createServer(async(req,res)=>{
     let raw='';for await(const part of req)raw+=part;
     let body={ok:true,homes:[],tasks:[]};
     if(req.url==='/v2/identity/fixture')body={identity_key:identity.pub,homes:[{home_id:'local',cert}]};
     if(req.url==='/v2/inbox')body={messages:[]};
-    if(req.url==='/v2/task/list')body={tasks:[{id:'job',to_agent:'claude',state:'open'}]};
+    if(req.url==='/v2/task/create')created.push({...JSON.parse(raw),state:'open'});
+    if(req.url==='/v2/task/list')body={tasks:[{id:'job',to_agent:'claude',state:'open'},...created]};
     if(req.url==='/v2/send'){const m=JSON.parse(raw);if(m.to_agent==='claude'){
       const fault=f.faults.length?f.faults.shift():f.outage;
       attempts.push({id:m.id,minute:f.minute,fault:fault||'ok'});
       if(fault==='503'){res.statusCode=503;return res.end('{"error":"Service unavailable"}');}
+      // relay/worker.js answers 4xx (fail()) before it stores anything.
+      if(fault==='403'){res.statusCode=403;return res.end('{"error":"Not allowed"}');}
       if(fault==='drop-before')return req.socket.destroy();
       if(fault==='drop-after'){commit(m);return req.socket.destroy();}
       if(fault==='hang'||fault==='commit-hang'){if(fault==='commit-hang')commit(m);held.push({m,res});return;}
@@ -557,3 +561,157 @@ for(const route of ['idle','Run now'])
     assert.equal((await settle(f)).length,2,'the repeat reached the recipient');
     assert.equal(ids(f).size,2,'the repeat has a new id');
   });
+
+// The confirmation write failed and the daemon restarted, so the in-memory marker is gone too. Nothing
+// on disk says the send was confirmed, so it is treated as unconfirmed and resent under the same id:
+// one delivery relies on the relay's dedupe (one row per id and home, kept about 24 h) and the
+// receiver's handled ids (its last 2,000). Once that retry is confirmed, a repeat is a new run.
+for(const [route,retry] of [['idle','idle tick'],['idle','Run now'],['Run now','Run now']])
+  test(`a confirmed ${route} send whose confirmation write failed, then a restart: an unchanged ${retry} reuses the id and is delivered once; a repeat after that is a new run`,async t=>{
+    const f=await fixture(t);
+    f.write('meta-fail-once','confirm');
+    if(route==='idle')await f.tick();
+    else{f.write('idle-s','0');const r=await runNow(f);assert.equal(r.status,200);assert.deepEqual(r.body,OK);}
+    await f.until(()=>!f.read('meta-fail-once'),'confirmation write failed');await wait(200);
+    assert.equal(f.drain().length,1,'the first run arrived');
+    const first=f.attempts[0].id;
+    await f.kill();await f.start();
+    assert.notEqual(f.job().dispatched,true,'nothing on disk says it was confirmed');assert.equal(f.job().send_id,first);
+    if(route==='Run now')assert.equal((await listed(f)).delivery,'unconfirmed','offered again as not confirmed');
+    if(retry==='Run now'){f.write('idle-s','0');const r=await runNow(f);assert.equal(r.status,200);assert.deepEqual(r.body,OK);}
+    else{await f.step();await f.until(dispatched(f),'idle retry after the restart');}
+    assert.equal((await settle(f)).length,1,'the retry was deduplicated: still one message');
+    assert.equal(f.attempts.length,2);assert.equal(ids(f).size,1,'the retry reused the id');
+    // Now the confirmation is on disk: a deliberate repeat is a new run with a fresh id.
+    const r=await runNow(f);
+    assert.equal(r.status,200);assert.deepEqual(r.body,OK);ranNow(f);
+    assert.equal((await settle(f)).length,2,'the deliberate repeat arrived');
+    assert.equal(ids(f).size,2,'with its own id');assert.notEqual(f.attempts.at(-1).id,first);
+  });
+
+// Renames. Tasks renames through /api/task/rename (task-titles.json), and the list shows that title.
+// A send uses it too, unless an earlier send may already have been accepted: that send is retried
+// under its id with the title it had, so the receiver never gets the task twice, and the list says
+// which title it still goes out as. A send that was never made, was confirmed or was refused outright
+// (4xx) uses the new title.
+const metaOf=(f,id)=>JSON.parse(f.read('task-meta.json')||'{}')[id];
+// task/create's own result for a title-only idle task (no text).
+const titleOnly=f=>{f.write('task-meta.json',JSON.stringify({job:{...JOB,text:'',from:'claude',created_at:Date.now()}}));f.write('task-titles.json',JSON.stringify({job:'Idle job'}));};
+const rename=async(f,title,id='job')=>{const r=await f.call('task/rename',{id,title});assert.equal(r.status,200);};
+const contentId=(title,text)=>'it_'+createHash('sha256').update(JSON.stringify(['job','claude',title,text])).digest('hex').slice(0,32);
+const sendBy={
+  async 'idle tick'(f){for(let i=0;i<4&&!f.job()?.dispatched;i++)await f.step();assert.equal(f.job().dispatched,true,'the idle queue sent it');},
+  async 'Run now'(f){f.write('idle-s','0');const r=await runNow(f);assert.equal(r.status,200);assert.deepEqual(r.body,OK);},
+};
+
+for(const route of ['idle tick','Run now'])
+  test(`a title-only idle task renamed before it is sent goes out under the new title (${route})`,async t=>{
+    const f=await fixture(t);
+    f.write('task-meta.json','{}');
+    if(route==='Run now')f.write('idle-s','0');
+    const c=await f.call('task/create',{to_agent:'claude',defer:'idle',title:'Idle job'});
+    assert.equal(c.status,200);const id=c.body.id;
+    await rename(f,'Updated title',id);
+    const row=(await f.api('task/list',{})).tasks.find(x=>x.id===id);
+    assert.equal(row.title,'Updated title');assert.equal(row.sends_as,undefined,'nothing was sent yet');
+    if(route==='Run now'){const r=await f.call('task/run-now',{id});assert.equal(r.status,200);}
+    else{for(let i=0;i<4&&!metaOf(f,id)?.dispatched;i++)await f.step();assert.equal(metaOf(f,id).dispatched,true);}
+    const got=await settle(f);
+    assert.equal(got.length,1,'one message');
+    // Run now falls back to the title as the text; the idle queue sends a title-only task with empty text.
+    assert.deepEqual(got[0].body.task,{id,title:'Updated title',text:route==='Run now'?'Updated title':''});
+    assert.equal(f.attempts.length,1);
+  });
+
+for(const route of ['idle tick','Run now'])
+  test(`renaming a task that has its own text changes only the title (${route})`,async t=>{
+    const f=await fixture(t);
+    f.write('task-titles.json',JSON.stringify({job:'Idle job'}));
+    await rename(f,'Updated title');
+    await sendBy[route](f);
+    const got=await settle(f);
+    assert.equal(got.length,1);assert.deepEqual(got[0].body.task,{id:'job',title:'Updated title',text:'local fixture'});
+  });
+
+for(const route of ['idle tick','Run now'])
+  test(`a title-only task that was not renamed is sent exactly as before (${route})`,async t=>{
+    const f=await fixture(t);
+    titleOnly(f);
+    assert.equal((await listed(f)).sends_as,undefined);
+    await sendBy[route](f);
+    const got=await settle(f),text=route==='Run now'?'Idle job':'';
+    assert.equal(got.length,1);assert.deepEqual(got[0].body.task,{id:'job',title:'Idle job',text});
+    assert.equal(got[0].id,contentId('Idle job',text),'the same content id as before this change');
+  });
+
+for(const fault of ['drop-after','503','crash'])
+  for(const retry of ['idle tick','Run now'])
+    test(`a rename after a send that may have been accepted (${fault}) keeps that send's title and id; the new title goes out on the next run (${retry})`,async t=>{
+      const f=await fixture(t);
+      titleOnly(f);
+      if(fault==='crash'){
+        f.faults.push('commit-hang');await f.tick();await f.until(()=>f.held()===1,'send in flight');
+        await f.kill('SIGKILL');await f.start();
+      }else{f.faults.push(fault);await f.step();}
+      assert.equal(f.attempts.length,1);assert.notEqual(f.job().dispatched,true,'not confirmed');
+      const first=f.attempts[0].id;
+      await rename(f,'Updated title');
+      const row=await listed(f);
+      await sendBy[retry](f);
+      let got=await settle(f);
+      assert.equal(got.length,1,'one message, not one per title');assert.equal(got[0].body.task.title,'Idle job');
+      assert.ok(f.attempts.every(a=>a.id===first),'every attempt used the first id');
+      const after=await listed(f);
+      const r=await runNow(f);
+      assert.equal(r.status,200);ranNow(f);
+      got=await settle(f);
+      assert.equal(got.length,2,'a deliberate run after the confirmation');
+      assert.deepEqual(got[1].body.task,{id:'job',title:'Updated title',text:'Updated title'});assert.equal(ids(f).size,2);
+      // Checked after the deliveries, so on the old code this fails on the new title above.
+      assert.equal(row.title,'Updated title');assert.equal(row.sends_as,'Idle job','Tasks says the retry keeps the sent title');
+      assert.equal(after.sends_as,undefined,'confirmed: the rename applies to the next run');
+    });
+
+for(const retry of ['idle tick','Run now'])
+  test(`a rename after a send the relay refused outright (403) sends the new title under a new id (${retry})`,async t=>{
+    const f=await fixture(t);
+    titleOnly(f);
+    f.faults.push('403');await f.step();
+    assert.equal(f.attempts.length,1);
+    const first=f.attempts[0].id,refused=f.job().send_refused;
+    await rename(f,'Updated title');
+    const row=await listed(f);
+    await sendBy[retry](f);
+    const got=await settle(f);
+    assert.equal(got.length,1);assert.equal(got[0].body.task.title,'Updated title');
+    assert.notEqual(got[0].id,first,'new content, new id');
+    assert.equal(refused,true,'recorded as refused outright');assert.equal(row.sends_as,undefined,'nothing can have been accepted');
+  });
+
+test('a 403 on a retry does not hide an earlier send that may have been accepted',async t=>{
+  const f=await fixture(t);
+  titleOnly(f);
+  f.faults.push('drop-after','403');
+  await f.step();await f.step();
+  assert.equal(f.attempts.length,2);assert.equal(ids(f).size,1);assert.notEqual(f.job().send_refused,true);
+  await rename(f,'Updated title');
+  const row=await listed(f);
+  await sendBy['idle tick'](f);
+  const got=await settle(f);
+  assert.equal(got.length,1,'one message');assert.equal(got[0].body.task.title,'Idle job');assert.equal(ids(f).size,1);
+  assert.equal(row.sends_as,'Idle job');
+});
+
+test('renamed before and after a lost send: the retry keeps the title that was sent',async t=>{
+  const f=await fixture(t);
+  titleOnly(f);
+  await rename(f,'Second title');
+  f.faults.push('drop-after');await f.step();
+  assert.equal(f.delivered()[0].body.task.title,'Second title');
+  await rename(f,'Third title');
+  const row=await listed(f);
+  await sendBy['Run now'](f);
+  const got=await settle(f);
+  assert.equal(got.length,1);assert.equal(got[0].body.task.title,'Second title');assert.equal(ids(f).size,1);
+  assert.equal(row.sends_as,'Second title');
+});

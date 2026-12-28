@@ -86,15 +86,27 @@ const runNowSending=new Set();
 // would drop it as a duplicate and a deliberate repeat would silently not run.
 const confirmedSends=new Map();
 const sendConfirmed=(id,m)=>!!m?.send_id&&(m.send_id===m.confirmed_send_id||m.send_id===confirmedSends.get(id));
+// A send that may have been accepted: attempted, not confirmed, and not refused outright. send_refused
+// means every attempt under the current id got a 4xx, which the relay returns before it stores anything.
+// A 5xx, a lost reply or a crash leaves the outcome unknown.
+const sendUnsettled=(id,m)=>!!m?.send_id&&!m.dispatched&&!sendConfirmed(id,m)&&!m.send_refused;
+const refusedOutright=e=>e?.status>=400&&e?.status<500;
+// The title a send uses: a rename (task-titles.json) over task-meta, as in the task list. While an
+// earlier send may have been accepted, that send is retried as it was, under its id, so the receiver
+// never gets the task twice; the rename applies to the next run. Each attempt stores its title in
+// task-meta, so task-meta's title is the one last sent.
+const sendTitle=(id,m)=>(sendUnsettled(id,m)?null:load('task-titles.json',{})[id])||m?.title||null;
 // Task list fields from task-meta. A Run now that was never confirmed (it failed, or a crash cut it
 // off) is offered again with its error. defer:'idle' is the field the Tasks view shows Run now for;
 // the idle queue itself only sends entries whose stored defer is still 'idle'. delivery:'unconfirmed'
 // marks a send that was not confirmed and that nothing retries automatically (a failed Run now, or
 // the idle queue after its last attempt), so Tasks does not promise an idle run for it.
-const taskListState=(id,m)=>{
-  if(m?.defer==='idle')return {defer:'idle',...(m.send_failed?{idle_send:'failed',delivery:'unconfirmed'}:{})};
-  if(m?.manual&&!m.dispatched&&!sendConfirmed(id,m)&&!runNowSending.has(id))return {defer:'idle',delivery:'unconfirmed',...(m.manual_failed?{idle_send:'failed',last_error:m.last_error}:{})};
-  return m?.defer?{defer:m.defer}:{};
+const taskListState=(id,m,title)=>{
+  // sends_as: renamed while an earlier send may have been accepted, so it still goes out as sends_as.
+  const as=title&&m?.title&&title!==m.title&&sendUnsettled(id,m)?{sends_as:m.title}:{};
+  if(m?.defer==='idle')return {defer:'idle',...(m.send_failed?{idle_send:'failed',delivery:'unconfirmed'}:{}),...as};
+  if(m?.manual&&!m.dispatched&&!sendConfirmed(id,m)&&!runNowSending.has(id))return {defer:'idle',delivery:'unconfirmed',...(m.manual_failed?{idle_send:'failed',last_error:m.last_error}:{}),...as};
+  return m?.defer?{defer:m.defer,...as}:as;
 };
 const IDLE_SEND_MAX_ATTEMPTS=+(process.env.AIM_IDLE_SEND_MAX||5),IDLE_SEND_BACKOFF_MS=60e3,IDLE_SEND_BACKOFF_CAP_MS=8*60e3;
 // The relay keeps one row per message id and home (INSERT OR IGNORE), and the receiving home
@@ -1488,7 +1500,7 @@ function serve(){http.createServer(async(req,res)=>{
         // Idle ticks skip a task in runNowSending, so it is not sent twice meanwhile.
         const prev=loadTaskMeta(DIR)[id]||{};
         let toAgent=prev.to_agent||null;
-        let taskTitle=prev.title||null;
+        let taskTitle=sendTitle(id,prev);
         if(!toAgent||!taskTitle){
           try{
             const list=await home.api('/v2/task/list');
@@ -1512,12 +1524,12 @@ function serve(){http.createServer(async(req,res)=>{
             // is only ever used for a task's first send. An id the relay already confirmed is never
             // resent: that would be dropped as a duplicate, so a deliberate repeat would not run.
             const key=idleSendId(id,{to_agent:toAgent,title:taskTitle,text:taskText});
-            const unconfirmed=prev.send_id&&!prev.dispatched&&!sendConfirmed(id,prev)&&(prev.send_key===key||prev.send_id===idleSendId(id,prev));
+            const unconfirmed=prev.send_id&&!prev.dispatched&&!sendConfirmed(id,prev)&&(prev.send_key===key||prev.send_id===idleSendId(id,{...prev,title:sendTitle(id,prev)}));
             sendId=unconfirmed?prev.send_id:prev.dispatched||prev.dispatched_at||prev.send_id?'m_'+randomBytes(16).toString('hex'):key;
             // One atomic write (task-meta is replaced by rename): out of the idle queue, not confirmed
             // yet, and this attempt's id. If it fails the task keeps its previous state (a confirmed
             // task stays confirmed with its old id), nothing is sent, and the next click picks again.
-            try{setTaskMeta(DIR,id,{defer:undefined,manual:true,dispatched:false,sending:true,send_id:sendId,send_key:key,last_attempt_at:Date.now()});}
+            try{setTaskMeta(DIR,id,{defer:undefined,manual:true,dispatched:false,sending:true,send_id:sendId,send_key:key,send_refused:undefined,title:taskTitle,last_attempt_at:Date.now()});}
             catch(e){
               const error=String(e?.message||e).slice(0,120);
               log({task_id:id,outcome:'task_run_now_failed',to:toAgent,error,stage:'save'});
@@ -1529,7 +1541,9 @@ function serve(){http.createServer(async(req,res)=>{
               // the error. The idle queue does not resend it; the user asked for this send. The relay
               // may have stored it before the reply was lost, so this does not claim it was not sent.
               const error=String(e?.message||e).slice(0,120);
-              try{setTaskMeta(DIR,id,{sending:false,manual_failed:true,last_error:error});}catch{}
+              // Refused outright only if this id's earlier attempts were too (a crash's start write cleared it).
+              const refused=refusedOutright(e)&&(sendId!==prev.send_id||!!prev.send_refused);
+              try{setTaskMeta(DIR,id,{sending:false,manual_failed:true,last_error:error,...(refused?{send_refused:true}:{})});}catch{}
               log({task_id:id,outcome:'task_run_now_failed',to:toAgent,error,...(unconfirmed?{resent:true}:{})});
               refreshTasks();
               return send(e?.status||502,{error:`Delivery not confirmed: ${error}. It may have been delivered. It will not be retried automatically. Use Run now to try again.`});
@@ -1545,7 +1559,7 @@ function serve(){http.createServer(async(req,res)=>{
         return send(200,{ok:true,id,to_agent:toAgent});
         }finally{runNowSending.delete(id);}
       }
-      if(op==='list'){const r=await home.api('/v2/task/list');const meta=loadTaskMeta(DIR);return send(200,{tasks:mapWithTitles(r.tasks,(t,title)=>({...t,title,...taskListState(t.id,meta[t.id])}))});}}
+      if(op==='list'){const r=await home.api('/v2/task/list');const meta=loadTaskMeta(DIR);return send(200,{tasks:mapWithTitles(r.tasks,(t,title)=>({...t,title,...taskListState(t.id,meta[t.id],title)}))});}}
     catch(e){return send(e.status||502,{error:String(e.message).slice(0,160)});}
     return send(404,{error:'unknown task call'});}
   // "Message Ian": one built-in support thread, text only. Diagnostics are attached only when the user ticks the box.
@@ -1907,13 +1921,14 @@ async function proactiveTick(){
           // in-progress mark, so only one tick sees the job pending, fresh and still idle on power.
           const job=loadTaskMeta(DIR)[taskId];
           if(!idleSendTask&&!runNowSending.has(taskId)&&r&&ready(r)&&eligible()&&verified()&&job?.defer==='idle'&&!job.dispatched&&job.to_agent===target&&idleSendDue(taskId,job,Date.now())){
-            const title=String(job.title||'').slice(0,200),text=String(job.text||'').slice(0,6000);
+            // A rename applies unless an earlier send may have been accepted (see sendTitle).
+            const title=String(sendTitle(taskId,job)||'').slice(0,200),text=String(job.text||'').slice(0,6000);
             // Edited since the last attempt: new content, new id, fresh attempt count. The old
             // body was either refused (never accepted) or its fate is unknown; in that case the
             // agent may get both versions of the same task id, never the old one twice.
-            const sendId=idleSendId(taskId,job),changed=!!job.send_id&&job.send_id!==sendId,attempts=(changed?0:job.attempts||0)+1;
+            const sendId=idleSendId(taskId,{...job,title}),changed=!!job.send_id&&job.send_id!==sendId,attempts=(changed?0:job.attempts||0)+1;
             // Mark the attempt before sending. If this write throws, the catch below skips the send.
-            setTaskMeta(DIR,taskId,{sending:true,send_id:sendId,attempts,last_attempt_at:Date.now()});
+            setTaskMeta(DIR,taskId,{sending:true,send_id:sendId,send_refused:undefined,title,attempts,last_attempt_at:Date.now()});
             idleSendTask=taskId;
             const from=job.from&&adapters[job.from]?job.from:Object.keys(adapters)[0];
             let err=null;
@@ -1927,7 +1942,8 @@ async function proactiveTick(){
             }else{
               // Stays queued for a later tick (see idleSendDue). After the last attempt, stop and say so.
               const stop=attempts>=IDLE_SEND_MAX_ATTEMPTS,error=String(err?.message||err).slice(0,120);
-              try{if(loadTaskMeta(DIR)[taskId])setTaskMeta(DIR,taskId,{sending:false,last_error:error,...(stop?{send_failed:true}:{})});}catch{}
+              const refused=refusedOutright(err)&&(sendId!==job.send_id||!!job.send_refused);
+              try{if(loadTaskMeta(DIR)[taskId])setTaskMeta(DIR,taskId,{sending:false,last_error:error,...(stop?{send_failed:true}:{}),...(refused?{send_refused:true}:{})});}catch{}
               log({outcome:stop?'idle_task_send_stopped':'idle_task_send_failed',task_id:taskId,to:target,attempts,error});
               if(stop)notice('idle_send_'+taskId,'Idle task not sent',`"${title}" for ${agentLabel(target)} could not be delivered after ${attempts} tries. Use Run now in Tasks to send it.`);
             }
