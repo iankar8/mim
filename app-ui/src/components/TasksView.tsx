@@ -14,6 +14,7 @@ export interface TasksViewProps {
   tasks: Task[];
   setTasks: Dispatch<SetStateAction<Task[]>>;
   reload: () => void;
+  beginRun: (id: string) => ((sent: boolean) => void) | undefined;
   showToast: (text: string, action?: ToastAction) => void;
   onPendingDelete?: (id: string, pending: boolean) => void;
 }
@@ -26,6 +27,7 @@ export function TasksView({
   tasks,
   setTasks,
   reload,
+  beginRun,
   showToast,
   onPendingDelete,
 }: TasksViewProps): ReactElement {
@@ -113,6 +115,9 @@ export function TasksView({
 
   async function runTaskNow(t: Task) {
     if (runningNowId || t.id.startsWith('opt-')) return;
+    const finish = beginRun(t.id);
+    if (!finish) return;
+    let sent = false;
     setRunningNowId(t.id);
     setTasks((prev) => prev.map((item) => (item.id === t.id ? { ...item, defer: undefined } : item)));
     try {
@@ -121,14 +126,17 @@ export function TasksView({
         setTasks((prev) => prev.map((item) => (item.id === t.id ? { ...item, defer: t.defer } : item)));
         showToast(r.error ?? 'Could not run task now.');
       } else {
+        sent = true;
         playSound('tap');
         const target = r.to_agent || t.to_agent;
         showToast(target && target !== 'me' ? `Sent to ${ag(target).label} now.` : 'Moved out of idle queue.');
       }
     } catch {
+      if (sent) return;
       setTasks((prev) => prev.map((item) => (item.id === t.id ? { ...item, defer: t.defer } : item)));
       showToast('Could not run task now.');
     } finally {
+      finish(sent);
       setRunningNowId(null);
       reload();
     }
