@@ -635,20 +635,41 @@ async function ackBatch(ids){
   const batch={confirmed:false};
   // A failed POST leaves no in-flight ACK for the next GET to observe.
   // Only a fresh retry of those same 100 completed IDs can unlock a read.
-  if(retryFullPage&&matchesAckPage(ids)){
+  const retry=retryFullPage&&matchesAckPage(ids);
+  if(retry){
     retryFullPage=false;
     ackRead={repeated:true,batches:new Map(ids.map(id=>[id,batch]))};
   }
   for(const id of ids)acking.set(id,batch);
   try{await home.ack(ids);batch.confirmed=true;}
-  catch{if(matchesAckPage(ids))retryFullPage=true;} // Leave retries to the next fresh poll.
+  catch(error){
+    if(matchesAckPage(ids)){
+      retryFullPage=true;
+      // Only a transport failure can trigger a probe, never an HTTP rejection,
+      // malformed success body or the failure of the retry itself.
+      batch.interrupted=!retry&&!!error.code;
+    }
+  }
   finally{for(const id of ids)acking.delete(id);}
-  if(batch.confirmed)resumeAckPage();
+  if(batch.confirmed||batch.interrupted)resumeAckPage();
 }
-// Home.api tolerates malformed success bodies. A read waiting for an ACK
-// must only advance on the relay's explicit confirmation.
+const LOOKUP_UNAVAILABLE='Sender directory unavailable';
 class DaemonHome extends Home{
+  async inbox(){
+    // Home.inbox reports both a failed lookup and a rejected envelope as
+    // rejections. Tag lookup failures on this read only, including a normal
+    // wake that supersedes a recovery read. Never change concurrent sends.
+    const reader=Object.create(this);
+    reader.api=async(path,...args)=>{
+      if(!path.startsWith('/v2/identity/'))return this.api(path,...args);
+      const sender=await this.api(path,...args).catch(()=>null);
+      if(!sender?.identity_key||!Array.isArray(sender.homes))throw new Error(LOOKUP_UNAVAILABLE);
+      return sender;
+    };
+    return super.inbox.call(reader);
+  }
   async ack(ids){
+    // Home.api tolerates malformed success bodies. Require explicit confirmation.
     const result=await super.ack(ids);
     if(result?.ok!==true)throw new Error('Relay did not confirm inbox ACK');
     return result;
@@ -684,9 +705,19 @@ function observeAckPage(messages,rejected){
 }
 function resumeAckPage(){
   if(polling||status.last_error||!ackRead?.repeated)return;
-  if(![...ackRead.batches.values()].some(batch=>batch.confirmed))return;
-  ackRead.followUp=true;
-  void poll({recovery:true});
+  const read=ackRead, batches=[...read.batches.values()];
+  if(batches.some(batch=>batch.confirmed)){
+    read.followUp=true;
+    void poll({recovery:true});
+  }else if(batches.some(batch=>batch.interrupted)){
+    // The wake saw a full page while its ACK was in flight. After a dropped
+    // connection, read once to learn what the relay still has. A newer read
+    // or reconnect supersedes this one. Never replay the POST blindly.
+    read.repeated=false;
+    setTimeout(()=>{
+      if(ackRead===read&&status.connected&&!status.last_error)void poll({recovery:true});
+    },250).unref();
+  }
 }
 function daemonFetch(url,options){
   if(url===RELAY+'/v2/inbox'&&options.method==='GET')beginAckRead();
@@ -706,14 +737,12 @@ async function dispatchInboxMessage(m){
   try{await process_(m);}finally{dispatching.delete(m.id);}
 }
 async function poll({recovery=false}={}){if(polling)return;polling=true;try{const {messages=[],rejected=[],cert_warning=null,delivery_alerts=[]}=await Promise.race([home.inbox(),new Promise((_,no)=>setTimeout(()=>no(new Error("relay inbox timeout 30s")),30000))]);persistHome();status.last_poll=Date.now();status.last_error=null;
-  // The directory can still be offline when the inbox comes back. Home.inbox
-  // reports those failures as rejections. Leave them for a normal read:
-  // acknowledging an unverified row would erase it on the relay.
-  if(recovery&&rejected.length){
-    status.last_error='Some messages could not be verified during reconnect. Retrying on the next poll.';
-    log({outcome:'reconnect_verification_deferred',count:rejected.length});
+  // A failed directory lookup is never proof that a message should be dropped.
+  const confirmed=recovery?[]:rejected.filter(r=>r.error!==LOOKUP_UNAVAILABLE);
+  if(rejected.length>confirmed.length){
+    status.last_error='Some messages could not be verified. Retrying on the next poll.';
+    log({outcome:recovery?'reconnect_verification_deferred':'sender_lookup_deferred',count:rejected.length-confirmed.length});
   }
-  const confirmed=recovery?[]:rejected;
   for(const r of confirmed){
     log({id:r.id,outcome:'rejected',error:r.error});
     const errStr=String(r.error||'');
