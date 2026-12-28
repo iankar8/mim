@@ -7,11 +7,12 @@ import * as crypto from '../relay/crypto.mjs';
 const source = html.slice(html.indexOf('async function pollInbox()'), html.indexOf('async function sendEncrypted('));
 const persistence = html.slice(html.indexOf('function loadState()'), html.indexOf('function toast('));
 const webHome = html.slice(html.indexOf('async function ensureWebHome()'), html.indexOf('function cloudPromptFor('));
+const cloudWriters = html.slice(html.indexOf('async function connectCloud('), html.indexOf('async function startVmConnect('));
 const writers = html.slice(html.indexOf('async function sendEncrypted('), html.indexOf('function renderFeed()'));
 const taskForm = html.slice(html.indexOf("$('taskForm').onsubmit"), html.indexOf("$('pairForm').onsubmit"));
 const taskView = html.slice(html.indexOf('function renderTasks()'), html.indexOf('function renderAll()'));
 const signOut = html.slice(html.indexOf("$('btnLogout').onclick"), html.indexOf("$('customForm').onsubmit"));
-const makePage = new Function('localStorage', 'document', 'C', 'api', 'render', 'Date', 'toast', `
+const makePage = new Function('localStorage', 'document', 'C', 'api', 'render', 'Date', 'toast', 'navigator', 'AbortSignal', `
   const currentView = 'activity';
   const STORAGE_KEY = 'aim_web_account_v1';
   let savedState;
@@ -30,12 +31,14 @@ const makePage = new Function('localStorage', 'document', 'C', 'api', 'render', 
   const window = {addEventListener(name, fn) { this[name] = fn; }};
   let relayTasks = [], activePanel, vmTimer;
   const renderAll = () => {}, confirm = () => true, clearInterval = () => {};
+  const renderConnectPanel = () => {}, refreshHomes = async () => navigator.refresh?.();
+  ${cloudWriters}
   ${taskView}
   ${signOut}
   ${taskForm}
   return { session: state, poll: pollInbox, replace(next) { state = next; },
     fields, submit: () => fields.taskForm.onsubmit({preventDefault() {}}),
-    renderTasks, logout: fields.btnLogout.onclick,
+    renderTasks, logout: fields.btnLogout.onclick, connectCloud, revokeCloud,
     storageChanged: () => window.storage?.({key: STORAGE_KEY, newValue: localStorage.value}),
     send: (target = 'agent') => sendEncrypted(target, 'Outgoing'), task: () => createSharedTask('To do', 'agent') };
 `);
@@ -83,18 +86,26 @@ function page(session = account()) {
     open(...args) { log.opened++; return crypto.open(...args); },
     seal: crypto.seal, certify: crypto.certify,
   };
-  const api = async (path, body, token) => {
+  const api = async (path, body, token, signal) => {
     log.paths.push([path, token]);
     if (path === '/v2/identity/fixture') return relay.roster();
     if (path === '/v2/inbox') return relay.inbox();
     if (path === '/v2/ack') { events.push('ack ' + token); log.acks.push(body.ids); return relay.ack(); }
     if (path === '/v2/send') return relay.send?.(body) ?? {};
     if (path === '/v2/task/create') return relay.create?.(body) ?? {};
+    if (path === '/v2/cloud/create') return relay.provision?.(body) ?? {
+      home_id: 'new', box_key: author.box_pub, sign_key: author.sign_pub, setup_id: 'setup', code: 'code',
+    };
+    if (path === '/v2/cloud/activate') return relay.activate?.(body) ?? {home_id: 'new'};
+    if (path === '/v2/cloud/list') return relay.list?.(signal) ?? {cloud_agents: []};
+    if (path === '/v2/cloud/revoke') return relay.revoke?.(body) ?? {};
     if (path === '/v2/home/cert') return relay.renew?.() ?? {};
     throw Error('Unexpected request');
   };
-  const tab = () => makePage(storage, doc, C, api, render, {now: () => relay.now * 1000}, msg => notices.push(msg));
-  return {...tab(), tab, storage, relay, doc, log, events, notices};
+  const browser = {};
+  const tab = () => makePage(storage, doc, C, api, render, {now: () => relay.now * 1000}, msg => notices.push(msg),
+    browser, {timeout: ms => browser.timeout?.(ms) ?? AbortSignal.timeout(ms)});
+  return {...tab(), tab, storage, relay, doc, log, events, notices, browser};
 }
 
 test('hidden and signed-out pages stay idle; empty polls keep relay order without opening or checking messages', async () => {
@@ -563,8 +574,8 @@ test('a disputed batch stays pending even when its overlapping read has already 
   }
 });
 
-function writerPage() {
-  const seed = {...account(), cloud: {agent: {}, other: {}}, messages: [], taskMeta: {}};
+function writerPage(extra = {}) {
+  const seed = {...account(), cloud: {agent: {}, other: {}}, messages: [], taskMeta: {}, ...extra};
   seed.webHome.cert = {payload: {expires_at: start + 86400}};
   return page(seed);
 }
@@ -573,6 +584,465 @@ function pause(p, step) {
   const started = Promise.withResolvers(), reply = Promise.withResolvers();
   p.relay[step] = () => { started.resolve(); return reply.promise; };
   return {started: started.promise, resume: (value = {}) => reply.resolve(value)};
+}
+
+test('a sibling disconnect and accepted task both survive in either completion order', async () => {
+  for (const first of ['disconnect', 'task']) {
+    const p = writerPage(), sibling = p.tab(), incoming = p.tab();
+    const create = pause(p, 'create'), revoke = pause(p, 'revoke');
+    p.fields.taskTitle.value = 'Original';
+    p.fields.taskAssignee.value = 'me';
+    const task = p.submit(), disconnect = sibling.revokeCloud('other');
+    await Promise.all([create.started, revoke.started]);
+    p.relay.inbox = () => ({messages: [item, message('t2', {task: {id: 'other', title: 'Incoming'}})]});
+    await incoming.poll();
+    if (first === 'disconnect') {
+      revoke.resume(); await disconnect;
+      create.resume(); await task;
+    } else {
+      create.resume(); await task;
+      revoke.resume(); await disconnect;
+    }
+    const saved = p.tab().session;
+    assert.equal(saved.taskMeta.t_fixture1?.title, 'Original');
+    assert.equal(saved.taskMeta.other.title, 'Incoming');
+    assert.deepEqual(saved.messages.map(m => m.id), ['m1']);
+    assert.deepEqual(saved.cloud, {agent: {}});
+    assert.deepEqual(p.log.acks, [['m1', 't2']]);
+    assert.equal(p.log.paths.filter(([path]) => path === '/v2/task/create').length, 1);
+    assert.equal(p.log.paths.filter(([path]) => path === '/v2/send').length, 1);
+  }
+});
+
+test('quota retry keeps its accepted ID through both disconnect and connect, and uses the verified directory', async () => {
+  const p = writerPage(), sibling = p.tab(), create = pause(p, 'create');
+  p.fields.taskTitle.value = 'Original';
+  const task = p.submit();
+  await create.started;
+  await sibling.revokeCloud('other');
+  p.storage.fail = true;
+  create.resume();
+  await task;
+  assert.equal(p.fields.taskTitle.value, 'Original');
+  assert.equal(p.fields.btnAddTask.textContent, 'Retry title');
+  assert.deepEqual(p.tab().session.taskMeta, {});
+  p.storage.fail = false;
+  await sibling.connectCloud('newagent');
+  p.storageChanged();
+  p.relay.roster = () => ({homes: [homes[0], {home_id: 'new', cert: {}}]});
+  const sends = [];
+  p.relay.send = body => { sends.push(body); };
+  await p.submit();
+  assert.equal(p.log.paths.filter(([path]) => path === '/v2/task/create').length, 1);
+  assert.equal(sends.length, 1);
+  assert.deepEqual(sends[0].copies.map(c => c.to_home), ['one']);
+  const body = crypto.open(author, sends[0].copies[0].envelope, device.sign_pub).body;
+  assert.deepEqual(body.task, {id: 't_fixture1', title: 'Original', to_agent: 'agent'});
+  const saved = p.tab().session;
+  assert.equal(saved.taskMeta.t_fixture1.title, 'Original');
+  assert.equal(saved.cloud.newagent.home_id, 'new');
+  assert.equal(saved.cloud.other, undefined);
+});
+
+test('late link activation merges other bindings and accepted titles, but never replaces a newer link', async () => {
+  for (const conflict of [false, true]) {
+    const p = writerPage(), sibling = p.tab(), gate = pause(p, 'activate');
+    const linking = p.connectCloud('newagent');
+    await gate.started;
+    await sibling.task();
+    await sibling.revokeCloud('other');
+    if (conflict) {
+      const newer = JSON.parse(p.storage.value);
+      newer.cloud.newagent = {home_id: 'replacement'};
+      p.storage.value = JSON.stringify(newer);
+    }
+    gate.resume({home_id: 'original'});
+    if (conflict) await assert.rejects(linking, /reload/i);
+    else await linking;
+    const saved = p.tab().session;
+    assert.equal(saved.taskMeta.t_fixture1?.title, 'To do');
+    assert.equal(saved.cloud.other, undefined);
+    assert.equal(saved.cloud.newagent.home_id, conflict ? 'replacement' : 'original');
+  }
+});
+
+async function competingActivation(p, agent = 'other', response = {}, change = () => {}) {
+  const gate = pause(p, 'activate');
+  const pending = p.connectCloud(agent, p.session.cloud[agent]);
+  await gate.started;
+  const saved = JSON.parse(p.storage.value);
+  saved.cloud[agent] = {agent, home_id: 'sibling'};
+  saved.taskMeta.other = {title: 'Sibling title'};
+  change(saved);
+  p.storage.value = JSON.stringify(saved);
+  gate.resume({ok: true, agent, home_id: 'new', mcp_url: 'https://fixture.invalid/mcp',
+    rest_url: 'https://fixture.invalid/rest', ...response});
+  return {pending, saved};
+}
+
+test('a late create or rotation can retain its live link with one owner lookup on conflict', async () => {
+  for (const agent of ['newagent', 'other']) {
+    const p = writerPage({account_token: 'owner'});
+    p.relay.list = () => ({cloud_agents: [{agent: 'unrelated', home_id: 'elsewhere'}, {agent, home_id: 'new'}]});
+    const {pending} = await competingActivation(p, agent);
+    await pending;
+    const saved = p.tab().session;
+    assert.equal(saved.cloud[agent].home_id, 'new');
+    assert.equal(saved.cloud[agent].mcp_url, 'https://fixture.invalid/mcp');
+    assert.equal(saved.taskMeta.other.title, 'Sibling title');
+    assert.equal(p.log.saves, 1);
+    assert.deepEqual(p.log.paths, ['create', 'activate', 'list'].map(name => ['/v2/cloud/' + name, 'owner']));
+  }
+});
+
+test('a conflicting activation cannot replace a live, ambiguous or unverified link', async () => {
+  const own = {agent: 'other', home_id: 'new'}, sibling = {...own, home_id: 'sibling'};
+  for (const rows of [[], [sibling], [own, sibling], [own, own], [own, null], [own, {}],
+    [own, {agent: 'different', home_id: 'new'}], [own, {agent: 'different', home_id: 'sibling'}], 'bad', null]) {
+    const p = writerPage({account_token: 'owner'});
+    p.relay.list = () => { if (!rows) throw Error('Offline'); return {cloud_agents: rows}; };
+    const {pending, saved} = await competingActivation(p);
+    await assert.rejects(pending, /reload/i);
+    assert.deepEqual(p.tab().session, saved);
+    assert.equal(p.log.paths.filter(([path]) => path === '/v2/cloud/list').length, 1);
+    assert.equal(p.log.saves, 0);
+  }
+});
+
+test('an invalid activation, changed account or missing binding cannot initiate recovery', async () => {
+  for (const [response, change] of [[{ok: false}], [{home_id: 'different'}], [{agent: 'different'}],
+    [{mcp_url: null}], [{rest_url: ''}],
+    [{}, s => delete s.cloud.other], [{}, s => { s.account_token = 'another'; }],
+    [{}, s => { s.webHome.home_id = 'moved'; }]]) {
+    const p = writerPage({account_token: 'owner'});
+    const {pending, saved} = await competingActivation(p, 'other', response, change);
+    await assert.rejects(pending, /reload/i);
+    assert.deepEqual(p.tab().session, saved);
+    assert.equal(p.log.paths.length, 2);
+    assert.equal(p.log.saves, 0);
+  }
+});
+
+test('the conflict lookup rechecks the exact binding, identity and timeout before saving', async () => {
+  for (const change of ['history', 'binding', 'token', 'home', 'logout', 'timeout', 'quota']) {
+    const p = writerPage({account_token: 'owner'}), controller = new AbortController();
+    p.browser.timeout = ms => { assert.ok(ms > 0 && ms <= 5000); return controller.signal; };
+    const gate = pause(p, 'list');
+    const {pending, saved} = await competingActivation(p);
+    await Promise.race([gate.started, pending]);
+    saved.messages.push({id: 'sibling-message'});
+    if (change === 'binding') saved.cloud.other.created_at = 123;
+    if (change === 'token') saved.account_token = 'another';
+    if (change === 'home') saved.webHome.home_token = 'changed';
+    if (change === 'timeout') controller.abort();
+    if (change === 'quota') p.storage.fail = true;
+    p.storage.value = change === 'logout' ? null : JSON.stringify(saved);
+    const before = p.storage.value;
+    gate.resume({cloud_agents: [{agent: 'other', home_id: 'new'}]});
+    if (change === 'history') {
+      await pending;
+      assert.equal(p.tab().session.cloud.other.home_id, 'new');
+      assert.deepEqual(p.tab().session.messages, saved.messages);
+    } else {
+      await assert.rejects(pending, change === 'quota' ? /quota/i : /reload/i);
+      assert.equal(p.storage.value, before);
+    }
+    assert.equal(p.log.paths.length, 3);
+    assert.equal(p.log.saves, change === 'history' ? 1 : 0);
+  }
+});
+
+test('a changed link cannot be revoked or rotated by its stale management panel', async () => {
+  const p = writerPage(), shown = p.session.cloud.other;
+  const newer = JSON.parse(p.storage.value);
+  newer.cloud.other = {home_id: 'replacement'};
+  p.storage.value = JSON.stringify(newer);
+  await assert.rejects(p.revokeCloud('other', shown), /reload/i);
+  await assert.rejects(p.connectCloud('other', shown), /reload/i);
+  assert.deepEqual(p.log.paths, []);
+  assert.deepEqual(p.tab().session, newer);
+});
+
+test('rotation preserves history and a late disconnect cannot delete a replacement link', async () => {
+  const p = writerPage(), sibling = p.tab(), gate = pause(p, 'revoke');
+  const pending = p.revokeCloud('other');
+  await gate.started;
+  await sibling.task();
+  await sibling.connectCloud('other', sibling.session.cloud.other);
+  gate.resume();
+  await assert.rejects(pending, /reload/i);
+  const saved = p.tab().session;
+  assert.equal(saved.cloud.other.home_id, 'new');
+  assert.equal(saved.taskMeta.t_fixture1.title, 'To do');
+  assert.equal(p.log.paths.filter(([path]) => path === '/v2/cloud/activate').length, 1);
+});
+
+function installLocks(p) {
+  const held = new Set(), names = [];
+  p.browser.locks = {
+    async request(name, options, run) {
+      assert.equal(options.ifAvailable, true);
+      names.push(name);
+      if (held.has(name)) return run(null);
+      held.add(name);
+      try { return await run({name}); } finally { held.delete(name); }
+    },
+  };
+  return {held, names};
+}
+
+test('same-name cloud edits do not queue or race, while another agent can still connect', async () => {
+  for (const first of ['revoke', 'activate']) {
+    const p = writerPage(), sibling = p.tab(), gate = pause(p, first);
+    const {held, names} = installLocks(p);
+    const rotate = tab => tab.connectCloud(' @OtHeR ', tab.session.cloud.other);
+    const pending = first === 'revoke' ? p.revokeCloud('other') : rotate(p);
+    await gate.started;
+    const calls = p.log.paths.length;
+    await assert.rejects(first === 'revoke' ? rotate(sibling) : sibling.revokeCloud('other'), /another tab/i);
+    assert.equal(p.log.paths.length, calls);
+    assert.equal(p.log.saves, 0);
+    delete p.relay[first];
+    await sibling.connectCloud('another');
+    assert.equal(names[0], names[1]);
+    assert.notEqual(names[0], names[2]);
+    assert.equal(held.size, 1);
+    gate.resume(first === 'revoke' ? {revoked: ['old']} : {home_id: 'replacement'});
+    await pending;
+    assert.equal(held.size, 0);
+    assert.equal(p.log.saves, 2);
+    const {cloud} = p.tab().session;
+    assert.equal(cloud.other?.home_id, first === 'revoke' ? undefined : 'replacement');
+    assert.equal(cloud.another.home_id, 'new');
+  }
+});
+
+test('the lock covers only link writes and releases before refresh, with one save per ordinary edit', async () => {
+  for (const supported of [false, true]) {
+    const p = writerPage(), locks = supported && installLocks(p);
+    let refreshes = 0;
+    p.browser.refresh = () => { if (supported) assert.equal(locks.held.size, 0); refreshes++; };
+    await p.connectCloud('other');
+    assert.equal(p.log.saves, 0);
+    await p.connectCloud('newagent');
+    await p.connectCloud('newagent', p.session.cloud.newagent);
+    await p.revokeCloud('newagent');
+    assert.equal(p.log.saves, 3);
+    assert.equal(refreshes, 3);
+    assert.equal(p.log.paths.length, 5);
+    if (supported) {
+      assert.equal(locks.names.length, 3);
+      assert.equal(new Set(locks.names).size, 1);
+      assert.ok(locks.names[0].includes(handle));
+    }
+  }
+});
+
+test('link edits recheck account, home and exact binding when the browser grants the lock', async () => {
+  for (const change of ['session', 'home', 'token', 'identity', 'rotation', 'local']) {
+    const p = writerPage(), grant = Promise.withResolvers();
+    p.browser.locks = {request: (name, options, run) => grant.promise.then(() => run({name}))};
+    const pending = p.revokeCloud('other');
+    const next = JSON.parse(p.storage.value);
+    if (change === 'session') p.replace(next);
+    if (change === 'home') next.webHome.home_id = 'other';
+    if (change === 'token') next.account_token = 'changed';
+    if (change === 'identity') next.identity = crypto.newIdentity();
+    if (change === 'rotation') next.cloud.other = {home_id: 'replacement'};
+    if (change === 'local') p.session.cloud.other.home_id = 'replacement';
+    p.storage.value = JSON.stringify(next);
+    grant.resolve();
+    await assert.rejects(pending, /reload/i);
+    assert.deepEqual(p.log.paths, []);
+    assert.equal(p.log.saves, 0);
+  }
+});
+
+test('permission or abort failures never replay a link operation outside its lock', async () => {
+  for (const stage of ['denied', 'cancelled', 'request', 'after-save']) {
+    const p = writerPage(), error = new DOMException('Stopped', stage === 'denied' ? 'SecurityError' : 'AbortError');
+    p.browser.locks = {async request(name, options, run) {
+      if (stage === 'request' || stage === 'after-save') await run({name});
+      throw error;
+    }};
+    if (stage === 'request') p.relay.revoke = () => { throw error; };
+    await assert.rejects(p.revokeCloud('other'), e => e === error);
+    assert.equal(p.log.paths.length, stage === 'request' || stage === 'after-save' ? 1 : 0);
+    assert.equal(p.log.saves, stage === 'after-save' ? 1 : 0);
+  }
+});
+
+test('without locks, only an explicitly revoked replacement can be removed after a sibling edit', async () => {
+  for (const mode of ['removed', 'older', 'malformed', 'missing-id', 'identity', 'home']) {
+    const p = writerPage(), gate = pause(p, 'revoke');
+    const pending = p.revokeCloud('other');
+    await gate.started;
+    const next = JSON.parse(p.storage.value);
+    next.cloud.other = mode === 'missing-id' ? {agent: 'other'} : {home_id: 'new'};
+    next.taskMeta.kept = {title: 'Existing'};
+    if (mode === 'identity') next.identity = crypto.newIdentity();
+    if (mode === 'home') next.webHome.home_token = 'changed';
+    p.storage.value = JSON.stringify(next);
+    gate.resume({revoked: mode === 'older' ? ['old'] : mode === 'malformed' ? 'new' : ['new']});
+    if (mode === 'removed') { await pending; delete next.cloud.other; }
+    else await assert.rejects(pending, /reload/i);
+    assert.deepEqual(p.tab().session, next);
+    assert.equal(p.log.saves, mode === 'removed' ? 1 : 0);
+    assert.equal(p.log.paths.length, 1);
+  }
+});
+
+test('a failed local link save leaves the previous binding and task history intact', async () => {
+  for (const action of ['rotate', 'disconnect']) {
+    const p = writerPage();
+    await p.task();
+    const saved = p.tab().session;
+    p.storage.fail = true;
+    await assert.rejects(action === 'rotate' ? p.connectCloud('other', p.session.cloud.other) :
+      p.revokeCloud('other'), /quota/i);
+    assert.deepEqual(p.session, saved);
+    assert.deepEqual(p.tab().session, saved);
+  }
+});
+
+test('cloud and accepted task writes reject an account, home, metadata or malformed roster replacement', async () => {
+  for (const action of ['create', 'revoke', 'provision']) {
+    for (const change of ['account', 'identity', 'home', 'token', 'unknown', 'malformed']) {
+      const p = writerPage(), gate = pause(p, action);
+      const operation = action === 'create' ? p.task() :
+        action === 'revoke' ? p.revokeCloud('other') : p.connectCloud('newagent');
+      await gate.started;
+      const next = JSON.parse(p.storage.value);
+      delete next.cloud.other;
+      if (change === 'account') next.account_token = 'different';
+      if (change === 'identity') next.identity = crypto.newIdentity();
+      if (change === 'home') next.webHome.home_id = 'moved';
+      if (change === 'token') next.webHome.home_token = 'changed';
+      if (change === 'unknown') next.preference = true;
+      if (change === 'malformed') next.cloud = [];
+      p.storage.value = JSON.stringify(next);
+      gate.resume({home_id: 'new', box_key: author.box_pub, sign_key: author.sign_pub});
+      if (action === 'create') await operation;
+      else await assert.rejects(operation, /reload/i);
+      assert.deepEqual(p.tab().session, next);
+      assert.equal(p.log.saves, 0);
+      assert.equal(p.log.paths.length, 1);
+    }
+  }
+});
+
+test('adopting only sibling history preserves a pending lookup and the next inbox read', async () => {
+  for (const action of ['send', 'task']) {
+    const p = writerPage(), gate = pause(p, 'roster'), original = p.session.cloud;
+    const operation = p[action]();
+    await gate.started;
+    p.relay.roster = () => ({homes});
+    await p.tab().poll();
+    await p.connectCloud('other'); // Open an existing link without editing it.
+    assert.equal(p.session.cloud, original);
+    assert.deepEqual(p.session.messages.map(m => m.id), ['m1']);
+    const inbox = pause(p, 'inbox'), pending = p.poll();
+    await inbox.started;
+    gate.resume({homes});
+    await operation;
+    inbox.resume({messages: [message('m2', {text: 'Second'})]});
+    await pending;
+    assert.deepEqual(p.log.acks, [['m1'], ['m2']]);
+    assert.equal(p.log.paths.filter(([path]) => path === '/v2/send').length, 1);
+    const saved = p.tab().session;
+    assert.deepEqual(saved.messages.map(m => m.id), action === 'send' ? ['m1', 'm_fixture1', 'm2'] : ['m1', 'm2']);
+    if (action === 'task') assert.equal(saved.taskMeta.t_fixture1.title, 'To do');
+  }
+});
+
+test('a disconnect or rotation invalidates a directory response even after a local action adopts it', async () => {
+  for (const action of ['send', 'task']) {
+    for (const change of ['unseen', 'disconnect', 'rotate']) {
+      const p = writerPage(), gate = pause(p, 'roster'), original = p.session.cloud;
+      const operation = p[action]();
+      await gate.started;
+      const sibling = p.tab();
+      if (change === 'rotate') await sibling.connectCloud('agent', sibling.session.cloud.agent);
+      else await sibling.revokeCloud('agent');
+      if (change !== 'unseen') {
+        await p.connectCloud('other');
+        assert.notEqual(p.session.cloud, original);
+      }
+      gate.resume({homes});
+      if (action === 'send') await assert.rejects(operation, /reload/i);
+      else await operation;
+      assert.equal(p.log.paths.some(([path]) => path === '/v2/send'), false);
+      if (action === 'task') assert.equal(p.tab().session.taskMeta.t_fixture1.title, 'To do');
+    }
+  }
+});
+
+test('broadcast records an accepted send but stops before a target disconnected during delivery', async () => {
+  const p = writerPage(), gate = pause(p, 'send');
+  p.relay.roster = () => ({homes: [{home_id: 'one', cert: crypto.certify(identity, {
+    handle, home_id: 'one', agents: ['agent', 'other'], sign_key: author.sign_pub, box_key: author.box_pub,
+  }, 60, start)}]});
+  const operation = p.send('@here');
+  await gate.started;
+  await p.tab().revokeCloud('other');
+  await p.connectCloud('newagent');
+  gate.resume();
+  await operation;
+  assert.equal(p.log.paths.filter(([path]) => path === '/v2/send').length, 1);
+  const saved = p.tab().session;
+  assert.deepEqual(saved.messages.map(m => m.to), ['agent']);
+  assert.equal(saved.cloud.other, undefined);
+  assert.equal(saved.cloud.newagent.home_id, 'new');
+});
+
+test('an accepted title adopting a disconnect retires a poll that used the earlier directory', async () => {
+  const p = writerPage(), inbox = pause(p, 'inbox'), create = pause(p, 'create');
+  const polling = p.poll(), creating = p.task();
+  await Promise.all([inbox.started, create.started]);
+  await p.tab().revokeCloud('agent');
+  p.relay.roster = () => ({homes: []});
+  create.resume();
+  await creating;
+  inbox.resume({messages: [item]});
+  await polling;
+  assert.deepEqual(p.log.acks, []);
+  assert.deepEqual(p.tab().session.messages, []);
+  assert.equal(p.tab().session.taskMeta.t_fixture1.title, 'To do');
+  p.relay.roster = () => ({homes});
+  p.relay.inbox = () => ({messages: [item]});
+  await p.poll();
+  assert.deepEqual(p.log.acks, [['m1']]);
+  assert.deepEqual(p.tab().session.messages.map(m => m.id), ['m1']);
+});
+
+for (const action of ['disconnect', 'rotate']) {
+  test('a local link edit (' + action + ') retires old inbox reads even if the local save fails', async () => {
+    for (const step of ['inbox', 'roster']) {
+      for (const quota of [false, true]) {
+        const p = writerPage(), gate = pause(p, step);
+        const pending = p.poll();
+        await gate.started;
+        p.storage.fail = quota;
+        const edit = action === 'disconnect' ? p.revokeCloud('agent') : p.connectCloud('agent', p.session.cloud.agent);
+        if (quota) await assert.rejects(edit, /quota/i);
+        else await edit;
+        p.storage.fail = false;
+        const afterEdit = p.storage.value;
+        gate.resume(step === 'inbox' ? {messages: [item]} : {homes});
+        await pending;
+        assert.deepEqual(p.log.acks, []);
+        assert.equal(p.log.opened, 0);
+        assert.equal(p.storage.value, afterEdit);
+        assert.equal(p.log.paths.filter(([path]) => path === '/v2/inbox').length, step === 'inbox' ? 1 : 0);
+        p.relay.roster = () => ({homes});
+        p.relay.inbox = () => ({messages: [item]});
+        await p.poll();
+        assert.deepEqual(p.log.acks, [['m1']]);
+        assert.deepEqual(p.tab().session.messages.map(m => m.id), ['m1']);
+        assert.deepEqual(p.tab().session.cloud, JSON.parse(afterEdit).cloud);
+      }
+    }
+  });
 }
 
 test('sibling sends and task writes preserve committed history before, during and after the ACK', async () => {

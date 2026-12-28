@@ -743,29 +743,50 @@ function saveState(next = state) {
   else localStorage.removeItem(STORAGE_KEY);
   savedState = snapshot;
 }
-// A sibling tab can receive messages while this one is sending. Adopt only
-// committed history, and only if every other account and home field matches.
-function syncHistory(account, home) {
+// A sibling can receive messages or manage links while a request is pending.
+// Keep roster changes out of directory lookups and new sends. Only a local
+// receipt, title retry or guarded link edit may also adopt the committed links.
+function syncHistory(account, home, { mergeCloud = false } = {}) {
   const snapshot = localStorage.getItem(STORAGE_KEY);
   const stale = 'MIM changed in another tab. Reload before continuing.';
   if (!snapshot || !account || state !== account || account.webHome !== home) throw Error(stale);
   if (snapshot === savedState) return;
   const { messages = [], taskMeta = {}, ...stored } = JSON.parse(snapshot);
   const { messages: localMessages, taskMeta: localTasks, ...local } = account;
+  const adoptCloud = mergeCloud && stored.cloud !== undefined &&
+    JSON.stringify(stored.cloud) !== JSON.stringify(account.cloud);
+  if (adoptCloud) {
+    const cloud = stored.cloud;
+    if (!cloud || typeof cloud !== 'object' || Array.isArray(cloud) ||
+        Object.entries(cloud).some(([name, info]) => !/^[a-z0-9_]{2,20}$/.test(name) ||
+          !info || typeof info !== 'object' || Array.isArray(info))) throw Error(stale);
+    local.cloud = cloud;
+  }
   if (!Array.isArray(messages) || !taskMeta || typeof taskMeta !== 'object' || Array.isArray(taskMeta) ||
       JSON.stringify(stored) !== JSON.stringify(local)) throw Error(stale);
   // An outstanding page can predate a task title just saved by that tab.
+  retireInboxReads(account, home);
+  account.messages = messages;
+  account.taskMeta = taskMeta;
+  if (adoptCloud) account.cloud = stored.cloud;
+  savedState = snapshot;
+}
+function retireInboxReads(account, home) {
   if (inboxReads?.account === account && inboxReads.home === home) {
     inboxReads.retired = true;
     inboxReads = null;
   }
-  account.messages = messages;
-  account.taskMeta = taskMeta;
-  savedState = snapshot;
+}
+function checkDelivery(account, home, cloudAtLookup) {
+  syncHistory(account, home);
+  // Another local operation may already have adopted a sibling's link change.
+  if (account.cloud !== cloudAtLookup) {
+    throw Error('Cloud links changed during lookup. Reload before continuing.');
+  }
 }
 function saveAccepted(account, home, changes) {
   try {
-    syncHistory(account, home);
+    syncHistory(account, home, { mergeCloud: true });
     const patch = changes();
     saveState({ ...account, ...patch });
     Object.assign(account, patch);
@@ -789,8 +810,9 @@ function agentBadge(id) {
   const m = AGENT_META[clean] || { label: clean || 'Agent', glyph: (clean.slice(0, 2) || 'AG').toUpperCase(), cls: 'opencode' };
   return m;
 }
-async function api(path, body, token) {
+async function api(path, body, token, signal) {
   const r = await fetch(origin + path, {
+    signal,
     method: body !== undefined ? 'POST' : 'GET',
     headers: {
       ...(token ? { authorization: 'Bearer ' + token } : {}),
@@ -934,44 +956,128 @@ function vmPasteFor(agent, code) {
    (Code is valid for 60 minutes; this browser page will approve it automatically.)\`;
 }
 
-async function connectCloud(agent) {
-  const clean = agent.trim().toLowerCase().replace(/^@/, '');
+async function connectCloud(agent, rotateFrom) {
+  const clean = cloudName(agent);
   if (!/^[a-z0-9_]{2,20}$/.test(clean) || ['me','probe','web'].includes(clean)) {
     toast('Use 2-20 lowercase letters, numbers, or underscores.');
     return;
   }
-  if (state.cloud?.[clean]) {
+  const link = cloudEdit(clean, rotateFrom || state.cloud?.[clean]);
+  if (!rotateFrom && state.cloud?.[clean]) {
     activePanel = { kind: 'cloud', agent: clean, info: state.cloud[clean] };
     renderConnectPanel();
     return;
   }
-  toast('Provisioning ' + clean + '…');
-  const c1 = await api('/v2/cloud/create', { agent: clean }, state.account_token);
-  const cert = C.certify(state.identity, {
-    handle: state.handle,
-    home_id: c1.home_id,
-    sign_key: c1.sign_key,
-    box_key: c1.box_key,
-    agents: [clean],
+  await link.write(async () => {
+    toast('Provisioning ' + clean + '…');
+    const c1 = await api('/v2/cloud/create', { agent: clean }, state.account_token);
+    link.check();
+    const cert = C.certify(state.identity, {
+      handle: state.handle,
+      home_id: c1.home_id,
+      sign_key: c1.sign_key,
+      box_key: c1.box_key,
+      agents: [clean],
+    });
+    const c2 = await api('/v2/cloud/activate', { setup_id: c1.setup_id, code: c1.code, cert }, state.account_token);
+    await link.activate(c1.home_id, c2);
   });
-  const c2 = await api('/v2/cloud/activate', { setup_id: c1.setup_id, code: c1.code, cert }, state.account_token);
-  state.cloud = state.cloud || {};
-  state.cloud[clean] = { agent: clean, home_id: c2.home_id, mcp_url: c2.mcp_url, rest_url: c2.rest_url, created_at: Date.now() };
-  saveState();
-  activePanel = { kind: 'cloud', agent: clean, info: state.cloud[clean] };
   await refreshHomes();
   renderAll();
   toast(clean + ' cloud link ready.');
 }
 
-async function revokeCloud(agent) {
-  await api('/v2/cloud/revoke', { agent }, state.account_token);
-  delete state.cloud[agent];
-  saveState();
-  activePanel = null;
+async function revokeCloud(name, info) {
+  const agent = cloudName(name);
+  const link = cloudEdit(agent, info ?? state.cloud?.[agent]);
+  await link.write(async () => {
+    const result = await api('/v2/cloud/revoke', { agent }, state.account_token);
+    link.revoke(result?.revoked);
+    activePanel = null;
+  });
   await refreshHomes();
   renderAll();
   toast('Disconnected ' + agent + '.');
+}
+
+function cloudName(agent) {
+  return agent.trim().toLowerCase().replace(/^@/, '');
+}
+
+// A late activation request and a late response can leave opposite homes live.
+// Only consult the owner listing on conflict, and reject ambiguous results.
+async function soleCloudHome(agent, issued, other, token) {
+  try {
+    const signal = AbortSignal.timeout(5000);
+    const list = await api('/v2/cloud/list', undefined, token, signal);
+    const rows = list?.cloud_agents;
+    if (signal.aborted || list?.error || list?.ok === false || !Array.isArray(rows) || rows.some(row =>
+      typeof row?.agent !== 'string' || !/^[a-z0-9_]{2,20}$/.test(row.agent) ||
+      typeof row.home_id !== 'string' || !row.home_id.trim() || row.home_id === other)) return false;
+    const live = rows.filter(row => row.agent === agent || row.home_id === issued);
+    return live.length === 1 && live[0].agent === agent && live[0].home_id === issued;
+  } catch { return false; }
+}
+
+// Recheck the exact binding before each remote step and the local commit.
+// A delayed reply must not restore old history or undo another tab's rotation.
+function cloudEdit(agent, expected) {
+  const account = state, home = account.webHome;
+  const original = JSON.stringify(expected);
+  const changed = 'Cloud link changed in another tab. Reload before continuing.';
+  function binding() {
+    syncHistory(account, home, { mergeCloud: true });
+    return JSON.stringify(account.cloud?.[agent]);
+  }
+  function check(seen = original) {
+    if (binding() !== seen) throw Error(changed);
+  }
+  function write(run) {
+    const locks = navigator.locks;
+    if (!locks?.request) return run();
+    // Only participating tabs share this lock. Never queue or replay an edit.
+    const key = 'mim.cloud:' + account.handle + ':' + agent;
+    return locks.request(key, { ifAvailable: true }, lock => {
+      if (!lock) throw Error('Cloud edit pending in another tab. Try again when it finishes.');
+      check();
+      return run();
+    });
+  }
+  function save(info) {
+    const cloud = { ...account.cloud };
+    if (info) cloud[agent] = info;
+    else delete cloud[agent];
+    saveState({ ...account, cloud });
+    account.cloud = cloud;
+  }
+  function revoke(revoked) {
+    retireInboxReads(account, home);
+    if (binding() !== original) {
+      // A name-wide revoke can reach the relay after another client rotated.
+      const id = account.cloud?.[agent]?.home_id;
+      if (typeof id !== 'string' || !id || !Array.isArray(revoked) || !revoked.includes(id)) throw Error(changed);
+    }
+    save();
+  }
+  async function activate(issued, result) {
+    retireInboxReads(account, home);
+    const seen = binding();
+    if (seen !== original) {
+      const other = account.cloud?.[agent]?.home_id;
+      if (!account.account_token || typeof other !== 'string' || !other.trim() || typeof issued !== 'string' || !issued.trim() ||
+          result?.ok !== true || result.agent !== agent || result.home_id !== issued ||
+          typeof result.mcp_url !== 'string' || !result.mcp_url || typeof result.rest_url !== 'string' || !result.rest_url ||
+          !(await soleCloudHome(agent, issued, other, account.account_token))) {
+        throw Error('Could not confirm the active cloud link. Reload before continuing.');
+      }
+      check(seen);
+    }
+    const info = { agent, home_id: result.home_id, mcp_url: result.mcp_url, rest_url: result.rest_url, created_at: Date.now() };
+    save(info);
+    activePanel = { kind: 'cloud', agent, info };
+  }
+  check();
+  return { check, write, activate, revoke };
 }
 
 async function startVmConnect(agent) {
@@ -1030,8 +1136,8 @@ function renderConnectPanel() {
     $('cpMcp').onclick = () => navigator.clipboard?.writeText(info.mcp_url).then(() => toast('Copied MCP URL'));
     $('cpRest').onclick = () => navigator.clipboard?.writeText(info.rest_url).then(() => toast('Copied REST URL'));
     $('cpPrompt').onclick = () => navigator.clipboard?.writeText(prompt).then(() => toast('Copied setup prompt'));
-    $('btnRotate').onclick = async () => { delete state.cloud[agent]; await connectCloud(agent); };
-    $('btnRevoke').onclick = () => revokeCloud(agent).catch((e) => toast(e.message));
+    $('btnRotate').onclick = () => connectCloud(agent, info).catch((e) => toast(e.message));
+    $('btnRevoke').onclick = () => revokeCloud(agent, info).catch((e) => toast(e.message));
   } else {
     const { agent, info } = activePanel;
     box.innerHTML = \`
@@ -1229,8 +1335,9 @@ const outgoing = new WeakMap();
 async function sendEncrypted(target, text) {
   const account = state, home = await ensureWebHome();
   syncHistory(account, home);
+  const cloudAtLookup = account.cloud;
   const id = await api('/v2/identity/' + encodeURIComponent(state.handle));
-  syncHistory(account, home);
+  checkDelivery(account, home, cloudAtLookup);
   const validHomes = (id.homes || []).filter((h) => C.checkCert(state.identity.pub, state.handle, h.cert));
   const targets = target === '@here' ? allConnectedAgents() : [target.replace(/^@/, '')];
   if (!targets.length) throw new Error('Connect at least one agent first.');
@@ -1245,7 +1352,7 @@ async function sendEncrypted(target, text) {
     for (const ag of targets) {
       const dest = validHomes.filter((h) => (h.cert.payload.agents || []).includes(ag));
       if (!dest.length) continue;
-      if (sent) syncHistory(account, home);
+      if (sent) checkDelivery(account, home, cloudAtLookup);
       const mid = 'm_' + randHex(16);
       const from = { handle: account.handle, agent: 'me', home: home.home_id };
       const to = { handle: account.handle, agent: ag };
@@ -1278,6 +1385,7 @@ async function sendEncrypted(target, text) {
 
 async function createSharedTask(title, toAgent, retry) {
   if (retry && (state !== retry.account || state.webHome !== retry.home)) return;
+  if (retry) syncHistory(retry.account, retry.home, { mergeCloud: true });
   const account = state, home = await ensureWebHome();
   syncHistory(account, home);
   if (retry && home !== retry.home) return;
@@ -1286,15 +1394,16 @@ async function createSharedTask(title, toAgent, retry) {
   if (!saveAccepted(account, home, () => ({ taskMeta: { ...account.taskMeta, [tid]: { title, text: '' } } }))) {
     // The relay has the task ID. Only this account can retry saving its title.
     let draft;
-    try { syncHistory(account, home); draft = { account, home, tid, toAgent }; } catch {}
+    try { syncHistory(account, home, { mergeCloud: true }); draft = { account, home, tid, toAgent }; } catch {}
     toast('Task created, but its title could not be saved or shared.' +
       (draft ? ' Free up space and retry the title here.' : ' Reload before adding another task.'));
     return draft;
   }
   // Seal task title to all valid homes so Mac & cloud agents read it E2E
   try {
+    const cloudAtLookup = account.cloud;
     const id = await api('/v2/identity/' + encodeURIComponent(state.handle));
-    syncHistory(account, home);
+    checkDelivery(account, home, cloudAtLookup);
     const validHomes = (id.homes || []).filter((h) => C.checkCert(state.identity.pub, state.handle, h.cert));
     const from = { handle: state.handle, agent: 'me', home: state.webHome.home_id };
     const to = { handle: state.handle, agent: toAgent };
