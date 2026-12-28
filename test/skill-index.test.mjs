@@ -269,3 +269,70 @@ test('an explicit reload supersedes both a held scan and an overlapping group', 
   for (const value of await later) assert.equal(value, 'group');
   assert.equal(await get('warm'), 'reload');
 });
+
+for (const deadline of [false, true]) {
+  test('staggered callers start a fresh scan on ' + (deadline ? 'the fixed queue deadline' : 'a free slot'), async t => {
+    const home = fixture(t);
+    const caller = new AsyncLocalStorage();
+    const first = Promise.withResolvers(), second = Promise.withResolvers();
+    t.after(() => { first.resolve(); second.resolve(); });
+    const scans = [];
+    let revision = 'old';
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const advance = async ms => {
+      t.mock.timers.tick(ms);
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    const get = (tag, ttl) => caller.run(tag, () => list([home], ttl).then(rows => rows[0].excerpt));
+    t.mock.method(fs, 'readdir', async () => {
+      const tag = caller.getStore();
+      scans.push(tag);
+      return Array.from({ length: tag === 'first' ? 3 : 1 }, (_, i) => ({
+        name: revision + i, isDirectory: () => true,
+      }));
+    });
+    t.mock.method(fs, 'readFile', async file => {
+      const tag = caller.getStore();
+      if (tag === 'first') await first.promise;
+      if (tag === 'second') await second.promise;
+      return tag + ' ' + file;
+    });
+
+    const old = get('first');
+    await advance(0);
+    const overlap = get('second');
+    await advance(4);
+    assert.deepEqual(scans, ['first', 'second']);
+    const group = [get('group')];
+    await advance(4);
+    for (let i = 0; i < 9; i++) {
+      await advance(10);
+      group.push(get('join'));
+    }
+    await advance(9);
+    revision = 'new';
+    let late, reload;
+    if (deadline) {
+      // At 100 ms the group has its own queue position. A later group
+      // cannot join it, and explicit work can bypass that later group.
+      await advance(1);
+      late = get('late');
+      await advance(4);
+      reload = get('reload', 0);
+    }
+    second.resolve();
+    await advance(0);
+    const expected = deadline ? ['first', 'second', 'group', 'reload', 'late'] : ['first', 'second', 'group'];
+    assert.deepEqual(scans, expected);
+    const text = tag => tag + ' ' + join(home, 'new0', 'SKILL.md');
+    for (const value of await Promise.all(group)) assert.equal(value, text('group'));
+    if (deadline) {
+      assert.equal(await late, text('late'));
+      assert.equal(await reload, text('reload'));
+    }
+    first.resolve();
+    await Promise.all([old, overlap]);
+    assert.equal(await get('warm'), text(deadline ? 'reload' : 'group'));
+    assert.deepEqual(scans, expected);
+  });
+}

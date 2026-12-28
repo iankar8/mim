@@ -3,7 +3,7 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
+import timers from 'node:timers/promises';
 
 export const STARTER_RECIPES = {
   'adversarial-review.md': `---
@@ -190,6 +190,23 @@ const skillWaiters = [];
 let skillReads = 0;
 let skillCache;
 
+async function groupSkillRequests(cache) {
+  await timers.setTimeout(4);
+  if (skillCache !== cache || skillReads < SKILL_IO_LIMIT) return;
+
+  // Keep grouping while all slots are busy, but reserve a place in the I/O
+  // queue after 100 ms even under continuous load. Joins can't reset this.
+  await new Promise(resolve => {
+    const deadline = setTimeout(resume, 100);
+    function resume() {
+      clearTimeout(deadline);
+      delete cache.resume;
+      resolve();
+    }
+    cache.resume = resume;
+  });
+}
+
 export async function buildSkillIndex({
   skillDirs = [path.join(os.homedir(), '.agents', 'skills'), path.join(os.homedir(), '.gemini', 'antigravity', 'skills')],
   cacheTtlMs = 30_000,
@@ -206,10 +223,10 @@ export async function buildSkillIndex({
 
   // A later scan replaces this slot, so an older completion cannot overwrite it.
   const overlapping = skillCache?.key === key && skillReads > 0;
+  skillCache?.resume?.();
   const cache = skillCache = { key };
   if (!(cacheTtlMs > 0)) return readSkillIndex(roots, cache);
-  // Let overlapping HTTP requests group for 4 ms, without extending the window on joins.
-  cache.pending = (overlapping ? delay(4) : nextTurn()).then(() => {
+  cache.pending = (overlapping ? groupSkillRequests(cache) : timers.setImmediate()).then(() => {
     // Never attach a new caller to a possibly stalled read.
     delete cache.pending;
     return readSkillIndex(roots, cache);
@@ -236,6 +253,7 @@ async function readSkillIndex(roots, cache) {
     } finally {
       skillReads--;
       skillWaiters.shift()?.();
+      if (skillReads < SKILL_IO_LIMIT) skillCache?.resume?.();
     }
   }
 
