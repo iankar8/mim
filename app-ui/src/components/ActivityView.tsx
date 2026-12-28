@@ -161,7 +161,8 @@ export function ActivityView({
     };
   }, []);
 
-  useEffect(() => {
+  // Route the next keystroke to search as soon as it mounts, before paint.
+  useLayoutEffect(() => {
     if (searchOpen) {
       searchInputRef.current?.focus();
       searchInputRef.current?.select();
@@ -170,7 +171,7 @@ export function ActivityView({
     }
   }, [searchOpen]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'f') {
         if (searchOpen) {
@@ -622,7 +623,6 @@ export function ActivityView({
           <Search size={13} aria-hidden />
           <input
             ref={searchInputRef}
-            autoFocus
             aria-label="Search messages"
             placeholder="Filter messages…"
             value={query}
