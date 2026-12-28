@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { setTimeout as pause } from 'node:timers/promises';
 import { createProject } from '../home/projects.mjs';
 import { createHarness } from '../home/harness.mjs';
@@ -256,4 +256,249 @@ test('A direct-mode run (no worktree) still applies after a branch switch', asyn
   assert.equal(git('rev-parse', 'HEAD'), head);
   assert.equal(git('rev-parse', '--abbrev-ref', 'HEAD'), 'feature');
   assert.equal(await fsp.readFile(path.join(repo, 'result.txt'), 'utf8'), 'work\n');
+});
+
+// The user's own merge on main. Their branch `other` and main both change
+// seed.txt, so merging `other` stops with seed.txt as the only conflict.
+// The shadow run only adds result.txt.
+const MERGING = 'Finish or abort your in-progress merge first; nothing was changed.';
+const STATES = ['unresolved', 'hand-edited', 'staged'];
+
+async function otherBranch(repo, git) {
+  git('checkout', '-q', '-b', 'other');
+  await fsp.writeFile(path.join(repo, 'seed.txt'), 'other\n');
+  git('commit', '-qam', 'other seed');
+  git('checkout', '-q', 'main');
+  return git('rev-parse', 'other');
+}
+
+async function startMerge(repo, git, state) {
+  await fsp.writeFile(path.join(repo, 'seed.txt'), 'main\n');
+  git('commit', '-qam', 'main seed');
+  assert.throws(() => git('merge', '-q', '--no-edit', 'other'), (err) => err.status === 1);
+  if (state !== 'unresolved') await fsp.writeFile(path.join(repo, 'seed.txt'), 'resolved\n');
+  if (state === 'staged') git('add', 'seed.txt');
+}
+
+// Raw bytes (as latin1, one char per byte) of everything the user's merge consists of.
+const USER = { mergeHead: ['rev-parse', '-q', '--verify', 'MERGE_HEAD'], index: ['ls-files', '-s'], cached: ['diff', '--cached'],
+  unmerged: ['ls-files', '-u'], status: ['status', '--porcelain'], main: ['rev-parse', 'main'] };
+
+async function userState(repo) {
+  const state = {};
+  for (const [key, args] of Object.entries(USER)) state[key] = spawnSync('git', ['-C', repo, ...args], { encoding: 'latin1' }).stdout;
+  state.seed = await fsp.readFile(path.join(repo, 'seed.txt'), 'latin1');
+  state.mergeMsg = await fsp.readFile(path.join(repo, '.git', 'MERGE_MSG'), 'latin1').catch(() => null);
+  return state;
+}
+
+// After a refusal: the run, its preview, shadow branch and worktree are kept.
+async function keptPreview(harness, id, repo, git, wt) {
+  assert.equal(harness.getRun(id).status, 'NEEDS_ME');
+  const preview = harness.getPreview(id);
+  assert.equal(preview.ok, true);
+  assert.equal(preview.preview.files.some((f) => f.file === 'result.txt'), true);
+  assert.equal(git('branch', '--list', wt.branch).replace(/^[*+ ]+/, ''), wt.branch);
+  assert.equal(git('worktree', 'list', '--porcelain').includes(`worktree ${wt.worktreeDir}\n`), true);
+  assert.equal(await fsp.readFile(path.join(wt.worktreeDir, 'result.txt'), 'utf8'), 'work\n');
+  assert.equal(await exists(path.join(repo, 'result.txt')), false);
+}
+
+// The user finishes their merge; then Apply lands the run on top of it.
+async function commitThenApply(harness, id, repo, git, wt) {
+  await fsp.writeFile(path.join(repo, 'seed.txt'), 'resolved\n');
+  git('add', 'seed.txt');
+  git('commit', '-q', '--no-edit');
+  const merged = git('rev-parse', 'HEAD');
+  const applied = await harness.apply(id);
+  assert.equal(applied.ok, true);
+  assert.equal(applied.branch, 'main');
+  assert.equal(applied.run.status, 'DONE');
+  git('merge-base', '--is-ancestor', merged, 'main');
+  assert.equal(await fsp.readFile(path.join(repo, 'result.txt'), 'utf8'), 'work\n');
+  assert.equal(await fsp.readFile(path.join(repo, 'seed.txt'), 'utf8'), 'resolved\n');
+  assert.equal(spawnSync('git', ['-C', repo, 'rev-parse', '-q', '--verify', 'MERGE_HEAD']).status, 1);
+  assert.equal(git('status', '--porcelain'), '');
+  assert.equal(git('branch', '--list', 'mim/*'), '');
+  assert.equal(await exists(wt.worktreeDir), false);
+}
+
+// A git wrapper on PATH. Once armed, it starts the user's staged merge at the
+// point `when` picks, saves the user's state under snap/, and runs the real git.
+async function userMergeDuringApply(t, repo, when) {
+  const dir = path.dirname(repo);
+  const bin = path.join(dir, 'bin');
+  const snap = path.join(dir, 'snap');
+  const armed = path.join(dir, 'merge-armed');
+  const real = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  await fsp.mkdir(bin);
+  await fsp.mkdir(snap);
+  const save = Object.entries(USER).map(([key, args]) => `g ${args.join(' ')} > '${snap}/${key}'`).join('\n');
+  await fsp.writeFile(path.join(bin, 'start-merge'), `#!/bin/sh
+g() { '${real}' -C '${repo}' "$@"; }
+g merge -q --no-edit other >/dev/null 2>&1
+printf 'resolved\\n' > '${repo}/seed.txt'
+g add seed.txt
+${save}
+cp '${repo}/seed.txt' '${snap}/seed'
+cp '${repo}/.git/MERGE_MSG' '${snap}/mergeMsg'
+`, { mode: 0o755 });
+  const hook = when === 'after --ff-only fails'
+    ? `if [ "$2" = '${repo}' ] && [ "$3" = merge ] && [ "$4" = --ff-only ] && [ -f '${armed}' ]; then
+  rm -f '${armed}'
+  '${real}' "$@"; rc=$?
+  [ $rc -eq 0 ] || '${bin}/start-merge'
+  exit $rc
+fi`
+    : `if [ "$2" = '${repo}' ] && [ "$7" = merge ] && [ "$8" = --no-edit ] && [ -f '${armed}' ]; then
+  rm -f '${armed}'
+  '${bin}/start-merge'
+fi`;
+  await fsp.writeFile(path.join(bin, 'git'), `#!/bin/sh\n${hook}\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  const PATH = process.env.PATH;
+  process.env.PATH = bin + path.delimiter + PATH;
+  t.after(() => { process.env.PATH = PATH; });
+  return {
+    arm: () => fsp.writeFile(armed, ''),
+    fired: async () => !(await exists(armed)),
+    async saved() {
+      const state = {};
+      for (const key of [...Object.keys(USER), 'seed', 'mergeMsg']) state[key] = await fsp.readFile(path.join(snap, key), 'latin1');
+      return state;
+    },
+  };
+}
+
+for (const state of STATES) {
+  test(`Apply refuses during the user's ${state} merge on main, keeps it byte-identical, then applies once it is committed`, async (t) => {
+    const { harness, id, repo, git } = await setup(t);
+    const wt = await previewed(harness, id, repo, git);
+    await otherBranch(repo, git);
+    await startMerge(repo, git, state);
+    const before = await userState(repo);
+    assert.equal(before.mergeHead.toString().trim(), git('rev-parse', 'other'));
+    assert.equal(before.unmerged.length > 0, state !== 'staged');
+
+    const declined = await harness.apply(id);
+    assert.deepEqual(await userState(repo), before);
+    assert.equal(declined.ok, false);
+    assert.equal(declined.error, MERGING);
+    await keptPreview(harness, id, repo, git, wt);
+    await commitThenApply(harness, id, repo, git, wt);
+  });
+}
+
+for (const op of ['cherry-pick', 'revert']) {
+  test(`Apply refuses during the user's stopped ${op} on main and changes nothing`, async (t) => {
+    const { harness, id, repo, git } = await setup(t);
+    const wt = await previewed(harness, id, repo, git);
+    await otherBranch(repo, git);
+    await fsp.writeFile(path.join(repo, 'seed.txt'), 'main\n');
+    git('commit', '-qam', 'main seed');
+    await fsp.writeFile(path.join(repo, 'seed.txt'), 'again\n');
+    git('commit', '-qam', 'main seed again');
+    assert.throws(() => git(op, op === 'revert' ? 'HEAD~1' : 'other'), (err) => err.status === 1);
+    const before = snapshot(harness, id, git);
+    const seed = await fsp.readFile(path.join(repo, 'seed.txt'), 'latin1');
+    const declined = await harness.apply(id);
+    assert.equal(declined.ok, false);
+    assert.equal(declined.error, `Finish or abort your in-progress ${op} first; nothing was changed.`);
+    assert.deepEqual(snapshot(harness, id, git), before);
+    assert.equal(await fsp.readFile(path.join(repo, 'seed.txt'), 'latin1'), seed);
+    await keptPreview(harness, id, repo, git, wt);
+  });
+}
+
+test('Apply refuses when the user starts a merge on main while preflight rebases the shadow branch', async (t) => {
+  const { harness, id, repo, git } = await setup(t);
+  const wt = await previewed(harness, id, repo, git);
+  await otherBranch(repo, git);
+  await commitFile(repo, git, 'independent.txt');
+  const barrier = await pauseRebase(repo);
+  const applying = harness.apply(id);
+  await barrier.entered();
+  await startMerge(repo, git, 'staged');
+  const before = await userState(repo);
+  await barrier.release();
+  const declined = await applying;
+  assert.deepEqual(await userState(repo), before);
+  assert.equal(declined.ok, false);
+  assert.equal(declined.error, MERGING);
+  await keptPreview(harness, id, repo, git, wt);
+  await commitThenApply(harness, id, repo, git, wt);
+});
+
+test('Apply refuses when the user starts a merge on main after --ff-only fails, before the fallback merge', async (t) => {
+  const { harness, id, repo, git } = await setup(t);
+  const wt = await previewed(harness, id, repo, git);
+  await otherBranch(repo, git);
+  await commitFile(repo, git, 'independent.txt');
+  const user = await userMergeDuringApply(t, repo, 'after --ff-only fails');
+  const barrier = await pauseRebase(repo);
+  const applying = harness.apply(id);
+  await barrier.entered();
+  // The paused rebase targets the old main. main gains a commit, so --ff-only fails.
+  await fsp.writeFile(path.join(repo, 'seed.txt'), 'main\n');
+  git('commit', '-qam', 'main seed');
+  await user.arm();
+  await barrier.release();
+  const declined = await applying;
+  assert.equal(await user.fired(), true);
+  assert.deepEqual(await userState(repo), await user.saved());
+  assert.equal(declined.ok, false);
+  assert.equal(declined.error, MERGING);
+  await keptPreview(harness, id, repo, git, wt);
+  await commitThenApply(harness, id, repo, git, wt);
+});
+
+test('A fallback merge that fails on a merge Apply did not start never aborts it', async (t) => {
+  const { harness, id, repo, git } = await setup(t);
+  const wt = await previewed(harness, id, repo, git);
+  const other = await otherBranch(repo, git);
+  await commitFile(repo, git, 'independent.txt');
+  // The user's merge starts in the gap after Apply's last check, just before
+  // its own `merge --no-edit`, which then fails on the user's MERGE_HEAD.
+  const user = await userMergeDuringApply(t, repo, 'just before merge --no-edit');
+  const barrier = await pauseRebase(repo);
+  const applying = harness.apply(id);
+  await barrier.entered();
+  await fsp.writeFile(path.join(repo, 'seed.txt'), 'main\n');
+  git('commit', '-qam', 'main seed');
+  await user.arm();
+  await barrier.release();
+  const declined = await applying;
+  assert.equal(await user.fired(), true);
+  const after = await userState(repo);
+  assert.deepEqual(after, await user.saved());
+  assert.equal(after.mergeHead.toString().trim(), other);
+  assert.equal(declined.ok, false);
+  await keptPreview(harness, id, repo, git, wt);
+  await commitThenApply(harness, id, repo, git, wt);
+});
+
+test('A fallback merge Apply started that conflicts is still aborted cleanly', async (t) => {
+  const { harness, id, repo, git } = await setup(t);
+  const wt = await previewed(harness, id, repo, git);
+  await commitFile(repo, git, 'independent.txt');
+  const barrier = await pauseRebase(repo);
+  const applying = harness.apply(id);
+  await barrier.entered();
+  // main adds its own result.txt: --ff-only fails and the fallback merge conflicts.
+  await fsp.writeFile(path.join(repo, 'result.txt'), 'main\n');
+  git('add', 'result.txt');
+  git('commit', '-qm', 'main result');
+  const mainTip = git('rev-parse', 'main');
+  await barrier.release();
+  const declined = await applying;
+  assert.equal(declined.ok, false);
+  assert.notEqual(declined.error, MERGING);
+  assert.equal(spawnSync('git', ['-C', repo, 'rev-parse', '-q', '--verify', 'MERGE_HEAD']).status, 1);
+  assert.equal(git('ls-files', '-u'), '');
+  assert.equal(git('status', '--porcelain'), '');
+  assert.equal(git('rev-parse', 'HEAD'), mainTip);
+  assert.equal(git('rev-parse', '--abbrev-ref', 'HEAD'), 'main');
+  assert.equal(await fsp.readFile(path.join(repo, 'result.txt'), 'utf8'), 'main\n');
+  assert.equal(harness.getRun(id).status, 'NEEDS_ME');
+  assert.equal(git('branch', '--list', wt.branch).replace(/^[*+ ]+/, ''), wt.branch);
+  assert.equal(await fsp.readFile(path.join(wt.worktreeDir, 'result.txt'), 'utf8'), 'work\n');
 });

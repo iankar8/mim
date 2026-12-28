@@ -314,7 +314,25 @@ export async function applyShadowWorktree(repoDir, worktreeDir, branch, baseBran
     const on = ref.ok ? ref.stdout.replace(/^refs\/heads\//, '') : 'a detached HEAD';
     return { ok: false, error: `Your checkout is on ${on}; this run was previewed against ${baseBranch}. Switch back to ${baseBranch} to apply.` };
   };
-  let off = repoDir && worktreeDir && await pathExists(worktreeDir) && await offBase();
+  // A merge, rebase, cherry-pick, revert or bisect in the checkout, or unmerged
+  // index entries, are the user's work in progress. Never merge into it or abort it.
+  const states = [['MERGE_HEAD', 'merge'], ['REBASE_HEAD', 'rebase'], ['rebase-merge', 'rebase'], ['rebase-apply', 'rebase'],
+    ['CHERRY_PICK_HEAD', 'cherry-pick'], ['sequencer', 'cherry-pick or revert'], ['REVERT_HEAD', 'revert'], ['BISECT_LOG', 'bisect']];
+  const busy = async () => {
+    const unsure = { ok: false, error: 'Cannot verify the worktree and base branch. Check them on the Mac before applying.' };
+    const inProgress = (what) => ({ ok: false, error: `Finish or abort your in-progress ${what} first; nothing was changed.` });
+    const where = await execAsync('git', ['-C', repoDir, 'rev-parse', ...states.flatMap(([p]) => ['--git-path', p])]);
+    const paths = where.ok ? where.stdout.split('\n') : [];
+    if (paths.length !== states.length) return unsure;
+    for (let i = 0; i < states.length; i++) {
+      if (await pathExists(path.resolve(repoDir, paths[i]))) return inProgress(states[i][1]);
+    }
+    const unmerged = await execAsync('git', ['-C', repoDir, 'ls-files', '-u']);
+    if (!unmerged.ok) return unsure;
+    return unmerged.stdout ? inProgress('merge') : null;
+  };
+  const blocked = async () => (await busy()) || (await offBase());
+  let off = repoDir && worktreeDir && await pathExists(worktreeDir) && await blocked();
   if (off) return off;
   const pre = await preflightRebaseCheck(repoDir, worktreeDir, branch, baseBranch);
   if (!pre.clean) {
@@ -328,10 +346,13 @@ export async function applyShadowWorktree(repoDir, worktreeDir, branch, baseBran
   const curBranch = await execAsync('git', ['-C', repoDir, 'rev-parse', '--abbrev-ref', 'HEAD']);
   // The user can switch branch while preflight runs: check again right before
   // each merge. A decline keeps the preview, worktree and shadow branch.
-  if ((off = await offBase())) return off;
+  if ((off = await blocked())) return off;
   const merge = await execAsync('git', ['-C', repoDir, 'merge', '--ff-only', branch]);
   if (!merge.ok) {
-    if ((off = await offBase())) return off;
+    if ((off = await blocked())) return off;
+    // Only a merge we started may be aborted: MERGE_HEAD was absent just now,
+    // and after a failure it must point at this exact shadow commit.
+    const tip = await execAsync('git', ['-C', repoDir, 'rev-parse', '--verify', '-q', 'refs/heads/' + branch]);
     // Fallback to clean no-edit merge commit
     const m2 = await execAsync('git', [
       '-C',
@@ -345,7 +366,8 @@ export async function applyShadowWorktree(repoDir, worktreeDir, branch, baseBran
       branch,
     ]);
     if (!m2.ok) {
-      await execAsync('git', ['-C', repoDir, 'merge', '--abort']);
+      const head = await execAsync('git', ['-C', repoDir, 'rev-parse', '--verify', '-q', 'MERGE_HEAD']);
+      if (tip.ok && head.ok && head.stdout === tip.stdout) await execAsync('git', ['-C', repoDir, 'merge', '--abort']);
       return { ok: false, error: m2.stderr || 'Merge failed; working tree untouched.' };
     }
   }
