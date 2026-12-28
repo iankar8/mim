@@ -522,6 +522,7 @@ pre.prompt{
         </div>
       </div>
       <div id="signupErr" class="err" hidden></div>
+      <button class="btn blue full" id="btnSignupBackup" type="button" hidden>Download recovery key</button>
       <button class="btn blue full" id="btnSignup" type="submit" style="margin-top:4px">Create E2E account</button>
     </form>
 
@@ -737,11 +738,56 @@ function loadState() {
     return JSON.parse(savedState || 'null');
   } catch { return null; }
 }
+// Every tab writes one shared account record. Hold the same lock only around
+// the final synchronous read/check/write, never network requests or rendering.
+// A denied lock must never fall back to an unguarded write.
+const writerUnavailable = 'Cannot safely save in this browser. Enable site storage and retry.';
+function commitAccount(write) {
+  const locks = navigator.locks;
+  if (locks?.request) return locks.request(STORAGE_KEY, { mode: 'exclusive' }, write);
+  // Without Web Locks a readwrite transaction on one empty store serializes
+  // the tabs. The read callback runs only after the transaction has the store.
+  // No message, key or other account data is ever written to IndexedDB.
+  return new Promise((resolve, reject) => {
+    const unavailable = () => reject(Error(writerUnavailable));
+    let open;
+    try { open = window.indexedDB.open('mim-account-writes', 1); }
+    catch { return unavailable(); }
+    open.onupgradeneeded = () => open.result.createObjectStore('mutex');
+    open.onerror = unavailable;
+    open.onblocked = () => {
+      open.onsuccess = () => open.result.close();
+      unavailable();
+    };
+    open.onsuccess = () => {
+      const db = open.result;
+      try {
+        const tx = db.transaction('mutex', 'readwrite');
+        tx.onabort = unavailable;
+        tx.objectStore('mutex').get(0).onsuccess = () => {
+          try {
+            const result = write();
+            tx.oncomplete = () => resolve(result);
+          } catch (err) { reject(err); }
+        };
+      } catch { unavailable(); }
+      finally { db.close(); }
+    };
+  });
+}
 function saveState(next = state) {
   const snapshot = next ? JSON.stringify(next) : null;
   if (next) localStorage.setItem(STORAGE_KEY, snapshot);
   else localStorage.removeItem(STORAGE_KEY);
+  if (localStorage.getItem(STORAGE_KEY) !== snapshot) throw Error('Browser storage did not retain the change.');
   savedState = snapshot;
+}
+function signIn(next) {
+  return commitAccount(() => {
+    if (state || localStorage.getItem(STORAGE_KEY) !== savedState) throw Error('MIM changed in another tab. Reload before signing in.');
+    saveState(next);
+    state = next;
+  });
 }
 // A sibling can receive messages or manage links while a request is pending.
 // Keep roster changes out of directory lookups and new sends. Only a local
@@ -784,12 +830,16 @@ function checkDelivery(account, home, cloudAtLookup) {
     throw Error('Cloud links changed during lookup. Reload before continuing.');
   }
 }
-function saveAccepted(account, home, changes) {
+async function saveAccepted(account, home, changes, committed) {
   try {
-    syncHistory(account, home, { mergeCloud: true });
-    const patch = changes();
-    saveState({ ...account, ...patch });
-    Object.assign(account, patch);
+    await commitAccount(() => {
+      syncHistory(account, home, { mergeCloud: true });
+      const patch = changes();
+      if (!patch) return;
+      saveState({ ...account, ...patch });
+      Object.assign(account, patch);
+      committed?.();
+    });
     return true;
   } catch { return false; }
 }
@@ -865,12 +915,15 @@ async function ensureWebHome() {
       await api('/v2/home/cert', { cert }, state.webHome.home_token);
       renewed = cert;
     } catch {}
-    syncHistory(account, home);
     if (renewed) {
-      home.cert = renewed;
-      saveState();
-      return home;
+      return commitAccount(() => {
+        syncHistory(account, home);
+        saveState({ ...account, webHome: { ...home, cert: renewed } });
+        home.cert = renewed;
+        return home;
+      });
     }
+    syncHistory(account, home);
   }
   const device = C.newDevice();
   const req = await api('/v2/pair/request', {
@@ -890,10 +943,13 @@ async function ensureWebHome() {
   await api('/v2/pair/approve', { code: req.code, cert }, state.account_token);
   syncHistory(account, home);
   const claimed = await api('/v2/pair/claim', { code: req.code, home_id: req.home_id });
-  syncHistory(account, home);
-  state.webHome = { home_id: claimed.home_id, home_token: claimed.home_token, device, cert };
-  saveState();
-  return state.webHome;
+  return commitAccount(() => {
+    syncHistory(account, home);
+    const webHome = { home_id: claimed.home_id, home_token: claimed.home_token, device, cert };
+    saveState({ ...account, webHome });
+    account.webHome = webHome;
+    return webHome;
+  });
 }
 
 function allConnectedAgents() {
@@ -992,7 +1048,7 @@ async function revokeCloud(name, info) {
   const link = cloudEdit(agent, info ?? state.cloud?.[agent]);
   await link.write(async () => {
     const result = await api('/v2/cloud/revoke', { agent }, state.account_token);
-    link.revoke(result?.revoked);
+    await link.revoke(result?.revoked);
     activePanel = null;
   });
   await refreshHomes();
@@ -1052,12 +1108,14 @@ function cloudEdit(agent, expected) {
   }
   function revoke(revoked) {
     retireInboxReads(account, home);
-    if (binding() !== original) {
-      // A name-wide revoke can reach the relay after another client rotated.
-      const id = account.cloud?.[agent]?.home_id;
-      if (typeof id !== 'string' || !id || !Array.isArray(revoked) || !revoked.includes(id)) throw Error(changed);
-    }
-    save();
+    return commitAccount(() => {
+      if (binding() !== original) {
+        // A name-wide revoke can reach the relay after another client rotated.
+        const id = account.cloud?.[agent]?.home_id;
+        if (typeof id !== 'string' || !id || !Array.isArray(revoked) || !revoked.includes(id)) throw Error(changed);
+      }
+      save();
+    });
   }
   async function activate(issued, result) {
     retireInboxReads(account, home);
@@ -1070,11 +1128,13 @@ function cloudEdit(agent, expected) {
           !(await soleCloudHome(agent, issued, other, account.account_token))) {
         throw Error('Could not confirm the active cloud link. Reload before continuing.');
       }
-      check(seen);
     }
     const info = { agent, home_id: result.home_id, mcp_url: result.mcp_url, rest_url: result.rest_url, created_at: Date.now() };
-    save(info);
-    activePanel = { kind: 'cloud', agent, info };
+    await commitAccount(() => {
+      check(seen);
+      save(info);
+      activePanel = { kind: 'cloud', agent, info };
+    });
   }
   check();
   return { check, write, activate, revoke };
@@ -1159,9 +1219,10 @@ function renderConnectPanel() {
 
 async function refreshHomes() {
   if (!state) return;
+  const account = state;
   try {
-    const r = await api('/v2/homes', undefined, state.account_token);
-    remoteHomes = r.homes || [];
+    const r = await api('/v2/homes', undefined, account.account_token);
+    if (state === account) remoteHomes = r.homes || [];
   } catch {}
 }
 
@@ -1192,21 +1253,33 @@ async function pollInbox() {
     if (reads.pending) reads.overlapped = true;
     if (++reads.pending > 2) reads.ambiguous = true;
     let id, listedAt, box;
+    const directory = '/v2/identity/' + encodeURIComponent(account.handle);
+    const usable = data => !data?.error && data?.ok !== false && Array.isArray(data?.homes) &&
+      data.homes.every(h => typeof h?.home_id === 'string');
     try {
-      id = await api('/v2/identity/' + encodeURIComponent(account.handle));
+      id = await api(directory);
       // Keep the directory first. Reading the inbox also consumes delivery alerts.
-      if (!current() || !Array.isArray(id?.homes) || id.homes.some(h => typeof h?.home_id !== 'string')) return;
+      if (!current() || !usable(id)) return;
       if (poll === reads.first) reads.homes = id.homes;
       listedAt = Math.floor(Date.now() / 1000);
       box = await api('/v2/inbox', undefined, home.home_token);
+      if (!current() || !Array.isArray(box?.messages) || !box.messages.length) return;
+      if (box.messages.some(m => typeof m?.id !== 'string')) return;
+      // A new sender may have joined after the first directory read. Check
+      // once after delivery before treating an unknown sender as rejected.
+      const listed = new Set(id.homes.map(h => h.home_id));
+      if (box.messages.some(m => !listed.has(m.from_home))) {
+        const fresh = await api(directory);
+        if (!current() || !usable(fresh)) return;
+        const present = new Set(fresh.homes.map(h => h.home_id));
+        if (box.messages.some(m => listed.has(m.from_home) && !present.has(m.from_home))) return;
+        id = fresh;
+      }
     } finally {
       reads.pending--;
       if (poll === reads.first) reads.ambiguous = true;
       if (!reads.pending && inboxReads === reads) inboxReads = null;
     }
-    if (!current() || !Array.isArray(box?.messages) || !box.messages.length) return;
-    if (box.messages.some(m => typeof m?.id !== 'string')) return;
-
     const homesById = new Map();
     for (const h of id.homes) {
       const now = Math.floor(Date.now() / 1000);
@@ -1260,8 +1333,16 @@ async function pollInbox() {
             }
             // An earlier recipient can react before the broadcast finishes.
             if (batch.sent.has(ref)) {
-              includedSends = batch.sent;
-              messages.push(...includedSends.values());
+              // Reserve a history slot for each incoming row before ACK.
+              // If the whole broadcast won't fit, this reaction can use
+              // its own slot for its target. Other sends stay in the batch.
+              const include = box.messages.length - 1 + batch.sent.size <= 100
+                ? batch.sent : [[ref, batch.sent.get(ref)]];
+              includedSends ||= new Set();
+              for (const [id, row] of include) {
+                includedSends.add(id);
+                messages.push(row);
+              }
               index = messages.findIndex((x) => x.id === ref);
             }
           }
@@ -1302,29 +1383,42 @@ async function pollInbox() {
     }
     if (taskMeta && JSON.stringify(taskMeta) !== JSON.stringify(account.taskMeta)) changed = true;
     const next = changed && { ...account, messages: messages.slice(-100), taskMeta: taskMeta || account.taskMeta || {} };
+    const stagedFrom = savedState, priorPage = lastInboxPage;
     try {
-      // Detect a previous change in another tab. Storage reads and writes aren't atomic together.
-      if (localStorage.getItem(STORAGE_KEY) !== savedState) {
-        toast('MIM changed in another tab. Reload to check your inbox.');
-        return;
-      }
-      if (next) saveState(next);
-    } catch {
-      toast('Could not save your inbox in this browser. Will retry on the next check.');
+      const accepted = await commitAccount(() => {
+        // A queued page must never replace an intervening send or newer title.
+        if (!current() || savedState !== stagedFrom || lastInboxPage !== priorPage) return false;
+        if (localStorage.getItem(STORAGE_KEY) !== savedState) {
+          toast('MIM changed in another tab. Reload to check your inbox.');
+          return false;
+        }
+        if (next) {
+          saveState(next);
+          if (includedSends) {
+            const sent = outgoing.get(account).sent;
+            for (const id of includedSends) sent.delete(id);
+          }
+          account.messages = next.messages;
+          account.taskMeta = next.taskMeta;
+        }
+        // Even a verified replay can supersede an older title. Retain at most one relay page.
+        if (verified) lastInboxPage = { poll, ids: ackIds.length <= 100 ? ackIds : null };
+        return true;
+      });
+      if (!accepted || !current()) return;
+    } catch (err) {
+      toast(err.message === writerUnavailable ? writerUnavailable : 'Could not save your inbox in this browser. Will retry on the next check.');
       return;
     }
-    // Even a verified replay can supersede an older title. Retain at most one relay page.
-    if (verified) lastInboxPage = { poll, ids: ackIds.length <= 100 ? ackIds : null };
     if (next) {
-      includedSends?.clear();
-      account.messages = next.messages;
-      account.taskMeta = next.taskMeta;
       renderFeed();
       if (currentView === 'tasks') refreshTasks();
     }
     // The relay can remove these envelopes as soon as it receives the request.
     const ids = deferredReactions ? ackIds.filter(id => !deferredReactions.has(id)) : ackIds;
-    if (ids.length && current()) await api('/v2/ack', { ids }, home.home_token).catch(() => {});
+    if (ids.length && current() && localStorage.getItem(STORAGE_KEY) === savedState) {
+      await api('/v2/ack', { ids: [...new Set(ids)] }, home.home_token).catch(() => {});
+    }
   } catch {}
 }
 let inboxPollStarted = 0;
@@ -1370,13 +1464,10 @@ async function sendEncrypted(target, text) {
     interrupted = true;
   }
   if (!sent) throw new Error('No live home found for ' + target + '. Connect it in Agents first.');
-  const saved = !batch.sent.size || saveAccepted(account, home, () => ({
+  const saved = !batch.sent.size || await saveAccepted(account, home, () => batch.sent.size && ({
     messages: [...(account.messages || []), ...batch.sent.values()].slice(-100),
-  }));
-  if (saved && batch.sent.size) {
-    batch.sent.clear();
-    renderFeed();
-  }
+  }), () => batch.sent.clear());
+  if (saved && state === account && account.webHome === home) renderFeed();
   if (!saved || interrupted) {
     const status = target === '@here' ? 'Sent to ' + sent + ' of ' + targets.length + ' agents.' : 'Message sent.';
     toast(status + (saved ? ' Further delivery unconfirmed.' : ' Local history could not be saved. Reload before sending again.'));
@@ -1391,7 +1482,7 @@ async function createSharedTask(title, toAgent, retry) {
   if (retry && home !== retry.home) return;
   const tid = retry?.tid || 't_' + randHex(8);
   if (!retry) await api('/v2/task/create', { id: tid, creator_agent: 'me', to_agent: toAgent }, home.home_token);
-  if (!saveAccepted(account, home, () => ({ taskMeta: { ...account.taskMeta, [tid]: { title, text: '' } } }))) {
+  if (!await saveAccepted(account, home, () => ({ taskMeta: { ...account.taskMeta, [tid]: { title, text: '' } } }))) {
     // The relay has the task ID. Only this account can retry saving its title.
     let draft;
     try { syncHistory(account, home, { mergeCloud: true }); draft = { account, home, tid, toAgent }; } catch {}
@@ -1401,6 +1492,7 @@ async function createSharedTask(title, toAgent, retry) {
   }
   // Seal task title to all valid homes so Mac & cloud agents read it E2E
   try {
+    syncHistory(account, home);
     const cloudAtLookup = account.cloud;
     const id = await api('/v2/identity/' + encodeURIComponent(state.handle));
     checkDelivery(account, home, cloudAtLookup);
@@ -1649,6 +1741,8 @@ $('tabRestore').onclick = () => {
 
 $('signupForm').onsubmit = async (e) => {
   e.preventDefault();
+  const backup = $('btnSignupBackup');
+  if (!backup.hidden || $('btnSignup').disabled) return;
   const err = $('signupErr'); err.hidden = true;
   const handle = $('inHandle').value.trim().toLowerCase().replace(/^@/, '');
   const inviteEl = $('inInvite');
@@ -1660,8 +1754,17 @@ $('signupForm').onsubmit = async (e) => {
     const identity = C.newIdentity();
     const payload = invite ? { handle, identity_key: identity.pub, invite_code: invite } : { handle, identity_key: identity.pub };
     const res = await api('/v2/signup', payload);
-    state = { handle: res.handle, identity, account_token: res.account_token, cloud: {}, webHome: null, messages: [], taskMeta: {} };
-    saveState();
+    const account = { handle: res.handle, identity, account_token: res.account_token, cloud: {}, webHome: null, messages: [], taskMeta: {} };
+    try { await signIn(account); }
+    catch {
+      // The relay already claimed this handle. Keep its only credentials
+      // available in this tab without replacing another tab's account.
+      backup.onclick = () => downloadRecovery(account);
+      backup.hidden = false;
+      err.textContent = 'Created @' + account.handle + ', but this browser could not save it. Download your recovery key before leaving this page, then use Restore recovery key.';
+      err.hidden = false;
+      return;
+    }
     await ensureWebHome();
     await refreshHomes();
     renderAll();
@@ -1671,7 +1774,7 @@ $('signupForm').onsubmit = async (e) => {
     err.textContent = ex.message;
     err.hidden = false;
   } finally {
-    $('btnSignup').disabled = false;
+    $('btnSignup').disabled = !backup.hidden;
   }
 };
 
@@ -1682,8 +1785,11 @@ $('restoreFile').onchange = async (e) => {
     if (!file) return;
     const j = JSON.parse(await file.text());
     if (!j?.handle || !j?.identity?.pub || !j?.identity?.priv || !j?.account_token) throw new Error('Not a valid MIM recovery key file.');
-    state = { handle: j.handle, identity: j.identity, account_token: j.account_token, cloud: j.cloud || {}, webHome: null, messages: [], taskMeta: {} };
-    saveState();
+    await signIn({ handle: j.handle, identity: j.identity, account_token: j.account_token, cloud: j.cloud || {}, webHome: null, messages: [], taskMeta: {} });
+    $('btnSignupBackup').onclick = null;
+    $('btnSignupBackup').hidden = true;
+    $('btnSignup').disabled = false;
+    $('signupErr').hidden = true;
     await ensureWebHome();
     await refreshHomes();
     await refreshTasks();
@@ -1695,27 +1801,39 @@ $('restoreFile').onchange = async (e) => {
   }
 };
 
-$('btnBackup').onclick = () => {
-  if (!state) return;
-  const payload = { version: 2, handle: state.handle, identity: state.identity, account_token: state.account_token, cloud: state.cloud || {}, exported_at: new Date().toISOString() };
+$('btnBackup').onclick = () => downloadRecovery(state);
+function downloadRecovery(account) {
+  if (!account) return;
+  const payload = { version: 2, handle: account.handle, identity: account.identity, account_token: account.account_token, cloud: account.cloud || {}, exported_at: new Date().toISOString() };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = \`mim-recovery-\${state.handle}.json\`;
+  a.download = \`mim-recovery-\${account.handle}.json\`;
   a.click();
-  toast('Saved mim-recovery-' + state.handle + '.json — keep it private.');
-};
+  toast('Keep mim-recovery-' + account.handle + '.json private.');
+}
 
-$('btnLogout').onclick = () => {
-  if (!confirm('Sign out of this browser? Make sure you downloaded your recovery key first if you want to keep @' + state.handle + '.')) return;
+$('btnLogout').onclick = async () => {
+  if (!state || !confirm('Sign out of this browser? Make sure you downloaded your recovery key first if you want to keep @' + state.handle + '.')) return;
+  const account = state, home = account.webHome;
+  try {
+    await commitAccount(() => {
+      syncHistory(account, home, { mergeCloud: true });
+      saveState(null);
+      clearSession();
+    });
+    renderAll();
+  } catch (ex) { toast(ex.message); }
+};
+function clearSession() {
   clearInterval(vmTimer);
   clearTaskDraft();
+  $('sendText').value = '';
   state = null;
+  remoteHomes.length = 0;
   activePanel = null;
   relayTasks = [];
-  saveState();
-  renderAll();
-};
+}
 
 $('customForm').onsubmit = (e) => {
   e.preventDefault();
@@ -1727,13 +1845,15 @@ $('customForm').onsubmit = (e) => {
 $('sendForm').onsubmit = async (e) => {
   e.preventDefault();
   const err = $('sendErr'); err.hidden = true;
-  const text = $('sendText').value.trim();
+  const account = state, input = $('sendText'), submitted = input.value;
+  const text = submitted.trim();
   if (!text) return;
   $('btnSend').disabled = true;
   try {
     await sendEncrypted(selectedTarget, text);
-    $('sendText').value = '';
+    if (state === account && input.value === submitted) input.value = '';
   } catch (ex) {
+    if (state !== account) return;
     err.textContent = ex.message;
     err.hidden = false;
   } finally {
@@ -1774,12 +1894,25 @@ $('taskTitle').onchange = () => {
   if (taskDraft && !$('taskTitle').value) clearTaskDraft();
 };
 window.addEventListener('storage', e => {
-  if (!taskDraft || (e.key !== STORAGE_KEY && e.key !== null)) return;
-  let stored;
-  try { stored = JSON.parse(e.newValue); } catch {}
-  if (stored?.handle !== taskDraft.account.handle || stored?.account_token !== taskDraft.account.account_token ||
-      stored?.identity?.pub !== taskDraft.account.identity?.pub || stored?.webHome?.home_id !== taskDraft.home.home_id ||
-      stored?.webHome?.home_token !== taskDraft.home.home_token) clearTaskDraft();
+  if (!state || (e.key !== STORAGE_KEY && e.key !== null)) return;
+  try {
+    // Events can arrive late. Read the current record, never apply an old event.
+    const snapshot = localStorage.getItem(STORAGE_KEY);
+    if (snapshot === savedState) return;
+    const stored = JSON.parse(snapshot);
+    if (stored?.handle !== state.handle || stored?.account_token !== state.account_token ||
+        stored?.identity?.pub !== state.identity?.pub || stored?.webHome?.home_id !== state.webHome?.home_id ||
+        stored?.webHome?.home_token !== state.webHome?.home_token) {
+      clearSession();
+      savedState = null;
+      renderAll();
+      if (stored) toast('MIM changed in another tab. Reload before continuing.');
+      return;
+    }
+    syncHistory(state, state.webHome, { mergeCloud: true });
+    renderFeed();
+    if (currentView === 'tasks') renderTasks();
+  } catch { toast('MIM changed in another tab. Reload before continuing.'); }
 });
 
 $('pairForm').onsubmit = async (e) => {

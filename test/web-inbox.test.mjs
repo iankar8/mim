@@ -9,11 +9,12 @@ const persistence = html.slice(html.indexOf('function loadState()'), html.indexO
 const webHome = html.slice(html.indexOf('async function ensureWebHome()'), html.indexOf('function cloudPromptFor('));
 const cloudWriters = html.slice(html.indexOf('async function connectCloud('), html.indexOf('async function startVmConnect('));
 const writers = html.slice(html.indexOf('async function sendEncrypted('), html.indexOf('function renderFeed()'));
+const sendForm = html.slice(html.indexOf("$('sendForm').onsubmit"), html.indexOf("$('taskForm').onsubmit"));
 const taskForm = html.slice(html.indexOf("$('taskForm').onsubmit"), html.indexOf("$('pairForm').onsubmit"));
 const taskView = html.slice(html.indexOf('function renderTasks()'), html.indexOf('function renderAll()'));
 const signOut = html.slice(html.indexOf("$('btnLogout').onclick"), html.indexOf("$('customForm').onsubmit"));
 const makePage = new Function('localStorage', 'document', 'C', 'api', 'render', 'Date', 'toast', 'navigator', 'AbortSignal', `
-  const currentView = 'activity';
+  const currentView = 'activity', selectedTarget = 'agent';
   const STORAGE_KEY = 'aim_web_account_v1';
   let savedState;
   ${persistence}
@@ -26,18 +27,20 @@ const makePage = new Function('localStorage', 'document', 'C', 'api', 'render', 
   ${writers}
   const fields = {taskForm: {}, taskTitle: {value: ''}, btnAddTask: {textContent: 'Add to-do'},
     taskAssignee: {value: 'agent', disabled: false, set innerHTML(value) { this.value = 'me'; }},
-    taskCount: {}, taskList: {}, btnLogout: {}};
+    taskCount: {}, taskList: {}, btnLogout: {}, sendText: {}, sendForm: {}, btnSend: {}, sendErr: {}};
   const $ = id => fields[id];
-  const window = {addEventListener(name, fn) { this[name] = fn; }};
+  const window = {get indexedDB() { return navigator.indexedDB; }, addEventListener(name, fn) { this[name] = fn; }};
   let relayTasks = [], activePanel, vmTimer;
   const renderAll = () => {}, confirm = () => true, clearInterval = () => {};
   const renderConnectPanel = () => {}, refreshHomes = async () => navigator.refresh?.();
   ${cloudWriters}
   ${taskView}
   ${signOut}
+  ${sendForm}
   ${taskForm}
   return { session: state, poll: pollInbox, replace(next) { state = next; },
     fields, submit: () => fields.taskForm.onsubmit({preventDefault() {}}),
+    submitSend: () => fields.sendForm.onsubmit({preventDefault() {}}),
     renderTasks, logout: fields.btnLogout.onclick, connectCloud, revokeCloud,
     storageChanged: () => window.storage?.({key: STORAGE_KEY, newValue: localStorage.value}),
     send: (target = 'agent') => sendEncrypted(target, 'Outgoing'), task: () => createSharedTask('To do', 'agent') };
@@ -60,6 +63,28 @@ const message = (id, body) => ({
 });
 const item = message('m1', {text: 'Hello'});
 const account = () => ({handle, identity, webHome: {device, home_id: 'web', home_token: 'test'}});
+
+// A synthetic transaction with an empty store. Follow the browser's callback
+// order and expose no method for writing credentials into the lock database.
+function fixtureStore() {
+  return {open() {
+    const request = {result: {
+      close() {},
+      transaction(store, mode) {
+        assert.equal(store, 'mutex');
+        assert.equal(mode, 'readwrite');
+        const tx = {objectStore: () => ({get() {
+          const read = {};
+          queueMicrotask(() => { read.onsuccess(); tx.oncomplete?.(); });
+          return read;
+        }})};
+        return tx;
+      },
+    }};
+    queueMicrotask(() => request.onsuccess());
+    return request;
+  }};
+}
 
 function page(session = account()) {
   const log = {paths: [], checks: [], opened: 0, acks: [], saves: 0, renders: 0};
@@ -102,7 +127,7 @@ function page(session = account()) {
     if (path === '/v2/home/cert') return relay.renew?.() ?? {};
     throw Error('Unexpected request');
   };
-  const browser = {};
+  const browser = {indexedDB: fixtureStore()};
   const tab = () => makePage(storage, doc, C, api, render, {now: () => relay.now * 1000}, msg => notices.push(msg),
     browser, {timeout: ms => browser.timeout?.(ms) ?? AbortSignal.timeout(ms)});
   return {...tab(), tab, storage, relay, doc, log, events, notices, browser};
@@ -781,6 +806,10 @@ function installLocks(p) {
   const held = new Set(), names = [];
   p.browser.locks = {
     async request(name, options, run) {
+      if (name === 'aim_web_account_v1') {
+        assert.equal(options.mode, 'exclusive');
+        return run({name});
+      }
       assert.equal(options.ifAvailable, true);
       names.push(name);
       if (held.has(name)) return run(null);
@@ -1409,10 +1438,403 @@ test('explicitly clearing the retry field or signing out discards only the local
     if (action === 'clear') {
       p.fields.taskTitle.value = '';
       p.fields.taskTitle.onchange?.();
-    } else p.logout();
+    } else await p.logout();
     assert.equal(p.fields.taskTitle.value, '');
     assert.equal(p.fields.btnAddTask.textContent, 'Add to-do');
     assert.equal(p.fields.taskAssignee.disabled, false);
     assert.deepEqual(p.log.paths, [['/v2/task/create', 'test']]);
   }
 });
+
+// Hold just the local transaction. Network requests must never hold this lock.
+function accountLocks(p) {
+  const pending = [];
+  let inside = false;
+  p.browser.locks = {request(name, options, run) {
+    if (name.startsWith('mim.cloud:')) return run({name});
+    assert.equal(name, 'aim_web_account_v1');
+    assert.equal(options.mode, 'exclusive');
+    const result = Promise.withResolvers();
+    pending.push(() => {
+      assert.equal(inside, false);
+      try {
+        inside = true;
+        const value = run({name});
+        assert.equal(value?.then, undefined, 'only a synchronous local commit may hold the lock');
+        result.resolve(value);
+      } catch (e) { result.reject(e); } finally { inside = false; }
+    });
+    return result.promise;
+  }};
+  const set = p.storage.setItem.bind(p.storage), remove = p.storage.removeItem.bind(p.storage);
+  p.storage.setItem = (...args) => { assert.ok(inside, 'unguarded write'); set(...args); };
+  p.storage.removeItem = (...args) => { assert.ok(inside, 'unguarded sign-out'); remove(...args); };
+  return async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(pending.length, 'expected an account lock request');
+    pending.shift()();
+  };
+}
+
+test('all account writers serialize their commits while an earlier receipt is still pending', async () => {
+  const p = writerPage(), grant = accountLocks(p), second = p.tab(), ack = pause(p, 'ack');
+  const receiving = p.poll(), sending = second.send();
+  await grant();
+  await ack.started;
+  assert.deepEqual(p.tab().session.messages.map(m => m.id), ['m1']);
+  await grant();
+  await sending;
+  const creating = p.task();
+  await grant();
+  await creating;
+  const revoking = second.revokeCloud('other');
+  await grant();
+  await revoking;
+  const connecting = second.connectCloud('extra');
+  await grant();
+  await connecting;
+  ack.resume();
+  await receiving;
+  const final = p.tab().session;
+  assert.deepEqual(final.messages.map(m => m.id), ['m1', 'm_fixture1']);
+  assert.equal(final.taskMeta.t_fixture1.title, 'To do');
+  assert.equal(final.cloud.extra.home_id, 'new');
+  assert.equal(final.cloud.other, undefined);
+  const logout = second.logout();
+  await grant();
+  await logout;
+  assert.equal(p.storage.value, null);
+});
+
+test('an account or home replacement while queued never receives the old tab’s write or ACK', async () => {
+  for (const action of ['poll', 'send', 'task', 'logout']) {
+    for (const change of ['logout', 'account', 'home']) {
+      const p = writerPage(), grant = accountLocks(p);
+      const op = p[action]();
+      await new Promise(resolve => setImmediate(resolve));
+      const next = JSON.parse(p.storage.value);
+      if (change === 'account') next.account_token = 'replacement';
+      if (change === 'home') next.webHome.home_token = 'new';
+      const expected = p.storage.value = change === 'logout' ? null : JSON.stringify(next);
+      await grant();
+      await op;
+      assert.equal(p.storage.value, expected);
+      assert.deepEqual(p.log.acks, []);
+      assert.equal(p.log.saves, 0);
+      if (action === 'task') assert.deepEqual(p.log.paths.map(([path]) => path), ['/v2/task/create']);
+    }
+  }
+});
+
+test('storage events adopt the latest committed history and stop polling after sibling logout', async () => {
+  const p = writerPage(), sibling = p.tab();
+  await p.poll();
+  sibling.storageChanged();
+  assert.deepEqual(sibling.session.messages.map(m => m.id), ['m1']);
+  const later = message('second', {text: 'Later'});
+  p.relay.inbox = () => ({messages: [later]});
+  await sibling.poll();
+  assert.deepEqual(p.tab().session.messages.map(m => m.id), ['m1', 'second']);
+  assert.deepEqual(p.log.acks, [['m1'], ['second']]);
+  await p.logout();
+  sibling.storageChanged();
+  const calls = p.log.paths.length;
+  await sibling.poll();
+  assert.equal(p.log.paths.length, calls);
+  assert.equal(p.storage.value, null);
+});
+
+test('denied locks and dropped writes cannot confirm an unsaved reply, and recovery saves exactly once', async () => {
+  for (const fault of ['denied', 'discarded']) {
+    const p = writerPage(), set = p.storage.setItem;
+    if (fault === 'denied') p.browser.locks = {request: async () => { throw Error('Denied'); }};
+    if (fault === 'discarded') p.storage.setItem = () => {};
+    await p.poll();
+    assert.deepEqual(p.events, []);
+    assert.deepEqual(p.session.messages, []);
+    assert.deepEqual(p.tab().session.messages, []);
+    assert.match(p.notices[0], /retry/i);
+    delete p.browser.locks;
+    p.storage.setItem = set;
+    await p.poll();
+    assert.deepEqual(p.events, ['save test', 'render test', 'ack test']);
+    assert.deepEqual(p.tab().session.messages.map(m => m.id), ['m1']);
+  }
+});
+
+test('a stale logout cannot delete a sibling’s replacement account', async () => {
+  const p = writerPage();
+  const next = JSON.parse(p.storage.value);
+  next.account_token = 'replacement';
+  p.storage.value = JSON.stringify(next);
+  await p.logout();
+  assert.deepEqual(p.tab().session, next);
+});
+
+test('a failed certificate save does not silently promote an uncommitted home', async () => {
+  const p = page(), before = JSON.parse(p.storage.value);
+  p.storage.fail = true;
+  await assert.rejects(p.send(), /quota/i);
+  assert.deepEqual(p.session, before);
+  assert.deepEqual(p.tab().session, before);
+});
+
+test('a late duplicate receipt cannot undo a newer send or a sibling’s committed reply', async () => {
+  const p = writerPage(), ack = pause(p, 'ack');
+  p.relay.inbox = () => ({messages: [item, item]});
+  const first = p.poll();
+  await ack.started;
+  const sibling = p.tab();
+  const follow = message('m2', {text: 'Second reply'});
+  p.relay.inbox = () => ({messages: [item, follow]});
+  p.relay.ack = () => ({ok: true});
+  await sibling.poll();
+  await sibling.send();
+  const durable = p.storage.value;
+  ack.resume({ok: true});
+  await first;
+  assert.equal(p.storage.value, durable);
+  assert.deepEqual(p.log.acks, [['m1'], ['m1', 'm2']]);
+  assert.deepEqual(p.tab().session.messages.map(m => m.id), ['m1', 'm2', 'm_fixture1']);
+});
+
+test('a poll queued behind a local send leaves its stale page pending for safe redelivery', async () => {
+  const p = writerPage(), grant = accountLocks(p);
+  const sending = p.send();
+  await new Promise(resolve => setImmediate(resolve));
+  const queued = p.poll();
+  await grant();
+  await sending;
+  await grant();
+  await queued;
+  assert.deepEqual(p.log.acks, []);
+  assert.deepEqual(p.tab().session.messages.map(m => m.id), ['m_fixture1']);
+  const retry = p.poll();
+  await grant();
+  await retry;
+  assert.deepEqual(p.log.acks, [['m1']]);
+  assert.deepEqual(p.tab().session.messages.map(m => m.id), ['m_fixture1', 'm1']);
+});
+
+test('a queued reaction commit consumes only the confirmed sends included in its snapshot', async () => {
+  const p = writerPage();
+  const {sent, rx, finish} = await heldBroadcast(p, 2);
+  const grant = accountLocks(p);
+  p.relay.inbox = () => ({messages: [rx]});
+  const polling = p.poll();
+  await new Promise(resolve => setImmediate(resolve));
+  const sending = finish();
+  await grant();
+  await polling;
+  assert.deepEqual(p.log.acks, [['reaction']]);
+  assert.deepEqual(p.tab().session.messages.map(m => m.id), [sent[0].id]);
+  await grant();
+  await sending;
+  const saved = p.tab().session.messages;
+  assert.deepEqual(saved.map(m => m.id), sent.map(m => m.id));
+  assert.deepEqual(saved[0].reactions, {ok: ['agent']});
+  assert.equal(p.log.saves, 2);
+});
+
+test('a logout after the write but before the lock promise settles prevents a stale ACK', async () => {
+  const p = writerPage();
+  p.browser.locks = {async request(name, options, run) {
+    const result = run({name});
+    assert.deepEqual(p.tab().session.messages.map(m => m.id), ['m1']);
+    p.storage.value = null;
+    p.storageChanged();
+    return result;
+  }};
+  await p.poll();
+  assert.equal(p.storage.value, null);
+  assert.deepEqual(p.log.acks, []);
+  assert.equal(p.log.saves, 1);
+  assert.equal(p.log.renders, 0);
+});
+
+test('a full inbox with a broadcast reaction never acknowledges a reply evicted before its first save', async () => {
+  const p = writerPage({cloud: {agent: {}, other: {}, third: {}}});
+  p.relay.roster = () => ({homes: [{home_id: 'one', cert: crypto.certify(identity, {
+    handle, home_id: 'one', agents: ['agent', 'other', 'third'], sign_key: author.sign_pub, box_key: author.box_pub,
+  }, 60, start)}]});
+  const sent = [], paused = Promise.withResolvers(), resume = Promise.withResolvers();
+  p.relay.send = body => {
+    sent.push(body.id);
+    if (sent.length === 3) { paused.resolve(); return resume.promise; }
+  };
+  const sending = p.send('@here');
+  await paused.promise;
+  const replies = Array.from({length: 99}, (_, i) => ({...item, id: 'reply' + i}));
+  const reaction = message('reaction', {reaction: {for: sent[0], emoji: 'ok'}});
+  p.relay.inbox = () => ({messages: [...replies, reaction]});
+  await p.poll();
+  const saved = p.tab().session.messages;
+  const received = saved.filter(m => m.id.startsWith('reply')).map(m => m.id);
+  assert.deepEqual(received, replies.map(m => m.id));
+  assert.deepEqual(saved.find(m => m.id === sent[0])?.reactions, {ok: ['agent']});
+  assert.deepEqual(p.log.acks, [[...received, 'reaction']]);
+  resume.resolve();
+  await sending;
+  assert.deepEqual(p.tab().session.messages.filter(m => sent.includes(m.id)).map(m => m.id), sent);
+});
+
+test('a sender joining between directory and inbox gets a fresh verified lookup before ACK', async () => {
+  const p = writerPage();
+  let joined = false;
+  p.relay.roster = () => ({homes: joined ? homes : [homes[1]]});
+  p.relay.inbox = () => { joined = true; return {messages: [item]}; };
+  await p.poll();
+  assert.deepEqual(p.log.paths.map(([path]) => path), ['/v2/identity/fixture', '/v2/inbox', '/v2/identity/fixture', '/v2/ack']);
+  assert.deepEqual(p.events, ['save test', 'render test', 'ack test']);
+  assert.deepEqual(p.tab().session.messages.map(m => m.id), ['m1']);
+});
+
+test('a missing sender gets one fresh lookup per batch, even with multiple unknown rows', async () => {
+  const p = writerPage();
+  p.relay.roster = () => ({homes: []});
+  p.relay.inbox = () => ({messages: [item, {...item, id: 'm2', from_home: 'absent'}]});
+  await p.poll();
+  assert.equal(p.log.paths.filter(([path]) => path.startsWith('/v2/identity/')).length, 2);
+  assert.deepEqual(p.log.acks, [['m1', 'm2']]);
+  assert.equal(p.log.opened, 0);
+  assert.equal(p.log.saves, 0);
+});
+
+test('an unreliable fresh directory leaves unknown rows pending without crossing sessions', async () => {
+  for (const mode of ['offline', 'invalid', 'logout', 'home', 'replacement']) {
+    const p = writerPage();
+    let reads = 0;
+    p.relay.roster = () => {
+      if (!reads++) return {homes: []};
+      if (mode === 'offline') throw Error('offline');
+      if (mode === 'invalid') return {homes: [null]};
+      if (mode === 'logout') p.replace(null);
+      if (mode === 'home') p.session.webHome = {...p.session.webHome};
+      if (mode === 'replacement') p.replace({...p.session});
+      return {homes};
+    };
+    await p.poll();
+    assert.equal(reads, 2, mode);
+    assert.deepEqual(p.log.acks, [], mode);
+    assert.equal(p.log.saves, 0, mode);
+    assert.deepEqual(p.tab().session.messages, [], mode);
+  }
+});
+
+test('an unavailable, blocked or aborted transaction never runs an unguarded or late writer', async () => {
+  for (const mode of ['missing', 'permission', 'blocked', 'aborted']) {
+    const p = writerPage();
+    if (mode === 'missing') delete p.browser.indexedDB;
+    if (mode === 'permission') p.browser.indexedDB.open = () => { throw Error('Denied'); };
+    if (mode === 'blocked' || mode === 'aborted') {
+      const open = fixtureStore().open;
+      p.browser.indexedDB.open = () => {
+        const request = open();
+        if (mode === 'blocked') {
+          // Simulate a delayed successful open after the blocked notification.
+          const later = request.result.transaction;
+          request.result.transaction = (...args) => { p.browser.late = true; return later(...args); };
+          const blocked = {};
+          queueMicrotask(() => { blocked.onblocked(); blocked.onsuccess(); });
+          request.onsuccess = () => {};
+          blocked.result = request.result;
+          return blocked;
+        }
+        request.result.transaction = () => {
+          const tx = {objectStore: () => ({get: () => ({})})};
+          queueMicrotask(() => tx.onabort());
+          return tx;
+        };
+        return request;
+      };
+    }
+    await p.poll();
+    assert.deepEqual(p.events, [], mode);
+    assert.equal(p.browser.late, undefined, mode);
+    assert.match(p.notices[0], /storage.*retry/i);
+    assert.deepEqual(p.tab().session.messages, []);
+    p.browser.indexedDB = fixtureStore();
+    await p.poll();
+    assert.deepEqual(p.events, ['save test', 'render test', 'ack test']);
+  }
+});
+
+test('a claimed handle with an unsaved account keeps a manual recovery export and never signs up twice', async () => {
+  const auth = html.slice(html.indexOf("$('signupForm').onsubmit"), html.indexOf("$('btnLogout').onclick"));
+  const signupPage = new Function('localStorage', 'navigator', 'api', 'download', `
+    const STORAGE_KEY = 'aim_web_account_v1', PLACEHOLDERS = new Set();
+    let savedState;
+    ${persistence}
+    let state = loadState();
+    const C = {newIdentity: () => ({pub: 'synthetic-public', priv: 'synthetic-private'})};
+    const fields = {signupForm: {}, signupErr: {hidden: true}, btnSignup: {}, inHandle: {value:'claimed'},
+      btnSignupBackup: {hidden: true}, restoreFile: {}, btnBackup: {}};
+    const $ = id => fields[id], toast = () => {};
+    const URL = {createObjectURL: blob => blob, revokeObjectURL() {}};
+    const document = {createElement: () => ({click(){ download(this.download, this.href); }})};
+    ${auth}
+    return {fields, submit: () => fields.signupForm.onsubmit({preventDefault(){}})};
+  `);
+  for (const reason of ['denied', 'quota', 'sibling', 'rejected']) {
+    const local = {value: null, getItem() { return this.value; }, setItem(key, value) {
+      if (reason === 'quota') throw Error('Full');
+      this.value = value;
+    }};
+    const browser = {locks: {request(name, options, run) {
+      if (reason === 'denied') throw Error('Denied');
+      return run({name});
+    }}};
+    const requests = [], downloads = [];
+    const p = signupPage(local, browser, async (path, body) => {
+      requests.push(path);
+      if (reason === 'rejected') throw Error('Handle taken');
+      if (reason === 'sibling') local.value = '{"handle":"other"}';
+      return {handle: body.handle, account_token: 'synthetic'};
+    }, (filename, blob) => downloads.push({filename, blob}));
+    await p.submit();
+    assert.equal(downloads.length, 0, 'never download automatically');
+    assert.equal(p.fields.signupErr.hidden, false);
+    if (reason === 'rejected') {
+      assert.equal(p.fields.btnSignupBackup.hidden, true);
+      assert.equal(p.fields.btnSignup.disabled, false);
+      continue;
+    }
+    assert.equal(p.fields.btnSignupBackup.hidden, false, reason);
+    assert.match(p.fields.signupErr.textContent, /recovery key/i);
+    assert.equal(p.fields.btnSignup.disabled, true);
+    await p.submit();
+    assert.deepEqual(requests, ['/v2/signup']);
+    p.fields.btnSignupBackup.onclick();
+    assert.equal(downloads.length, 1);
+    assert.equal(downloads[0].filename, 'mim-recovery-claimed.json');
+    const {exported_at, ...data} = JSON.parse(await downloads[0].blob.text());
+    assert.ok(Date.parse(exported_at));
+    assert.deepEqual(data, {version: 2, handle: 'claimed', account_token: 'synthetic', cloud: {},
+      identity: {pub: 'synthetic-public', priv: 'synthetic-private'}});
+    assert.equal(local.value, reason === 'sibling' ? '{"handle":"other"}' : null);
+  }
+});
+
+for (const scenario of ['unchanged', 'edit', 'logout', 'replacement']) {
+  test('a late accepted send clears only its own unchanged draft after the queued commit (' + scenario + ')', async () => {
+    const p = writerPage(), grant = accountLocks(p);
+    p.fields.sendText.value = 'Original';
+    const pending = p.submitSend();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(p.log.paths.filter(([path]) => path === '/v2/send').length, 1);
+    assert.equal(p.fields.btnSend.disabled, true);
+    if (scenario === 'logout' || scenario === 'replacement') {
+      const next = {...p.session, account_token: 'replacement'};
+      p.storage.value = scenario === 'logout' ? null : JSON.stringify(next);
+      p.storageChanged();
+      if (scenario === 'replacement') p.replace(next);
+    }
+    const newText = scenario === 'edit' ? 'Another note' : 'Original';
+    p.fields.sendText.value = newText;
+    await grant();
+    await pending;
+    assert.equal(p.fields.sendText.value, scenario === 'unchanged' ? '' : newText, scenario);
+    assert.equal(p.fields.btnSend.disabled, false);
+    assert.equal(p.log.saves, ['edit', 'unchanged'].includes(scenario) ? 1 : 0);
+  });
+}
