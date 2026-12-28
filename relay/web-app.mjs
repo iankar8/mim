@@ -1417,6 +1417,11 @@ $('btnLogout').onclick = () => {
   state = null;
   activePanel = null;
   relayTasks = [];
+  if ($('sendForm')) {
+    $('sendForm').reset();
+    $('sendErr').hidden = true;
+    $('sendErr').textContent = '';
+  }
   saveState();
   renderAll();
 };
@@ -1430,17 +1435,26 @@ $('customForm').onsubmit = (e) => {
 
 $('sendForm').onsubmit = async (e) => {
   e.preventDefault();
+  if ($('btnSend').disabled) return;
   const err = $('sendErr'); err.hidden = true;
-  const text = $('sendText').value.trim();
+  const input = $('sendText'), original = input.value;
+  const text = original.trim();
   if (!text) return;
+  const account = state;
+  // Replacing a draft with identical text is still an edit.
+  let edited = false;
+  const markEdited = () => { edited = true; };
+  input.addEventListener('input', markEdited, { once: true });
   $('btnSend').disabled = true;
   try {
     await sendEncrypted(selectedTarget, text);
-    $('sendText').value = '';
+    if (state === account && !edited && input.value === original) input.value = '';
   } catch (ex) {
+    if (state !== account) return;
     err.textContent = ex.message;
     err.hidden = false;
   } finally {
+    input.removeEventListener('input', markEdited);
     $('btnSend').disabled = false;
   }
 };
