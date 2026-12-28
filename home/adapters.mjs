@@ -962,11 +962,12 @@ async function onPath(name){
 }
 async function cliPath(name){return await onPath(name)||({claude:findClaudeBin,codex:findCodexBin,opencode:findOpencodeBin,agy:findAgyBin})[name]();}
 // `<cli> --version` starts the whole CLI on every health poll. Reuse its last good output while the file it
-// runs (after symlinks), a script's interpreter and the environment are unchanged, for one canary interval at most.
+// runs (after symlinks), a package entry's top-level package files, a script's interpreter and the environment are
+// unchanged, for one canary interval at most.
 // Any lookup error runs it again. A failed run is never cached, and an invalidated canary forgets the output.
 // Version-manager shims and wrappers start another file that can change while they don't: never cached.
 const _verCache=new Map(),_verGen=new Map();
-const SHIM_DIRS=['.volta','.asdf/shims','.local/share/mise/shims','.mise','.nodenv/shims','.rbenv/shims','.pyenv/shims'];
+const PKG_FILES=64,SHIM_DIRS=['.volta','.asdf/shims','.local/share/mise/shims','.mise','.nodenv/shims','.rbenv/shims','.pyenv/shims'];
 function forgetVersion(name){_verCache.delete(name);_verGen.set(name,(_verGen.get(name)||0)+1);}
 async function cliIdentity(name){
   const id=async f=>{const r=await fsp.realpath(f),s=await fsp.stat(r);return [f,r,s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs];};
@@ -990,6 +991,18 @@ async function cliIdentity(name){
     const ip=await id(interp),node=prog?await id(prog.includes('/')?prog:await onPath(prog)):ip;
     parts.push(ip);if(prog)parts.push(node);
     if(!runsItself(node,await head(node[1])))return null;
+    // The entry can read its version or state from package.json or a sibling (installed.json) that an updater rewrites
+    // alone. Add the metadata of the files directly in each directory from the entry's up to the package root (the one
+    // just under node_modules or its @scope). Over PKG_FILES of them: not cached. Deeper files are not checked.
+    const files=[];
+    for(let d=path.dirname(bin[1]);;d=path.dirname(d)){
+      if(d===path.dirname(d)||path.basename(d)==='node_modules')return null;
+      for(const e of await fsp.readdir(d,{withFileTypes:true}))if(!e.isDirectory())files.push(path.join(d,e.name));
+      if(files.length>PKG_FILES)return null;
+      const up=path.dirname(d),b=path.basename(up);
+      if(b==='node_modules'||(b.startsWith('@')&&path.basename(path.dirname(up))==='node_modules'))break;
+    }
+    for(const f of files.sort()){const r=await fsp.realpath(f),s=await fsp.stat(r);if(s.isFile())parts.push([f,r,s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs]);}
   }else if(!runsItself(bin,h))return null;
   return JSON.stringify([parts,createHash('sha256').update(JSON.stringify(Object.entries(process.env).sort())).digest('hex')]);
 }

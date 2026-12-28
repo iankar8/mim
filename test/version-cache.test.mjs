@@ -1,4 +1,5 @@
-// Health polls reuse `<cli> --version` while the CLI's executable, interpreter and environment are unchanged.
+// Health polls reuse `<cli> --version` while the CLI's executable, its package's top-level files, interpreter and
+// environment are unchanged.
 // An upgrade, a symlink retarget, a PATH change, a removed binary or interpreter, and a failed task still re-run it.
 import cp from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
@@ -35,12 +36,14 @@ syncBuiltinESMExports();
 // runs the script with /bin/sh, like a real node runtime. `python3` is /bin/sh.
 const rt=path.join(T,'rt');mkdirSync(rt);symlinkSync('/bin/sh',path.join(rt,'python3'));
 // `delegate` models a shim or wrapper: the version comes from another file that changes while this one doesn't.
-function install(file,ver,{shebang='#!/usr/bin/env node',failVersion=false,delegate=null}={}){
+// `meta` models an entry that reads its version, and a health flag for real answers, from a JSON file in its package.
+function install(file,ver,{shebang='#!/usr/bin/env node',failVersion=false,delegate=null,meta=null}={}){
   mkdirSync(path.dirname(file),{recursive:true});
+  const readMeta=`echo "$(grep -o '"version":"[^"]*"' "${meta}" | cut -d'"' -f4) (Claude Code)"; exit 0`;
   writeFileSync(file+'.tmp',`${shebang}
-if [ "$1" = "--version" ]; then echo v >> "${VLOG}"; ${failVersion?'echo "broken install" >&2; exit 1':delegate?`echo "$(cat "${delegate}") (Claude Code)"; exit 0`:`echo "${ver} (Claude Code)"; exit 0`}; fi
+if [ "$1" = "--version" ]; then echo v >> "${VLOG}"; ${failVersion?'echo "broken install" >&2; exit 1':meta?readMeta:delegate?`echo "$(cat "${delegate}") (Claude Code)"; exit 0`:`echo "${ver} (Claude Code)"; exit 0`}; fi
 IN=$(cat); echo llm >> "${LLOG}"
-if [ -f "${T}/deny" ]; then echo '{"is_error":true,"result":"Not logged in · Please run /login"}'; exit 1; fi
+if [ -f "${T}/deny" ]${meta?` || grep -q '"health":false' "${meta}"`:''}; then echo '{"is_error":true,"result":"Not logged in · Please run /login"}'; exit 1; fi
 N=$(printf '%s' "$IN" | grep -o 'number [0-9]*' | head -1 | grep -o '[0-9]*')
 echo "{\\"is_error\\":false,\\"result\\":\\"$N\\",\\"usage\\":{}}"
 `,{mode:0o755});
@@ -259,4 +262,59 @@ test('an nvm node is cached and `nvm use` (a new PATH) is seen on the next poll'
   const k=saved().key,l=llm();
   process.env.PATH=prefix('v22.0.0')+':'+PATH0;now+=TICK;
   assert.equal(await ad.health(),true);assert.equal(versions(),v+1);assert.notEqual(saved().key,k);assert.equal(llm(),l+1);
+});
+
+// An updater can rewrite package.json, or a sibling such as installed.json, and leave the entry file alone.
+// The entry here reads its version and health from that file, like `require('./package.json')`.
+const writeMeta=(f,v,{inPlace=false}={})=>{mkdirSync(path.dirname(f),{recursive:true});const s=typeof v==='string'?v:JSON.stringify(v);
+  if(inPlace)writeFileSync(f,s);else{writeFileSync(f+'.tmp',s);renameSync(f+'.tmp',f);}};
+function metaPkg(name,files,{entry='entry.cjs',meta='package.json'}={}){
+  const root=path.join(T,'meta-lib','node_modules',...name.split('/')),npm=path.join(T,'meta-bin');
+  rmSync(root,{recursive:true,force:true});
+  for(const [f,v] of Object.entries(files))writeMeta(path.join(root,f),v);
+  install(path.join(root,entry),null,{meta:path.join(root,meta)});
+  mkdirSync(npm,{recursive:true});relink(path.join(root,entry),path.join(npm,'claude'));
+  process.env.PATH=npm+':'+PATH0;return root;
+}
+const cachedFor=async(ad,polls,advance)=>{const v=versions();for(let i=0;i<polls;i++){advance();assert.equal(await ad.health(),true);}return versions()-v;};
+for(const [label,meta,files] of [
+  ['package.json',      'package.json',  {'package.json':{name:'example',version:'5.0.0',health:true}}],
+  ['installed.json sibling','installed.json',{'package.json':{name:'example',version:'1.0.0'},'installed.json':{version:'5.0.0',health:true}}],
+])test(`an npm entry's ${label} renamed over by an updater is seen on the next poll`,async t=>{
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const root=metaPkg('@scope/example',files,{meta});
+  const ad=await boot();assert.equal(await ad.health(),true);
+  assert.equal(await cachedFor(ad,2,()=>{now+=TICK;}),0,'cached while the package is unchanged');
+  const v=versions(),l=llm(),k=saved().key;writeMeta(path.join(root,meta),{...files[meta],version:'5.1.0',health:false});now+=TICK;
+  assert.equal(await ad.health(),false,'the new version gets a real answer, and it fails');
+  assert.equal(versions(),v+1);assert.equal(llm(),l+1);assert.notEqual(saved().key,k);
+});
+
+test('an in-place edit of package.json (new mtime, same size) is seen on the next poll',async t=>{
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const pj=v=>({name:'example',version:v,health:true});
+  const root=metaPkg('example',{'package.json':pj('5.0.0')});
+  const ad=await boot();assert.equal(await ad.health(),true);
+  assert.equal(await cachedFor(ad,2,()=>{now+=TICK;}),0);
+  const k=saved().key,v=versions();writeMeta(path.join(root,'package.json'),pj('5.0.1'),{inPlace:true});now+=TICK;
+  assert.equal(await ad.health(),true);assert.equal(versions(),v+1);assert.notEqual(saved().key,k,'the new version is seen');
+});
+
+test('an unchanged package with nested files and a bin/ entry stays cached',async t=>{
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
+  metaPkg('example',{'package.json':{name:'example',version:'5.0.0',health:true},'README.md':'readme','LICENSE':'mit',
+    'lib/a.js':'a','lib/b.js':'b','lib/deep/c.js':'c','node_modules/dep/package.json':'{}'},{entry:'bin/cli.js'});
+  const ad=await boot();assert.equal(await ad.health(),true);
+  assert.equal(await cachedFor(ad,5,()=>{now+=TICK;}),0,'no launch while the package is unchanged');
+});
+
+test(`a package with more than 64 top-level files is never cached`,async t=>{
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const files={'package.json':{name:'example',version:'5.0.0',health:true}};
+  for(let i=0;i<62;i++)files[`f${i}.js`]=String(i); // with entry.cjs: 64 files
+  const root=metaPkg('example',files);
+  const ad=await boot();assert.equal(await ad.health(),true);
+  assert.equal(await cachedFor(ad,2,()=>{now+=TICK;}),0,'64 files: cached');
+  writeMeta(path.join(root,'f62.js'),'62');
+  assert.equal(await cachedFor(ad,3,()=>{now+=TICK;}),3,'65 files: one launch per poll');
 });
