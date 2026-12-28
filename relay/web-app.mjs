@@ -1130,12 +1130,16 @@ async function createSharedTask(title, toAgent) {
   toast('Added to shared to-dos.');
 }
 
+function renderTargetLabels() {
+  $('compTo').textContent = selectedTarget;
+  $('activeTargetLabel').textContent = selectedTarget === '@here' ? '· All agents' : '· ' + agentBadge(selectedTarget).label;
+}
+
 function renderFeed() {
   const f = $('feed');
   const msgs = (state?.messages || []).slice(-60);
   const agents = allConnectedAgents();
-  $('compTo').textContent = selectedTarget;
-  $('activeTargetLabel').textContent = selectedTarget === '@here' ? '· All agents' : '· ' + agentBadge(selectedTarget).label;
+  renderTargetLabels();
 
   if (!msgs.length) {
     f.innerHTML = '';
@@ -1266,6 +1270,7 @@ function renderTasks() {
 }
 
 function renderAll() {
+  drawnInputs = null;
   const authed = !!state?.account_token;
   $('authView').hidden = authed;
   $('appView').hidden = !authed;
@@ -1291,7 +1296,7 @@ function renderAll() {
       const item = document.createElement('div');
       item.className = 'roster-item';
       item.innerHTML = \`<span class="av \${m.cls}">\${m.glyph}<span class="ld"></span></span><span class="rname">\${m.label}</span>\`;
-      item.onclick = () => { selectedTarget = '@' + a; setView('activity'); renderAll(); };
+      item.onclick = () => { selectedTarget = '@' + a; setView('activity'); renderSelection(); };
       roster.appendChild(item);
     }
   }
@@ -1333,13 +1338,49 @@ function renderAll() {
     c.type = 'button';
     c.className = 'tchip' + (selectedTarget === o ? ' on' : '');
     c.textContent = o;
-    c.onclick = () => { selectedTarget = o; renderAll(); $('sendText').focus(); };
+    c.onclick = () => { selectedTarget = o; renderSelection(); $('sendText').focus(); };
     chips.appendChild(c);
   }
 
   renderConnectPanel();
   renderFeed();
   renderTasks();
+  drawnInputs = selectionInputs(agents);
+}
+
+// A click can expose a silent roster refresh or history changed during a request.
+// Inbox processing can also append messages and reactions in place before ACK.
+let drawnInputs;
+function selectionInputs(agents) {
+  const messages = state.messages || [];
+  const visible = messages.slice(-60);
+  return [
+    state.handle, JSON.stringify([agents, Object.keys(state.cloud || {})]),
+    state.messages, messages.length,
+    // Today's offset can match across zones that differed when a message arrived.
+    ...visible.map(m => new Date(m.at).getTimezoneOffset()),
+    ...visible.map(m => m.reactions && JSON.stringify(m.reactions)),
+    ...relayTasks.map(t => state.taskMeta?.[t.id]),
+  ];
+}
+
+function renderSelection() {
+  if (!drawnInputs || !state?.account_token || activePanel || !$('connectPanel').hidden) return renderAll();
+  const agents = allConnectedAgents();
+  const sel = $('taskAssignee');
+  const current = selectionInputs(agents);
+  if ((selectedTarget !== '@here' && !agents.includes(selectedTarget.slice(1))) ||
+      sel.disabled || sel.options.length !== agents.length + 1 || agents.some((a, i) => sel.options[i + 1].value !== a) ||
+      current.length !== drawnInputs.length || current.some((value, i) => value !== drawnInputs[i])) return renderAll();
+
+  for (const chip of $('targetChips').children) chip.classList.toggle('on', chip.textContent === selectedTarget);
+  renderTargetLabels();
+  const feed = $('feed');
+  if (state.messages?.length) feed.scrollTop = feed.scrollHeight;
+  else {
+    const code = feed.querySelector('.empty-state code');
+    if (code) code.textContent = selectedTarget;
+  }
 }
 
 // --- Auth wiring ---
