@@ -77,6 +77,40 @@ try {
     await page.waitForFunction(n => window.loads > n, before);
   }
 
+  // A script can submit in the same turn as a starter or menu selection.
+  const review = { from: 'codex', to_agent: 'codex', title: 'Review latest diff for edge cases' };
+  const selectAndSubmit = button => {
+    button.click();
+    document.querySelector('form.task-add').requestSubmit();
+  };
+  await page.getByRole('button', { name: review.title }).evaluate(selectAndSubmit);
+  assert.deepEqual(await requests(), [['/api/task/create', review]]);
+  assert.equal(await page.getByLabel('Assign to').innerText(), 'For Codex');
+  await page.getByLabel('Assign to').click();
+  await page.getByRole('option', { name: 'For Claude' }).click();
+  await reply('create', review, { ok: false, error: 'refused' });
+  assert.equal(await draft.inputValue(), review.title);
+  assert.equal(await page.getByLabel('Assign to').innerText(), 'For Claude');
+
+  await page.locator('.task-add button[type=submit]').click();
+  const next = { from: 'codex', to_agent: 'me', title: 'Follow up' };
+  await draft.fill(next.title);
+  await page.getByLabel('Assign to').click();
+  await page.getByRole('option', { name: 'For you' }).evaluate(selectAndSubmit);
+  assert.deepEqual(await requests(), [
+    ['/api/task/create', { ...review, to_agent: 'claude' }],
+    ['/api/task/create', next],
+  ]);
+  await draft.fill('Newer draft');
+  const loads = await page.evaluate(() => {
+    window.pending.shift().reject(new TypeError('offline'));
+    return window.loads;
+  });
+  await page.waitForFunction(n => window.loads > n, loads);
+  await reply('create', next, { ok: false, error: 'refused' });
+  assert.equal(await draft.inputValue(), 'Newer draft');
+  assert.equal(await page.getByLabel('Assign to').innerText(), 'For you');
+
   await page.getByText('Review latest diff for edge cases').click();
   assert.equal(await draft.inputValue(), 'Review latest diff for edge cases');
   assert.equal(await page.getByLabel('Assign to').innerText(), 'For Codex');

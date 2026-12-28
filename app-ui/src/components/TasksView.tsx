@@ -33,7 +33,8 @@ export function TasksView({
   const [val, setVal] = useState('');
   // The draft is only needed on submit. Keep typing independent of the task list.
   const titleRef = useRef<HTMLInputElement>(null);
-  const [assignee, setAssignee] = useState('me');
+  const [assignee, setDisplayedAssignee] = useState('me');
+  const assigneeRef = useRef(assignee);
   const [filter, setFilter] = useState<TaskFilter>('all');
   const [sortBy, setSortBy] = useState<TaskSort>('status');
   const [showDone, setShowDone] = useState(false);
@@ -214,13 +215,19 @@ export function TasksView({
     undoToastActiveRef.current = true;
   }
 
+  function setAssignee(next: string) {
+    // A starter or menu choice can be submitted before the next render.
+    assigneeRef.current = next;
+    setDisplayedAssignee(next);
+  }
+
   async function addTask(e: FormEvent) {
     e.preventDefault();
     const clean = titleRef.current?.value.trim();
     if (!clean) return;
     const tempId = `opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const from = Object.keys(s.usage ?? s.agents)[0] ?? 'me';
-    const target = assignee;
+    const target = assigneeRef.current;
     const optimistic: Task = {
       id: tempId,
       to_agent: target,
