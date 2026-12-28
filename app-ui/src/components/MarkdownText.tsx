@@ -195,14 +195,15 @@ function findClosingDelimiter(text: string, from: number, marker: string): numbe
 
 function renderInline(text: string, allowLinks: boolean, keyPrefix: string): ReactNode[] {
   const out: ReactNode[] = [];
-  let plain = '';
+  // Pending text is a contiguous run ending at i, including rejected links.
+  let plainLength = 0;
   let keyIdx = 0;
   let i = 0;
 
   const flushPlain = () => {
-    if (plain) {
-      out.push(plain);
-      plain = '';
+    if (plainLength) {
+      out.push(text.slice(i - plainLength, i));
+      plainLength = 0;
     }
   };
 
@@ -227,7 +228,7 @@ function renderInline(text: string, allowLinks: boolean, keyPrefix: string): Rea
       const link = matchMarkdownLink(text, i);
       if (link) {
         if (!isSafeHttpUrl(link.url)) {
-          plain += text.slice(i, link.end);
+          plainLength += link.end - i;
           i = link.end;
           continue;
         }
@@ -338,7 +339,7 @@ function renderInline(text: string, allowLinks: boolean, keyPrefix: string): Rea
       }
     }
 
-    plain += ch;
+    plainLength += 1;
     i += 1;
   }
 
