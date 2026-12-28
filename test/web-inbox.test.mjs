@@ -66,7 +66,7 @@ const account = () => ({handle, identity, webHome: {device, home_id: 'web', home
 
 // A synthetic transaction with an empty store. Follow the browser's callback
 // order and expose no method for writing credentials into the lock database.
-function fixtureStore() {
+function fixtureStore(abortAfterRead = false) {
   return {open() {
     const request = {result: {
       close() {},
@@ -75,7 +75,11 @@ function fixtureStore() {
         assert.equal(mode, 'readwrite');
         const tx = {objectStore: () => ({get() {
           const read = {};
-          queueMicrotask(() => { read.onsuccess(); tx.oncomplete?.(); });
+          queueMicrotask(() => {
+            read.onsuccess();
+            if (abortAfterRead) tx.onabort?.();
+            else tx.oncomplete?.();
+          });
           return read;
         }})};
         return tx;
@@ -1719,6 +1723,17 @@ test('an unreliable fresh directory leaves unknown rows pending without crossing
     assert.equal(p.log.saves, 0, mode);
     assert.deepEqual(p.tab().session.messages, [], mode);
   }
+});
+
+test('a late mutex abort cannot hide a committed reply on redelivery', async () => {
+  const p = writerPage();
+  p.browser.indexedDB = fixtureStore(true);
+  await p.poll();
+  assert.deepEqual(p.events, ['save test', 'render test', 'ack test']);
+  p.browser.indexedDB = fixtureStore();
+  await p.poll();
+  assert.deepEqual(p.events, ['save test', 'render test', 'ack test', 'ack test']);
+  assert.deepEqual(p.tab().session.messages.map(m => m.id), ['m1']);
 });
 
 test('an unavailable, blocked or aborted transaction never runs an unguarded or late writer', async () => {

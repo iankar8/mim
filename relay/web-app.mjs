@@ -765,10 +765,9 @@ function commitAccount(write) {
         const tx = db.transaction('mutex', 'readwrite');
         tx.onabort = unavailable;
         tx.objectStore('mutex').get(0).onsuccess = () => {
-          try {
-            const result = write();
-            tx.oncomplete = () => resolve(result);
-          } catch (err) { reject(err); }
+          // This store is only a mutex. A later transaction abort cannot
+          // roll back the synchronous, verified localStorage commit.
+          try { resolve(write()); } catch (err) { reject(err); }
         };
       } catch { unavailable(); }
       finally { db.close(); }
