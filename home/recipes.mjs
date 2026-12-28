@@ -3,6 +3,7 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import timers from 'node:timers/promises';
 
 export const STARTER_RECIPES = {
   'adversarial-review.md': `---
@@ -184,36 +185,96 @@ export async function saveCustomRecipe(dir, { id, title, summary, roles = ['buil
   return { id: safeId, path: fp };
 }
 
-let skillCache = { at: 0, key: '', items: [] };
+const SKILL_IO_LIMIT = 4;
+const skillWaiters = [];
+let skillReads = 0;
+let skillCache;
+
+async function groupSkillRequests(cache) {
+  await timers.setTimeout(4);
+  if (skillCache !== cache || skillReads < SKILL_IO_LIMIT) return;
+
+  // Keep grouping while all slots are busy, but reserve a place in the I/O
+  // queue after 100 ms even under continuous load. Joins can't reset this.
+  await new Promise(resolve => {
+    const deadline = setTimeout(resume, 100);
+    function resume() {
+      clearTimeout(deadline);
+      delete cache.resume;
+      resolve();
+    }
+    cache.resume = resume;
+  });
+}
 
 export async function buildSkillIndex({
   skillDirs = [path.join(os.homedir(), '.agents', 'skills'), path.join(os.homedir(), '.gemini', 'antigravity', 'skills')],
   cacheTtlMs = 30_000,
 } = {}) {
-  const key = skillDirs.join('|');
-  if (skillCache.key === key && Date.now() - skillCache.at < cacheTtlMs && skillCache.items.length) {
-    return skillCache.items;
+  const roots = [...skillDirs];
+  const key = JSON.stringify(roots);
+  if (cacheTtlMs > 0 && skillCache?.key === key) {
+    if (skillCache.pending) {
+      skillCache.shared = true;
+      return skillCache.pending;
+    }
+    if (skillCache.items?.length && Date.now() - skillCache.at < cacheTtlMs) return skillCache.items;
+  }
+
+  // A later scan replaces this slot, so an older completion cannot overwrite it.
+  const overlapping = skillCache?.key === key && skillReads > 0;
+  skillCache?.resume?.();
+  const cache = skillCache = { key };
+  if (!(cacheTtlMs > 0)) return readSkillIndex(roots, cache);
+  cache.pending = (overlapping ? groupSkillRequests(cache) : timers.setImmediate()).then(() => {
+    // Never attach a new caller to a possibly stalled read.
+    delete cache.pending;
+    return readSkillIndex(roots, cache);
+  });
+  return cache.pending;
+}
+
+async function readSkillIndex(roots, cache) {
+  let complete = true;
+  // All overlapping scans share the descriptor limit, including explicit reloads.
+  async function read(operation, ...args) {
+    if (++skillReads > SKILL_IO_LIMIT) await new Promise(resolve => skillWaiters.push(resolve));
+    try {
+      return await operation(...args);
+    } catch (error) {
+      // A manifest can briefly disappear during replacement. Don't retry absent roots.
+      const sharedMiss = cache.shared && operation === fsp.readFile && error?.code === 'ENOENT';
+      const transient = ['EMFILE', 'ENFILE', 'EIO', 'ETIMEDOUT'].includes(error?.code);
+      if (sharedMiss || transient) {
+        try { return await operation(...args); } catch (retryError) { error = retryError; }
+      }
+      // A missing path on retry doesn't establish absence after a transient failure.
+      if (transient || (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR')) complete = false;
+    } finally {
+      skillReads--;
+      skillWaiters.shift()?.();
+      if (skillReads < SKILL_IO_LIMIT) skillCache?.resume?.();
+    }
   }
 
   const byName = new Map();
-  for (const root of skillDirs) {
-    let entries = [];
-    try {
-      entries = await fsp.readdir(root, { withFileTypes: true });
-    } catch {
-      continue;
-    }
+  for (const root of roots) {
+    const entries = await read(fsp.readdir, root, { withFileTypes: true });
+    if (!entries) continue;
+    // Leave one slot for another scan even if this directory's reads stall.
+    const queue = entries.values();
     await Promise.all(
-      entries
-        .filter((e) => e.isDirectory() || e.isSymbolicLink())
-        .map(async (e) => {
+      Array.from({ length: Math.min(SKILL_IO_LIMIT - 1, entries.length) }, async () => {
+        for (const e of queue) {
+          if (!e.isDirectory() && !e.isSymbolicLink()) continue;
           const fp = path.join(root, e.name, 'SKILL.md');
           try {
-            const raw = await fsp.readFile(fp, 'utf8');
+            const raw = await read(fsp.readFile, fp, 'utf8');
+            if (raw === undefined) continue;
             const { meta, body } = parseFrontmatterMd(raw);
             const name = String(meta.name || e.name).trim();
             const desc = String(meta.description || '').replace(/\s+/g, ' ').trim();
-            if (!name || byName.has(name)) return;
+            if (!name || byName.has(name)) continue;
             byName.set(name, {
               name,
               oneLiner: desc.slice(0, 95) || name,
@@ -221,12 +282,13 @@ export async function buildSkillIndex({
               excerpt: body.slice(0, 320),
               path: fp,
             });
-          } catch {}
-        })
+          } catch { complete = false; }
+        }
+      })
     );
   }
 
   const items = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
-  skillCache = { at: Date.now(), key, items };
+  if (complete) Object.assign(cache, { at: Date.now(), items });
   return items;
 }
