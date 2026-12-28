@@ -70,6 +70,122 @@ async function previewed(harness, id, repo, git) {
   return wt;
 }
 
+// A pre-rebase hook in the disposable repo pauses the shadow rebase inside
+// Apply's preflight until the test releases it.
+async function pauseRebase(repo) {
+  const dir = path.dirname(repo);
+  const entered = path.join(dir, 'rebase-entered');
+  const release = path.join(dir, 'rebase-release');
+  await fsp.mkdir(path.join(repo, '.git', 'hooks'), { recursive: true });
+  await fsp.writeFile(path.join(repo, '.git', 'hooks', 'pre-rebase'),
+    `#!/bin/sh\ntouch '${entered}'\ni=0\nwhile [ ! -f '${release}' ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done\nexit 0\n`, { mode: 0o755 });
+  return {
+    async entered() {
+      for (let i = 0; i < 1000 && !(await exists(entered)); i++) await pause(10);
+      assert.equal(await exists(entered), true);
+    },
+    release: () => fsp.writeFile(release, ''),
+  };
+}
+
+function commitFile(repo, git, name) {
+  return fsp.writeFile(path.join(repo, name), name + '\n').then(() => {
+    git('add', name);
+    git('commit', '-qm', name);
+    return git('rev-parse', 'HEAD');
+  });
+}
+
+// After a declined Apply: nothing merged, the shadow branch and worktree kept.
+async function keptShadow(harness, id, repo, git, wt, tips) {
+  assert.equal(harness.getRun(id).status, 'NEEDS_ME');
+  assert.equal(git('rev-parse', '--abbrev-ref', 'HEAD'), 'feature');
+  assert.equal(git('rev-parse', 'main'), tips.main);
+  assert.equal(git('rev-parse', 'feature'), tips.feature);
+  assert.equal(git('status', '--porcelain'), '');
+  assert.equal(await exists(path.join(repo, 'result.txt')), false);
+  assert.equal(git('ls-tree', '--name-only', 'main', 'result.txt'), '');
+  assert.equal(git('ls-tree', '--name-only', 'feature', 'result.txt'), '');
+  assert.equal(git('branch', '--list', wt.branch).replace(/^[*+ ]+/, ''), wt.branch);
+  assert.equal(git('worktree', 'list', '--porcelain').includes(`worktree ${wt.worktreeDir}\n`), true);
+  assert.equal(await fsp.readFile(path.join(wt.worktreeDir, 'result.txt'), 'utf8'), 'work\n');
+}
+
+// Switching back to main, Apply merges once into main only.
+async function appliesOnMain(harness, id, repo, git, wt, featureTip) {
+  git('checkout', '-q', 'main');
+  const applied = await harness.apply(id);
+  assert.equal(applied.ok, true);
+  assert.equal(applied.branch, 'main');
+  assert.equal(applied.run.status, 'DONE');
+  assert.equal(await fsp.readFile(path.join(repo, 'result.txt'), 'utf8'), 'work\n');
+  assert.equal(git('log', '--format=%H', 'main', '--', 'result.txt').split('\n').length, 1);
+  assert.equal(git('rev-parse', 'feature'), featureTip);
+  assert.equal(git('ls-tree', '--name-only', 'feature', 'result.txt'), '');
+  assert.equal(git('branch', '--list', 'mim/*'), '');
+  assert.equal(await exists(wt.worktreeDir), false);
+}
+
+test('Apply declines when the checkout switches branch while preflight rebases the shadow branch', async (t) => {
+  const { harness, id, repo, git } = await setup(t);
+  const wt = await previewed(harness, id, repo, git);
+  // main moves on with unrelated work, so preflight must rebase the shadow branch.
+  const tip = await commitFile(repo, git, 'independent.txt');
+  git('branch', 'feature');
+  const barrier = await pauseRebase(repo);
+  const applying = harness.apply(id);
+  await barrier.entered();
+  git('checkout', '-q', 'feature');
+  await barrier.release();
+  const declined = await applying;
+  assert.equal(declined.ok, false);
+  assert.equal(declined.error, 'Your checkout is on feature; this run was previewed against main. Switch back to main to apply.');
+  await keptShadow(harness, id, repo, git, wt, { main: tip, feature: tip });
+  // Preflight already rebased the shadow branch onto main. Only the shadow branch moved.
+  git('merge-base', '--is-ancestor', tip, wt.branch);
+  await appliesOnMain(harness, id, repo, git, wt, tip);
+});
+
+test('Apply declines when the checkout switches branch after --ff-only fails, before the fallback merge', async (t) => {
+  const { harness, id, repo, git } = await setup(t);
+  const wt = await previewed(harness, id, repo, git);
+  const featureTip = await commitFile(repo, git, 'independent.txt');
+  git('branch', 'feature');
+  // A git wrapper on PATH: once armed, after `merge --ff-only` fails in this
+  // repo it switches the checkout to feature, just before the fallback merge.
+  const dir = path.dirname(repo);
+  const bin = path.join(dir, 'bin');
+  const armed = path.join(dir, 'switch-armed');
+  const real = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  await fsp.mkdir(bin);
+  await fsp.writeFile(path.join(bin, 'git'), `#!/bin/sh
+if [ "$2" = '${repo}' ] && [ "$3" = merge ] && [ "$4" = --ff-only ] && [ -f '${armed}' ]; then
+  rm -f '${armed}'
+  '${real}' "$@"; rc=$?
+  [ $rc -eq 0 ] || '${real}' -C '${repo}' checkout -q feature
+  exit $rc
+fi
+exec '${real}' "$@"
+`, { mode: 0o755 });
+  const PATH = process.env.PATH;
+  process.env.PATH = bin + path.delimiter + PATH;
+  t.after(() => { process.env.PATH = PATH; });
+
+  const barrier = await pauseRebase(repo);
+  const applying = harness.apply(id);
+  await barrier.entered();
+  // The paused rebase targets the old main. main gains a commit, so --ff-only fails.
+  const mainTip = await commitFile(repo, git, 'other.txt');
+  await fsp.writeFile(armed, '');
+  await barrier.release();
+  const declined = await applying;
+  assert.equal(await exists(armed), false);
+  assert.equal(declined.ok, false);
+  assert.equal(declined.error, 'Your checkout is on feature; this run was previewed against main. Switch back to main to apply.');
+  await keptShadow(harness, id, repo, git, wt, { main: mainTip, feature: featureTip });
+  await appliesOnMain(harness, id, repo, git, wt, featureTip);
+});
+
 test('Apply declines when the checkout switched branch, changes nothing, then applies after switching back', async (t) => {
   const { harness, id, repo, git } = await setup(t);
   const wt = await previewed(harness, id, repo, git);

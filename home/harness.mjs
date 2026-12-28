@@ -307,14 +307,15 @@ export async function applyShadowWorktree(repoDir, worktreeDir, branch, baseBran
   // Merge only into the branch this run was created from and previewed against.
   // If the checkout has since switched branch or detached HEAD, decline before
   // touching anything (no commit, rebase, merge or worktree removal).
-  if (repoDir && worktreeDir && await pathExists(worktreeDir)) {
+  const offBase = async () => {
     const ref = await execAsync('git', ['-C', repoDir, 'symbolic-ref', '-q', 'HEAD']);
     if (!ref.ok && ref.code !== 1) return { ok: false, error: 'Cannot verify the worktree and base branch. Check them on the Mac before applying.' };
-    if (ref.stdout !== 'refs/heads/' + baseBranch) {
-      const on = ref.ok ? ref.stdout.replace(/^refs\/heads\//, '') : 'a detached HEAD';
-      return { ok: false, error: `Your checkout is on ${on}; this run was previewed against ${baseBranch}. Switch back to ${baseBranch} to apply.` };
-    }
-  }
+    if (ref.stdout === 'refs/heads/' + baseBranch) return null;
+    const on = ref.ok ? ref.stdout.replace(/^refs\/heads\//, '') : 'a detached HEAD';
+    return { ok: false, error: `Your checkout is on ${on}; this run was previewed against ${baseBranch}. Switch back to ${baseBranch} to apply.` };
+  };
+  let off = repoDir && worktreeDir && await pathExists(worktreeDir) && await offBase();
+  if (off) return off;
   const pre = await preflightRebaseCheck(repoDir, worktreeDir, branch, baseBranch);
   if (!pre.clean) {
     return { ok: false, error: 'Shadow branch conflicts with recent edits on main; open on Mac to resolve cleanly.' };
@@ -325,8 +326,12 @@ export async function applyShadowWorktree(repoDir, worktreeDir, branch, baseBran
   }
   // Ensure base repo working tree has no conflicting tracked changes
   const curBranch = await execAsync('git', ['-C', repoDir, 'rev-parse', '--abbrev-ref', 'HEAD']);
+  // The user can switch branch while preflight runs: check again right before
+  // each merge. A decline keeps the preview, worktree and shadow branch.
+  if ((off = await offBase())) return off;
   const merge = await execAsync('git', ['-C', repoDir, 'merge', '--ff-only', branch]);
   if (!merge.ok) {
+    if ((off = await offBase())) return off;
     // Fallback to clean no-edit merge commit
     const m2 = await execAsync('git', [
       '-C',
