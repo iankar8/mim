@@ -3849,16 +3849,65 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
   }
 
   var sseClient: TraySSEClient?
+  private var pendingRefreshes = 0
+  private enum NoticeRead { case idle, pending, superseded }
+  private var noticeRead = NoticeRead.idle
+  private static let noticeLimit = 20
+  private var earlyNotices: [String: (title: String, body: String)] = [:]
+
   func startTraySSE() {
-    let client = TraySSEClient(baseURL: base, tokenProvider: { [weak self] in self?.ensureToken() ?? "" }) { [weak self] in
+    let client = TraySSEClient(baseURL: base, tokenProvider: { [weak self] in self?.ensureToken() ?? "" },
+                               onNotice: { [weak self] in self?.readNotices() }) { [weak self] in
       self?.refresh()
     }
     sseClient = client
     client.start()
   }
 
-  func refresh() {
+  // Focus can change during a read. An auto-dismissed panel can still
+  // retain its action, so protect the button only while it is visible.
+  private var canSampleNotices: Bool {
+    pendingRefreshes == 0 && win?.isVisible != true && Date() >= toastFocusQuietUntil &&
+      (microToastAction == nil || microToast?.isVisible != true)
+  }
+
+  // A continuous stream can outlast the daemon's 20-notice window. Sample
+  // informational toasts only. Never block or satisfy the ordinary refresh.
+  private func readNotices() {
+    guard noticeRead == .idle, earlyNotices.count < Self.noticeLimit, canSampleNotices else { return }
+    noticeRead = .pending
     call("/api/tray") { s in DispatchQueue.main.async {
+      defer { self.noticeRead = .idle }
+      guard self.noticeRead == .pending, self.canSampleNotices,
+            (s?["held"] as? [[String: Any]])?.isEmpty == true,
+            let notices = s?["notices"] as? [[String: Any]], notices.count <= Self.noticeLimit else { return }
+      // Leave any new action and its surrounding notices in their original order.
+      for n in notices where n["action"] != nil {
+        guard let id = n["id"] as? String, self.notified.contains(id) else { return }
+      }
+      // Keep the first window until a full refresh. An ID can roll off the
+      // daemon's list and reappear unchanged before the burst ends.
+      for n in notices.reversed() {
+        if self.earlyNotices.count == Self.noticeLimit { break }
+        // Do not consume a held notification or action sharing this ID.
+        guard n["action"] == nil, let id = n["id"] as? String, !self.notified.contains(id),
+              (n["at"] as? Double ?? 0) / 1000 >= self.started,
+              self.earlyNotices[id] == nil else { continue }
+        let title = n["title"] as? String ?? "MIM"
+        let body = n["body"] as? String ?? ""
+        self.earlyNotices[id] = (title, body)
+        self.showMicroToast(title: title, body: body, action: nil, noticeId: id)
+        self.write("microtoast \(id)")
+      }
+    } }
+  }
+
+  func refresh() {
+    // Actions can call from a background queue. Enqueue accounting before
+    // starting the request, so it always precedes the main-queue reply.
+    DispatchQueue.main.async { self.pendingRefreshes += 1 }
+    call("/api/tray") { s in DispatchQueue.main.async {
+      self.pendingRefreshes -= 1
       guard let s else { self.lastConnected = false; self.updateTrayButton(connected: false, heldCount: 0); return }
       let held = s["held"] as? [[String: Any]] ?? []
       let connected = s["connected"] as? Bool ?? false
@@ -3888,10 +3937,19 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         let title = n["title"] as? String ?? "MIM"
         let body = n["body"] as? String ?? ""
         let action = n["action"] as? [String: Any]
+        let shown = self.earlyNotices.removeValue(forKey: id)
+        if let shown, action == nil, shown == (title, body) { continue }
         if self.win?.isVisible != true {
           self.showMicroToast(title: title, body: body, action: action, noticeId: id)
         }
-        self.write("microtoast \(id)")
+        // A changed notice can still be shown, but its first delivery was logged.
+        if shown == nil { self.write("microtoast \(id)") }
+      }
+      if s["notices"] is [[String: Any]] {
+        // A late sample must never replace the newer stack, even after
+        // these ordinary reads have all finished. Errors leave it eligible.
+        if self.noticeRead == .pending { self.noticeRead = .superseded }
+        if self.pendingRefreshes == 0 { self.earlyNotices.removeAll(keepingCapacity: true) }
       }
     } }
   }
@@ -3910,16 +3968,22 @@ final class TraySSEClient: NSObject, URLSessionDataDelegate {
   private let baseURL: String
   private let tokenProvider: () -> String
   private let onEvent: () -> Void
+  private let onNotice: () -> Void
   private var session: URLSession?
   private var task: URLSessionDataTask?
   private var buffer = Data()
   private var debounceWork: DispatchWorkItem?
+  private var quietAt = DispatchTime.now()
+  private var noticeWork: DispatchWorkItem?
+  private var noticeDelay = 0.3
   private var reconnectWork: DispatchWorkItem?
 
-  init(baseURL: String, tokenProvider: @escaping () -> String, onEvent: @escaping () -> Void) {
+  init(baseURL: String, tokenProvider: @escaping () -> String, onNotice: @escaping () -> Void,
+       onEvent: @escaping () -> Void) {
     self.baseURL = baseURL
     self.tokenProvider = tokenProvider
     self.onEvent = onEvent
+    self.onNotice = onNotice
     super.init()
   }
 
@@ -3957,9 +4021,37 @@ final class TraySSEClient: NSObject, URLSessionDataDelegate {
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
       self.debounceWork?.cancel()
-      let work = DispatchWorkItem { [weak self] in self?.onEvent() }
+      let work = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        self.debounceWork = nil
+        self.noticeWork?.cancel()
+        self.noticeWork = nil
+        self.noticeDelay = 0.3
+        self.onEvent()
+      }
       self.debounceWork = work
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+      self.quietAt = .now() + 0.15
+      DispatchQueue.main.asyncAfter(deadline: self.quietAt, execute: work)
+    }
+  }
+
+  private func scheduleNoticeRead(after delay: TimeInterval? = nil) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.debounceWork != nil, self.noticeWork == nil else { return }
+      let work = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        self.noticeWork = nil
+        // If the ordinary read is imminent, let it cancel this sample unless
+        // another event moves the quiet deadline.
+        if .now() + 0.03 >= self.quietAt {
+          self.scheduleNoticeRead(after: 0.05)
+          return
+        }
+        self.noticeDelay = 1
+        self.onNotice()
+      }
+      self.noticeWork = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + (delay ?? self.noticeDelay), execute: work)
     }
   }
 
@@ -3973,6 +4065,7 @@ final class TraySSEClient: NSObject, URLSessionDataDelegate {
       triggerDebouncedRefresh()
     }
     if let lastNL = chunk.lastIndex(of: "\n") {
+      if chunk[..<lastNL].contains("data: {\"notice\":") { scheduleNoticeRead() }
       let rem = String(chunk[chunk.index(after: lastNL)...])
       buffer = Data(rem.utf8)
     }
