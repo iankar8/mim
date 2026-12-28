@@ -9,6 +9,7 @@ import type { ChatMsg, DarkMood, St, Tab, Task, ToastAction, ToastState } from '
 import { healthText } from './agents';
 import { closePanel, playSound, postNative } from './sounds';
 import { createRefresher } from './refresh';
+import { createTaskRefresher } from './taskRefresh';
 import { Sidebar } from './components/Sidebar';
 import { ActivityView } from './components/ActivityView';
 import { AppSkeleton } from './components/Skeleton';
@@ -280,11 +281,10 @@ function App(): ReactElement {
   }, []);
 
   const [refreshers] = useState(() => ({
-    tasks: createRefresher<Task[]>({
-      preserveSlowReads: true,
+    tasks: createTaskRefresher({
       load: (signal, onRateLimit) =>
         api<{ tasks?: Task[] }>('/api/task/list', {}, { signal, onRateLimit }).then((v) =>
-          Array.isArray(v.tasks) ? v.tasks : undefined,
+          !apiFailed(v) && Array.isArray(v.tasks) ? v.tasks : undefined,
         ),
       apply: (tasks) => {
         const hidden = pendingDeleteIdsRef.current;
@@ -580,6 +580,7 @@ function App(): ReactElement {
                   tasks={tasks}
                   setTasks={setTasks}
                   reload={loadTasks}
+                  beginRun={refreshers.tasks.beginRun}
                   showToast={showToast}
                   onPendingDelete={setPendingDeleteId}
                 />
