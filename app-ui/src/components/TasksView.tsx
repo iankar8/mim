@@ -300,6 +300,15 @@ export function TasksView({
   const renderTask = (t: Task) => {
     const done = t.state === 'done';
     const isOptimistic = t.id.startsWith('opt-');
+    // Set by the daemon's task list for a send that was not confirmed and that nothing retries
+    // automatically (a failed Run now, or the idle queue after its last try). Run now stays offered.
+    // sends_as: renamed after a send that may have been accepted. That send is retried under its old
+    // title (so it cannot arrive twice); the new title applies once it is confirmed and the task is run again.
+    const sendState = t as Task & { delivery?: string; last_error?: string; sends_as?: string };
+    const unconfirmed = sendState.delivery === 'unconfirmed';
+    const unconfirmedTitle =
+      'Delivery was not confirmed, and it is not retried automatically.' +
+      (sendState.last_error ? ` Last error: ${sendState.last_error}` : '');
     return (
       <li key={t.id} className={done ? 'done' : t.state === 'claimed' ? 'claimed' : ''}>
         <button
@@ -374,10 +383,22 @@ export function TasksView({
                       : 'open'}
               </>
             )}
-            {t.defer === 'idle' && !done && (
+            {t.defer === 'idle' && !done && (unconfirmed ? (
+              <span className="task-idle-badge" title={unconfirmedTitle}>
+                Not confirmed — Run now to retry
+              </span>
+            ) : (
               <span className="task-idle-badge" title="Queued to run automatically when Mac is idle on AC power">
                 <Clock size={10} aria-hidden />
                 Runs when idle
+              </span>
+            ))}
+            {sendState.sends_as && !done && (
+              <span
+                className="task-idle-badge"
+                title="An earlier send may already have arrived, so it is retried with its original title to avoid a duplicate. The new title applies when you run the task again after it is confirmed."
+              >
+                Sends as “{sendState.sends_as}”
               </span>
             )}
           </span>
@@ -388,7 +409,7 @@ export function TasksView({
             className="task-run-now"
             disabled={isOptimistic || runningNowId === t.id}
             onClick={() => void runTaskNow(t)}
-            title="Dispatch immediately instead of waiting for idle"
+            title={unconfirmed ? 'Send it again now' : 'Dispatch immediately instead of waiting for idle'}
           >
             <Play size={11} aria-hidden />
             <span>{runningNowId === t.id ? 'Running…' : 'Run now'}</span>
