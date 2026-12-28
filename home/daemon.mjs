@@ -81,12 +81,19 @@ let idleQueueRunsThisSession=0;
 let idleSendTask=null;const idleAccepted=new Set();
 // Task ids with a Run now in progress. A second click is refused until the first finishes.
 const runNowSending=new Set();
+// Task id -> the send id the relay confirmed in this session. task-meta also keeps confirmed_send_id;
+// this covers a confirmation write that failed. A confirmed id is never resent as a retry: the relay
+// would drop it as a duplicate and a deliberate repeat would silently not run.
+const confirmedSends=new Map();
+const sendConfirmed=(id,m)=>!!m?.send_id&&(m.send_id===m.confirmed_send_id||m.send_id===confirmedSends.get(id));
 // Task list fields from task-meta. A Run now that was never confirmed (it failed, or a crash cut it
 // off) is offered again with its error. defer:'idle' is the field the Tasks view shows Run now for;
-// the idle queue itself only sends entries whose stored defer is still 'idle'.
+// the idle queue itself only sends entries whose stored defer is still 'idle'. delivery:'unconfirmed'
+// marks a send that was not confirmed and that nothing retries automatically (a failed Run now, or
+// the idle queue after its last attempt), so Tasks does not promise an idle run for it.
 const taskListState=(id,m)=>{
-  if(m?.defer==='idle')return {defer:'idle',...(m.send_failed?{idle_send:'failed'}:{})};
-  if(m?.manual&&!m.dispatched&&!runNowSending.has(id))return {defer:'idle',...(m.manual_failed?{idle_send:'failed',last_error:m.last_error}:{})};
+  if(m?.defer==='idle')return {defer:'idle',...(m.send_failed?{idle_send:'failed',delivery:'unconfirmed'}:{})};
+  if(m?.manual&&!m.dispatched&&!sendConfirmed(id,m)&&!runNowSending.has(id))return {defer:'idle',delivery:'unconfirmed',...(m.manual_failed?{idle_send:'failed',last_error:m.last_error}:{})};
   return m?.defer?{defer:m.defer}:{};
 };
 const IDLE_SEND_MAX_ATTEMPTS=+(process.env.AIM_IDLE_SEND_MAX||5),IDLE_SEND_BACKOFF_MS=60e3,IDLE_SEND_BACKOFF_CAP_MS=8*60e3;
@@ -1477,10 +1484,9 @@ function serve(){http.createServer(async(req,res)=>{
         if(idleSendTask===id||runNowSending.has(id)){log({task_id:id,outcome:'task_run_now_busy'});return send(409,{error:'This task is already being sent. Try again in a minute.'});}
         runNowSending.add(id);
         try{
-        // Out of the idle queue at once (no await before this write), so no idle tick sends it too.
-        // Not dispatched yet: that is recorded only once the relay confirms the send.
+        // Nothing is written before the send's id is chosen: one write below records the attempt.
+        // Idle ticks skip a task in runNowSending, so it is not sent twice meanwhile.
         const prev=loadTaskMeta(DIR)[id]||{};
-        setTaskMeta(DIR,id,{defer:undefined,manual:true,dispatched:false});
         let toAgent=prev.to_agent||null;
         let taskTitle=prev.title||null;
         if(!toAgent||!taskTitle){
@@ -1503,26 +1509,37 @@ function serve(){http.createServer(async(req,res)=>{
             // lost, refused, crash, idle or Run now) is resent under that id, so the relay and the
             // receiver keep it to one delivery. A repeat after a confirmed send (a deliberate new run)
             // gets a fresh id, as does edited content once any earlier id exists, so the content id
-            // is only ever used for a task's first send.
+            // is only ever used for a task's first send. An id the relay already confirmed is never
+            // resent: that would be dropped as a duplicate, so a deliberate repeat would not run.
             const key=idleSendId(id,{to_agent:toAgent,title:taskTitle,text:taskText});
-            const unconfirmed=prev.send_id&&!prev.dispatched&&(prev.send_key===key||prev.send_id===idleSendId(id,prev));
+            const unconfirmed=prev.send_id&&!prev.dispatched&&!sendConfirmed(id,prev)&&(prev.send_key===key||prev.send_id===idleSendId(id,prev));
             sendId=unconfirmed?prev.send_id:prev.dispatched||prev.dispatched_at||prev.send_id?'m_'+randomBytes(16).toString('hex'):key;
-            setTaskMeta(DIR,id,{sending:true,send_id:sendId,send_key:key,last_attempt_at:Date.now()});
+            // One atomic write (task-meta is replaced by rename): out of the idle queue, not confirmed
+            // yet, and this attempt's id. If it fails the task keeps its previous state (a confirmed
+            // task stays confirmed with its old id), nothing is sent, and the next click picks again.
+            try{setTaskMeta(DIR,id,{defer:undefined,manual:true,dispatched:false,sending:true,send_id:sendId,send_key:key,last_attempt_at:Date.now()});}
+            catch(e){
+              const error=String(e?.message||e).slice(0,120);
+              log({task_id:id,outcome:'task_run_now_failed',to:toAgent,error,stage:'save'});
+              return send(502,{error:`Not sent: the task could not be saved (${error}). Nothing was changed. Use Run now to try again.`});
+            }
             try{await home.send(from,sec.handle,toAgent,{task:{id,title:taskTitle,text:taskText}},sendId);}
             catch(e){
               // Not confirmed: stays not dispatched, keeps its id, and Tasks offers Run now again with
-              // the error. The idle queue does not resend it; the user asked for this send.
+              // the error. The idle queue does not resend it; the user asked for this send. The relay
+              // may have stored it before the reply was lost, so this does not claim it was not sent.
               const error=String(e?.message||e).slice(0,120);
               try{setTaskMeta(DIR,id,{sending:false,manual_failed:true,last_error:error});}catch{}
               log({task_id:id,outcome:'task_run_now_failed',to:toAgent,error,...(unconfirmed?{resent:true}:{})});
               refreshTasks();
-              return send(e?.status||502,{error:`Not sent: ${error}. It will not be retried automatically. Use Run now to try again.`});
+              return send(e?.status||502,{error:`Delivery not confirmed: ${error}. It may have been delivered. It will not be retried automatically. Use Run now to try again.`});
             }
+            confirmedSends.set(id,sendId);
             persistHome();
           }
           if(adapters[toAgent]){bus.emit('arrive',toAgent);adapters[toAgent].wake?.('task');}
         }
-        try{setTaskMeta(DIR,id,{sending:false,manual_failed:undefined,last_error:undefined});clearTaskDefer(DIR,id);}catch{}
+        try{setTaskMeta(DIR,id,{sending:false,manual_failed:undefined,last_error:undefined,...(sendId?{confirmed_send_id:sendId}:{})});clearTaskDefer(DIR,id);}catch{}
         log({task_id:id,outcome:'task_run_now',to:toAgent||undefined,...(sendId&&sendId===prev.send_id?{resent:true}:{})});
         refreshTasks();
         return send(200,{ok:true,id,to_agent:toAgent});
@@ -1869,7 +1886,7 @@ async function proactiveTick(){
   try{
     if(process.env.AIM_IDLE_QUEUE!=='0'){
       const meta=loadTaskMeta(DIR),now0=Date.now();
-      const pendingIdle=Object.entries(meta).filter(([id,v])=>v&&v.defer==='idle'&&!v.dispatched&&v.to_agent&&v.to_agent!=='me'&&adapters[v.to_agent]&&idleSendDue(id,v,now0));
+      const pendingIdle=Object.entries(meta).filter(([id,v])=>v&&v.defer==='idle'&&!v.dispatched&&!runNowSending.has(id)&&v.to_agent&&v.to_agent!=='me'&&adapters[v.to_agent]&&idleSendDue(id,v,now0));
       if(pendingIdle.length&&!idleSendTask){
         const readings=async()=>{const [idleSeconds,onAcPower]=await Promise.all([getSystemIdleSecondsAsync(),isOnAcPowerAsync()]);return {idleSeconds,onAcPower};};
         const ready=r=>shouldRunIdleQueue({...r,runsThisSession:idleQueueRunsThisSession,busy:busy.size>0||(status.working||[]).length>0}).run;
@@ -1889,7 +1906,7 @@ async function proactiveTick(){
           // Overlapping ticks share one check. No await from these final checks to the
           // in-progress mark, so only one tick sees the job pending, fresh and still idle on power.
           const job=loadTaskMeta(DIR)[taskId];
-          if(!idleSendTask&&r&&ready(r)&&eligible()&&verified()&&job?.defer==='idle'&&!job.dispatched&&job.to_agent===target&&idleSendDue(taskId,job,Date.now())){
+          if(!idleSendTask&&!runNowSending.has(taskId)&&r&&ready(r)&&eligible()&&verified()&&job?.defer==='idle'&&!job.dispatched&&job.to_agent===target&&idleSendDue(taskId,job,Date.now())){
             const title=String(job.title||'').slice(0,200),text=String(job.text||'').slice(0,6000);
             // Edited since the last attempt: new content, new id, fresh attempt count. The old
             // body was either refused (never accepted) or its fate is unknown; in that case the
@@ -1902,9 +1919,9 @@ async function proactiveTick(){
             let err=null;
             try{await home.send(from,sec.handle,target,{task:{id:taskId,title,text}},sendId);}catch(e){err=e;}finally{idleSendTask=null;}
             if(!err){
-              idleAccepted.add(taskId);idleQueueRunsThisSession++;
+              idleAccepted.add(taskId);confirmedSends.set(taskId,sendId);idleQueueRunsThisSession++;
               // Only mark an entry that still exists; a deleted task is not recreated.
-              try{if(loadTaskMeta(DIR)[taskId])setTaskMeta(DIR,taskId,{sending:false,dispatched:true,dispatched_at:Date.now()});}catch{}
+              try{if(loadTaskMeta(DIR)[taskId])setTaskMeta(DIR,taskId,{sending:false,dispatched:true,dispatched_at:Date.now(),confirmed_send_id:sendId});}catch{}
               log({outcome:'idle_task_dispatched',task_id:taskId,to:target,attempts});
               persistHome();
             }else{

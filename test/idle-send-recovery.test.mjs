@@ -31,6 +31,8 @@ find-generic-password:*) exit 44;;
 esac
 `;
 // Mac idle and power come from files. A file named meta-fail makes task-meta.json writes fail.
+// meta-fail-once fails one write and is then removed: 'new-id' the write that replaces the job's
+// send_id, 'confirm' the write that first marks it dispatched or confirmed.
 // Only interval timers and Date are virtual.
 const PRELOAD=`
 Object.defineProperty(process,'platform',{value:'darwin'});
@@ -41,8 +43,19 @@ cp.execFile=function(file,args,opts,cb){
   if(file==='/usr/bin/pmset'){const p=read('power','${AC}');return queueMicrotask(()=>cb(null,p));}
   return exec.apply(this,arguments);
 };
-fs.writeFileSync=function(file){
-  if(String(file).includes('task-meta.json')&&fs.existsSync(path.join(process.env.HOME,'meta-fail')))throw Object.assign(new Error('EIO: fixture write failure'),{code:'EIO'});
+const eio=()=>Object.assign(new Error('EIO: fixture write failure'),{code:'EIO'});
+const job=text=>{try{return JSON.parse(String(text)).job||{};}catch{return {};}};
+fs.writeFileSync=function(file,data){
+  if(String(file).includes('task-meta.json')){
+    if(fs.existsSync(path.join(process.env.HOME,'meta-fail')))throw eio();
+    const once=read('meta-fail-once','');
+    if(once){
+      const next=job(data),cur=job(read('task-meta.json','{}'));
+      const hit=once==='new-id'?!!cur.send_id&&!!next.send_id&&next.send_id!==cur.send_id
+        :once==='confirm'?(next.dispatched===true&&cur.dispatched!==true)||(!!next.confirmed_send_id&&next.confirmed_send_id!==cur.confirmed_send_id):false;
+      if(hit){fs.rmSync(path.join(process.env.HOME,'meta-fail-once'));throw eio();}
+    }
+  }
   return wfs.apply(this,arguments);
 };
 require('node:module').syncBuiltinESMExports();
@@ -244,6 +257,7 @@ test('a persistent outage makes bounded, spaced attempts, then stops visibly',as
   assert.ok(st.notices.some(n=>/not sent/i.test(n.title)),'a visible notice');
   const list=await f.api('task/list',{});
   assert.equal(list.tasks.find(x=>x.id==='job')?.idle_send,'failed','the task list shows the stop');
+  assert.equal(list.tasks.find(x=>x.id==='job')?.delivery,'unconfirmed','and no longer promises an idle run');
   // Run now still works after the stop.
   f.outage=null;
   assert.ok(await f.api('task/run-now',{id:'job'}));
@@ -378,8 +392,11 @@ const checkFailed=({r,j,row})=>{
   assert.ok(r.status>=500,'the click reports the failure');
   assert.notEqual(j.dispatched,true,'not marked dispatched');
   assert.equal(row.defer,'idle','Tasks still shows Run now');assert.equal(row.idle_send,'failed');assert.ok(row.last_error);
+  assert.equal(row.delivery,'unconfirmed','Tasks shows it as not confirmed, not as an idle run');
   assert.equal(j.manual_failed,true);assert.ok(j.last_error);assert.equal(j.sending,false);assert.ok(j.send_id,'the id is kept');
   assert.match(r.body.error,/not be retried automatically/);
+  // The relay may have stored it before the reply was lost: the error must not claim it was not sent.
+  assert.match(r.body.error,/^Delivery not confirmed: .*may have been delivered/);assert.doesNotMatch(r.body.error,/not sent/i);
 };
 const failedRunNow=async(f,r)=>checkFailed(await failedClick(f,r));
 
@@ -478,3 +495,65 @@ test('a list refresh while a Run now is in flight hides Run now, and a second cl
   assert.equal((await first).status,200);
   assert.equal((await settle(f)).length,1);assert.equal(f.attempts.length,1);
 });
+
+// A deliberate repeat after a confirmed send. Its new id must be chosen and stored in one write: if
+// that write fails, the task stays confirmed under its old id, and the next click is again a new run.
+// Resending the confirmed id instead would be dropped by the relay, so the repeat would never run.
+const firstSend={
+  async idle(f){await f.step();await f.until(dispatched(f),'idle send accepted');},
+  async 'Run now'(f){f.write('idle-s','0');const r=await runNow(f);assert.equal(r.status,200);assert.deepEqual(r.body,OK);},
+};
+for(const route of ['idle','Run now'])
+  for(const mode of ['no write failure','write failure','write failure, restart','write failure, then a lost reply'])
+    test(`a repeat Run now after a confirmed ${route} send (${mode}) is a new run, delivered once`,async t=>{
+      const f=await fixture(t);
+      await firstSend[route](f);
+      assert.equal(f.drain().length,1,'the first run arrived');
+      assert.equal((await listed(f)).delivery,undefined,'a confirmed task is not shown as unconfirmed');
+      const before=f.job();
+      // Snapshots are checked after the deliveries, so on the old code the test fails on the message count.
+      let failed,lost;
+      if(mode!=='no write failure'){
+        f.write('meta-fail-once','new-id');
+        const r=await runNow(f);
+        failed={r,consumed:!f.read('meta-fail-once'),attempts:f.attempts.length,j:f.job(),row:await listed(f)};
+        if(mode==='write failure, restart'){await f.kill();await f.start();}
+      }
+      if(mode==='write failure, then a lost reply'){
+        f.faults.push('drop-after');
+        lost=await failedClick(f,await runNow(f));
+      }
+      const r=await runNow(f);
+      assert.equal(r.status,200);
+      assert.equal((await settle(f)).length,2,'the repeat reached the recipient, once');
+      assert.equal(ids(f).size,2,'two runs, two ids');
+      assert.ok(!f.attempts.slice(1).some(a=>a.id===before.send_id),'the confirmed id is never resent');
+      assert.deepEqual(r.body,OK);ranNow(f);
+      if(failed){
+        assert.ok(failed.consumed,'the write that stores the new id failed');
+        assert.equal(failed.r.status,502);assert.equal(failed.attempts,1,'nothing was sent');
+        assert.deepEqual(failed.j,before,'the task is unchanged: still confirmed, no new id');
+        assert.equal(failed.row.delivery,undefined,'still listed as confirmed');
+        assert.match(failed.r.body.error,/^Not sent: the task could not be saved/);
+      }
+      if(lost){checkFailed(lost);assert.notEqual(lost.j.send_id,before.send_id,'the repeat has its own id');}
+    });
+
+// The relay confirmed the send but recording that failed. In this session the daemon still knows it
+// was confirmed, so the next click is a new run, not a retry the relay would drop.
+for(const route of ['idle','Run now'])
+  test(`a confirmed ${route} send whose confirmation write fails is not resent as a retry`,async t=>{
+    const f=await fixture(t);
+    f.write('meta-fail-once','confirm');
+    // Not f.step(): it waits for sending:false, which is the write that fails here.
+    if(route==='idle')await f.tick();
+    else{f.write('idle-s','0');const r=await runNow(f);assert.equal(r.status,200);assert.deepEqual(r.body,OK);}
+    await f.until(()=>!f.read('meta-fail-once'),'confirmation write failed');await wait(200);
+    assert.equal(f.drain().length,1,'the first run arrived');
+    assert.notEqual(f.job().dispatched,true,'the failed write left it unrecorded');
+    if(route==='Run now')assert.equal((await listed(f)).delivery,undefined,'not shown as unconfirmed');
+    const r=await runNow(f);
+    assert.equal(r.status,200);assert.deepEqual(r.body,OK);ranNow(f);
+    assert.equal((await settle(f)).length,2,'the repeat reached the recipient');
+    assert.equal(ids(f).size,2,'the repeat has a new id');
+  });
