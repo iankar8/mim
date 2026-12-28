@@ -953,6 +953,69 @@ function saveCanary(name,result){
     catch{console.warn('MIM could not invalidate the cached agent health. Restart may reuse a stale result.');}
   }
 }
+async function onPath(name){
+  for(const dir of (process.env.PATH||'').split(path.delimiter)){
+    const candidate=path.resolve(dir,name);
+    try{await fsp.access(candidate,fsp.constants.X_OK);if((await fsp.stat(candidate)).isFile())return candidate;}catch{}
+  }
+  return null;
+}
+async function cliPath(name){return await onPath(name)||({claude:findClaudeBin,codex:findCodexBin,opencode:findOpencodeBin,agy:findAgyBin})[name]();}
+// `<cli> --version` starts the whole CLI on every health poll. Reuse its last good output while the file it
+// runs (after symlinks), a package entry's top-level package files, a script's interpreter and the environment are
+// unchanged, for one canary interval at most.
+// Any lookup error runs it again. A failed run is never cached, and an invalidated canary forgets the output.
+// Version-manager shims and wrappers start another file that can change while they don't: never cached.
+const _verCache=new Map(),_verGen=new Map();
+const PKG_FILES=64,SHIM_DIRS=['.volta','.asdf/shims','.local/share/mise/shims','.mise','.nodenv/shims','.rbenv/shims','.pyenv/shims'];
+function forgetVersion(name){_verCache.delete(name);_verGen.set(name,(_verGen.get(name)||0)+1);}
+async function cliIdentity(name){
+  const id=async f=>{const r=await fsp.realpath(f),s=await fsp.stat(r);return [f,r,s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs];};
+  const head=async f=>{const fh=await fsp.open(f,'r');try{const b=Buffer.alloc(256),{bytesRead}=await fh.read(b,0,256,0);return b.toString('latin1',0,bytesRead);}finally{await fh.close();}};
+  const home=process.env.HOME||os.homedir();
+  // The file that actually runs (the CLI, or the node that runs its entry) must be a full-size Mach-O or ELF outside the
+  // shim directories. A `#!` script, a text file run by /bin/sh, or a native file under 16 MiB is a shim, wrapper or
+  // launcher that can start another file, or select another runtime, while it stays the same. Agent CLIs and node ship
+  // as binaries of tens of MB.
+  const shim=f=>f.slice(0,2).some(p=>SHIM_DIRS.some(d=>p.startsWith(path.join(home,d)+path.sep)));
+  const runsItself=(f,h)=>!shim(f)&&f[4]>=16*2**20&&/^(\x7fELF|\xcf\xfa\xed\xfe|\xce\xfa\xed\xfe|\xca\xfe\xba\xbe|\xfe\xed\xfa\xcf|\xfe\xed\xfa\xce)/.test(h);
+  const bin=await id(await cliPath(name)),parts=[bin],h=await head(bin[1]);
+  if(shim(bin))return null;
+  if(h.startsWith('#!')){
+    const [interp,...args]=h.slice(2).split('\n')[0].trim().split(/\s+/);
+    // `#!/usr/bin/env [-S] node` runs whichever node is first on PATH.
+    const prog=path.basename(interp)==='env'&&args.find(a=>!a.startsWith('-')&&!a.includes('='));
+    // Only an installed package's node entry file is cached: its installer replaces the package as a whole.
+    // A shell, perl or python launcher, or a node wrapper outside node_modules, can start a file that changed.
+    if(path.basename(prog||interp)!=='node'||!bin[1].includes(path.sep+'node_modules'+path.sep))return null;
+    const ip=await id(interp),node=prog?await id(prog.includes('/')?prog:await onPath(prog)):ip;
+    parts.push(ip);if(prog)parts.push(node);
+    if(!runsItself(node,await head(node[1])))return null;
+    // The entry can read its version or state from package.json or a sibling (installed.json) that an updater rewrites
+    // alone. Add the metadata of the files directly in each directory from the entry's up to the package root (the one
+    // just under node_modules or its @scope). Over PKG_FILES of them: not cached. Deeper files are not checked.
+    const files=[];
+    for(let d=path.dirname(bin[1]);;d=path.dirname(d)){
+      if(d===path.dirname(d)||path.basename(d)==='node_modules')return null;
+      for(const e of await fsp.readdir(d,{withFileTypes:true}))if(!e.isDirectory())files.push(path.join(d,e.name));
+      if(files.length>PKG_FILES)return null;
+      const up=path.dirname(d),b=path.basename(up);
+      if(b==='node_modules'||(b.startsWith('@')&&path.basename(path.dirname(up))==='node_modules'))break;
+    }
+    for(const f of files.sort()){const r=await fsp.realpath(f),s=await fsp.stat(r);if(s.isFile())parts.push([f,r,s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs]);}
+  }else if(!runsItself(bin,h))return null;
+  return JSON.stringify([parts,createHash('sha256').update(JSON.stringify(Object.entries(process.env).sort())).digest('hex')]);
+}
+async function cliVersion(name){
+  const gen=_verGen.get(name)||0,now=Date.now();let id=null;
+  try{id=await cliIdentity(name);}catch{}
+  const hit=_verCache.get(name);
+  if(id&&hit?.id===id&&hit.at<=now&&now-hit.at<canaryEvery())return hit.out;
+  _verCache.delete(name);
+  const out=await run(name,['--version'],{timeout:20000});
+  if(id&&gen===(_verGen.get(name)||0))_verCache.set(name,{id,out,at:now});
+  return out;
+}
 // Compare executable and configuration metadata without reading or storing credentials.
 // Remote revocations are visible only on the next real answer or failed task.
 async function canaryKey(name,version){
@@ -966,12 +1029,7 @@ async function canaryKey(name,version){
     opencode:[e.OPENCODE_CONFIG||path.join(ocDir,'opencode.json'),path.join(ocDir,'opencode.jsonc')],
     agy:[path.join(home,'.gemini','settings.json'),path.join(home,'.gemini','config','mcp_config.json')]
   };
-  let bin;
-  for(const dir of (e.PATH||'').split(path.delimiter)){
-    const candidate=path.resolve(dir,name);
-    try{await fsp.access(candidate,fsp.constants.X_OK);if((await fsp.stat(candidate)).isFile()){bin=candidate;break;}}catch{}
-  }
-  bin||=({claude:findClaudeBin,codex:findCodexBin,opencode:findOpencodeBin,agy:findAgyBin})[name]();
+  const bin=await cliPath(name);
   const files=await Promise.all([bin,...config[name],path.join(DIR,'exec-policy.json')].map(async file=>{
     try{const s=await fsp.stat(file);return [file,s.dev,s.ino,s.size,s.mtimeMs,s.ctimeMs];}catch{return [file];}
   }));
@@ -991,7 +1049,7 @@ function cliAdapter(name,ad){
     },
     invalidateCanary(){
       // Even repeated failures supersede any reply still waiting on the relay.
-      generation++;
+      generation++;forgetVersion(name);
       const c=CAN[name];
       if(c?.ok===false&&!c.key&&!c.pending)return;
       const failure={ok:false,at:Date.now()};
@@ -1010,7 +1068,7 @@ function cliAdapter(name,ad){
 }
 async function checkCanary(ad,name,c){
   let key;
-  try{const v=await run(name,['--version'],{timeout:20000});key=await canaryKey(name,v);}
+  try{const v=await cliVersion(name);key=await canaryKey(name,v);}
   catch(e){if(CAN[name]!==c)return null;ad.invalidateCanary();throw e;}
   if(CAN[name]!==c)return null;
   const now=Date.now();
